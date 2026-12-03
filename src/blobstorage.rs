@@ -1,0 +1,679 @@
+//! Deterministic metadata for one fixed three-member BlobStorage group.
+//! The caller supplies committed log entries and verifies replica receipts.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub mod group;
+pub mod local;
+mod raft_node;
+
+// Prefix zero is reserved for the old Raft-index IDs. Prefixes 1..=3
+// identify the allocating group member, leaving 62 bits for its sequence.
+const SEQUENCE_BITS: u32 = 62;
+const SEQUENCE_MAX: u64 = (1 << SEQUENCE_BITS) - 1;
+// Reserved for SST block keys within DataShard tablets. The catalog uses
+// ordinary journal keys in the first tablet of the reserved tablet space.
+pub(crate) const SST_BIT: u64 = 1 << 63;
+pub(crate) const MAX_SST_BLOCKS: usize = 100_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BlobKey {
+    pub tablet: u64,
+    pub key: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Content {
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Content {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blob {
+    pub physical_id: u64,
+    pub content: Content,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Member {
+    One,
+    Two,
+    Three,
+}
+
+impl Member {
+    pub const ALL: [Self; 3] = [Self::One, Self::Two, Self::Three];
+
+    fn raft_id(self) -> u64 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Three => 3,
+        }
+    }
+
+    pub fn from_id(id: u64) -> Option<Self> {
+        match id {
+            1 => Some(Self::One),
+            2 => Some(Self::Two),
+            3 => Some(Self::Three),
+            _ => None,
+        }
+    }
+}
+
+/// Acknowledgment from a member that synced bytes under the given reservation.
+/// The transport must authenticate its origin before proposing a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub member: Member,
+    pub physical_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedPut {
+    pub key: BlobKey,
+    pub epoch: u64,
+    pub blob: Blob,
+}
+
+/// Acknowledgment from a known member for exactly this durable Put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReceipt {
+    pub member: Member,
+    pub write: StagedPut,
+}
+
+// Postcard encodes variant positions. Append new commands without reordering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    Fence {
+        tablet: u64,
+        expected_epoch: u64,
+        request_id: u64,
+    },
+    Reserve {
+        key: BlobKey,
+        epoch: u64,
+        content: Content,
+    },
+    Publish {
+        key: BlobKey,
+        epoch: u64,
+        physical_id: u64,
+        receipts: [Receipt; 2],
+    },
+    PublishStaged {
+        write: StagedPut,
+        receipts: [StageReceipt; 2],
+    },
+    PublishSnapshot {
+        write: StagedPut,
+        receipts: [StageReceipt; 2],
+    },
+    CompactTablet {
+        tablet: u64,
+        epoch: u64,
+        snapshot_key: u64,
+    },
+    StageSst {
+        base: Option<u64>,
+        write: StagedPut,
+        receipts: [StageReceipt; 2],
+    },
+    PublishSst {
+        tablet: u64,
+        epoch: u64,
+        base: Option<u64>,
+        checkpoint: SstCheckpoint,
+        blocks: Vec<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SstCheckpoint {
+    pub manifest: u64,
+    pub through: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    Fenced(u64),
+    Reserved(Blob),
+    Stored(Blob),
+    Rejected(Rejection),
+    Compacted { before: u64 },
+    SstStaged(u64),
+    SstPublished(SstCheckpoint),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rejection {
+    StaleEpoch { current: u64 },
+    EpochExhausted,
+    Conflict,
+    UnknownReservation,
+    InvalidReceipts,
+    InvalidPhysicalId,
+    Compacted,
+    InvalidSnapshot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutOfOrder {
+    pub last_applied: u64,
+    pub received: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Tablet {
+    epoch: u64,
+    fences: BTreeMap<u64, (u64, Reply)>,
+    snapshot_key: Option<u64>,
+    compacted_before: u64,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Reservation {
+    epoch: u64,
+    blob: Blob,
+}
+
+// Field and variant order are part of the V2 Raft snapshot format.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Metadata {
+    last_applied: u64,
+    tablets: BTreeMap<u64, Tablet>,
+    pending: BTreeMap<BlobKey, Reservation>,
+    published: BTreeMap<BlobKey, Blob>,
+    retired: BTreeSet<u64>,
+    sst: BTreeMap<u64, SstTablet>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SstTablet {
+    checkpoint: Option<SstCheckpoint>,
+    active: BTreeSet<u64>,
+    staged: BTreeSet<u64>,
+}
+
+// The original Raft snapshot did not have an SST field.
+#[derive(Deserialize)]
+pub(super) struct MetadataV1 {
+    last_applied: u64,
+    tablets: BTreeMap<u64, Tablet>,
+    pending: BTreeMap<BlobKey, Reservation>,
+    published: BTreeMap<BlobKey, Blob>,
+    retired: BTreeSet<u64>,
+}
+
+impl From<MetadataV1> for Metadata {
+    fn from(old: MetadataV1) -> Self {
+        Self {
+            last_applied: old.last_applied,
+            tablets: old.tablets,
+            pending: old.pending,
+            published: old.published,
+            retired: old.retired,
+            sst: BTreeMap::new(),
+        }
+    }
+}
+
+impl Metadata {
+    /// Apply a committed command at its Raft log index. The caller must apply
+    /// all metadata commands in log order; gaps can contain Raft-only entries.
+    /// A rejected command still consumes its log position.
+    pub fn apply(&mut self, index: u64, command: Command) -> Result<Reply, OutOfOrder> {
+        if index <= self.last_applied {
+            return Err(OutOfOrder {
+                last_applied: self.last_applied,
+                received: index,
+            });
+        }
+        self.last_applied = index;
+        Ok(match command {
+            Command::Fence {
+                tablet,
+                expected_epoch,
+                request_id,
+            } => self.fence(tablet, expected_epoch, request_id),
+            Command::Reserve {
+                key,
+                epoch,
+                content,
+            } => self.reserve(index, key, epoch, content),
+            Command::Publish {
+                key,
+                epoch,
+                physical_id,
+                receipts,
+            } => self.publish(key, epoch, physical_id, receipts),
+            Command::PublishStaged { write, receipts } => self.publish_staged(write, receipts),
+            Command::PublishSnapshot { write, receipts } => self.publish_snapshot(write, receipts),
+            Command::CompactTablet {
+                tablet,
+                epoch,
+                snapshot_key,
+            } => self.compact_tablet(tablet, epoch, snapshot_key),
+            Command::StageSst {
+                base,
+                write,
+                receipts,
+            } => self.stage_sst(index, base, write, receipts),
+            Command::PublishSst {
+                tablet,
+                epoch,
+                base,
+                checkpoint,
+                blocks,
+            } => self.publish_sst(tablet, epoch, base, checkpoint, blocks),
+        })
+    }
+
+    /// Published metadata only. A group `Get` must first pass a linearizable
+    /// Raft read barrier before relying on this result.
+    pub fn get(&self, key: BlobKey) -> Option<Blob> {
+        self.published.get(&key).copied()
+    }
+
+    fn tablet_head(&self, tablet: u64) -> (u64, Option<u64>) {
+        let epoch = self.tablets.get(&tablet).map_or(0, |state| state.epoch);
+        let last_key = self
+            .published
+            .range(
+                BlobKey { tablet, key: 0 }..=BlobKey {
+                    tablet,
+                    key: if tablet > SST_BIT {
+                        SST_BIT - 1
+                    } else {
+                        u64::MAX
+                    },
+                },
+            )
+            .next_back()
+            .map(|(key, _)| key.key);
+        (
+            epoch,
+            last_key.max(
+                self.sst_checkpoint(tablet)
+                    .map(|checkpoint| checkpoint.through),
+            ),
+        )
+    }
+
+    fn sst_checkpoint(&self, tablet: u64) -> Option<SstCheckpoint> {
+        self.sst.get(&tablet).and_then(|state| state.checkpoint)
+    }
+
+    fn sst_staged_count(&self, tablet: u64) -> usize {
+        self.sst.get(&tablet).map_or(0, |state| state.staged.len())
+    }
+
+    fn snapshot_key(&self, tablet: u64) -> Option<u64> {
+        self.tablets
+            .get(&tablet)
+            .and_then(|state| state.snapshot_key)
+    }
+
+    fn is_compacted(&self, key: BlobKey) -> bool {
+        self.tablets
+            .get(&key.tablet)
+            .is_some_and(|state| key.key < state.compacted_before)
+    }
+
+    fn retired_after(&self, after: Option<u64>) -> impl Iterator<Item = u64> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.retired
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .copied()
+    }
+
+    fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    fn compact_tablet(&mut self, tablet: u64, epoch: u64, snapshot_key: u64) -> Reply {
+        if let Err(rejection) = self.check_epoch(tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        let state = self.tablets.get_mut(&tablet).unwrap();
+        if snapshot_key != 0 && snapshot_key <= state.compacted_before {
+            return Reply::Compacted {
+                before: state.compacted_before,
+            };
+        }
+        if state.snapshot_key != Some(snapshot_key) {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        self.retire_prefix(tablet, snapshot_key);
+        Reply::Compacted {
+            before: snapshot_key,
+        }
+    }
+
+    fn retire_prefix(&mut self, tablet: u64, before: u64) {
+        let state = self.tablets.get_mut(&tablet).unwrap();
+        let range = BlobKey {
+            tablet,
+            key: state.compacted_before,
+        }..BlobKey {
+            tablet,
+            key: before,
+        };
+        let keys: Vec<_> = self
+            .published
+            .range(range.clone())
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            self.retired
+                .insert(self.published.remove(&key).unwrap().physical_id);
+        }
+        let pending: Vec<_> = self.pending.range(range).map(|(&key, _)| key).collect();
+        for key in pending {
+            self.retired
+                .insert(self.pending.remove(&key).unwrap().blob.physical_id);
+        }
+        state.compacted_before = before;
+    }
+
+    /// Iterate over published data for replica repair after applying the log.
+    pub fn publications(&self) -> impl Iterator<Item = (BlobKey, Blob)> + '_ {
+        self.published.iter().map(|(&key, &blob)| (key, blob))
+    }
+
+    fn publications_after(
+        &self,
+        after: Option<BlobKey>,
+    ) -> impl Iterator<Item = (BlobKey, Blob)> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.published
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+            .map(|(&key, &blob)| (key, blob))
+    }
+
+    fn fence(&mut self, tablet: u64, expected_epoch: u64, request_id: u64) -> Reply {
+        let state = self.tablets.entry(tablet).or_default();
+        if let Some(&(original_epoch, reply)) = state.fences.get(&request_id) {
+            return if expected_epoch == original_epoch {
+                reply
+            } else {
+                Reply::Rejected(Rejection::Conflict)
+            };
+        }
+        let reply = if state.epoch != expected_epoch {
+            Reply::Rejected(Rejection::StaleEpoch {
+                current: state.epoch,
+            })
+        } else if let Some(next) = state.epoch.checked_add(1) {
+            state.epoch = next;
+            Reply::Fenced(next)
+        } else {
+            Reply::Rejected(Rejection::EpochExhausted)
+        };
+        state.fences.insert(request_id, (expected_epoch, reply));
+        if matches!(reply, Reply::Fenced(_))
+            && let Some(sst) = self.sst.get_mut(&tablet)
+        {
+            let abandoned = std::mem::take(&mut sst.staged);
+            self.retire_sst_blocks(tablet, abandoned);
+        }
+        reply
+    }
+
+    fn retire_sst_blocks(&mut self, tablet: u64, blocks: impl IntoIterator<Item = u64>) {
+        for key in blocks {
+            let blob = self
+                .published
+                .remove(&BlobKey { tablet, key })
+                .expect("tracked SST block");
+            self.retired.insert(blob.physical_id);
+        }
+    }
+
+    fn stage_sst(
+        &mut self,
+        index: u64,
+        base: Option<u64>,
+        write: StagedPut,
+        receipts: [StageReceipt; 2],
+    ) -> Reply {
+        let tablet = write.key.tablet;
+        if let Err(rejection) = self.check_epoch(tablet, write.epoch) {
+            return Reply::Rejected(rejection);
+        }
+        if tablet <= SST_BIT
+            || index >= SST_BIT
+            || write.key.key != 0
+            || self
+                .sst_checkpoint(tablet)
+                .map(|checkpoint| checkpoint.manifest)
+                != base
+        {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        if let Err(rejection) = Self::check_staged(write, receipts) {
+            return Reply::Rejected(rejection);
+        }
+        let key = SST_BIT | index;
+        self.sst.entry(tablet).or_default().staged.insert(key);
+        self.store_publication(BlobKey { tablet, key }, write.blob);
+        Reply::SstStaged(key)
+    }
+
+    fn publish_sst(
+        &mut self,
+        tablet: u64,
+        epoch: u64,
+        base: Option<u64>,
+        checkpoint: SstCheckpoint,
+        blocks: Vec<u64>,
+    ) -> Reply {
+        if let Err(rejection) = self.check_epoch(tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        let Some(state) = self.sst.get(&tablet) else {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        };
+        if state.checkpoint == Some(checkpoint) {
+            return Reply::SstPublished(checkpoint);
+        }
+        let floor = state
+            .checkpoint
+            .map_or(self.snapshot_key(tablet).unwrap_or(0), |old| old.through);
+        if state.checkpoint.map(|old| old.manifest) != base
+            || !(floor.max(1)..=self.tablet_head(tablet).1.unwrap_or(0))
+                .contains(&checkpoint.through)
+            || !state.staged.contains(&checkpoint.manifest)
+            || blocks.len() >= MAX_SST_BLOCKS
+        {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        let mut next = BTreeSet::from([checkpoint.manifest]);
+        if blocks.into_iter().any(|key| {
+            !(state.active.contains(&key) || state.staged.contains(&key))
+                || !next.insert(key)
+                || base == Some(key)
+        }) {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        let state = self.sst.get_mut(&tablet).unwrap();
+        let old = std::mem::replace(&mut state.active, next);
+        let staged = std::mem::take(&mut state.staged);
+        state.checkpoint = Some(checkpoint);
+        let retired: Vec<_> = old
+            .into_iter()
+            .chain(staged)
+            .filter(|key| !state.active.contains(key))
+            .collect();
+        self.retire_sst_blocks(tablet, retired);
+        self.retire_prefix(tablet, checkpoint.through + 1);
+        self.tablets.get_mut(&tablet).unwrap().snapshot_key = None;
+        Reply::SstPublished(checkpoint)
+    }
+
+    fn reserve(&mut self, index: u64, key: BlobKey, epoch: u64, content: Content) -> Reply {
+        if key.tablet > SST_BIT && key.key >= SST_BIT {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        if self.is_compacted(key) {
+            return Reply::Rejected(Rejection::Compacted);
+        }
+        if let Some(blob) = self.get(key) {
+            return if blob.content == content {
+                Reply::Stored(blob)
+            } else {
+                Reply::Rejected(Rejection::Conflict)
+            };
+        }
+        if let Err(rejection) = self.check_epoch(key.tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        if let Some(pending) = self.pending.get(&key).filter(|entry| entry.epoch == epoch) {
+            return if pending.blob.content == content {
+                Reply::Reserved(pending.blob)
+            } else {
+                Reply::Rejected(Rejection::Conflict)
+            };
+        }
+        if index > SEQUENCE_MAX {
+            return Reply::Rejected(Rejection::InvalidPhysicalId);
+        }
+        let blob = Blob {
+            physical_id: index,
+            content,
+        };
+        self.pending.insert(key, Reservation { epoch, blob });
+        Reply::Reserved(blob)
+    }
+
+    fn publish(
+        &mut self,
+        key: BlobKey,
+        epoch: u64,
+        physical_id: u64,
+        receipts: [Receipt; 2],
+    ) -> Reply {
+        if self.is_compacted(key) {
+            return Reply::Rejected(Rejection::Compacted);
+        }
+        if let Some(blob) = self.get(key).filter(|blob| blob.physical_id == physical_id) {
+            return Reply::Stored(blob);
+        }
+        if let Err(rejection) = self.check_epoch(key.tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        let Some(pending) = self
+            .pending
+            .get(&key)
+            .filter(|entry| entry.epoch == epoch && entry.blob.physical_id == physical_id)
+        else {
+            return Reply::Rejected(Rejection::UnknownReservation);
+        };
+        if receipts[0].member == receipts[1].member
+            || receipts
+                .iter()
+                .any(|receipt| receipt.physical_id != physical_id)
+        {
+            return Reply::Rejected(Rejection::InvalidReceipts);
+        }
+        let blob = pending.blob;
+        self.store_publication(key, blob)
+    }
+
+    fn publish_staged(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
+        let StagedPut { key, epoch, blob } = write;
+        if key.tablet > SST_BIT && key.key >= SST_BIT {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        if self.is_compacted(key) {
+            return Reply::Rejected(Rejection::Compacted);
+        }
+        if let Some(current) = self.get(key) {
+            return if current.content == blob.content {
+                Reply::Stored(current)
+            } else {
+                Reply::Rejected(Rejection::Conflict)
+            };
+        }
+        if let Err(rejection) = self.check_epoch(key.tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        if let Err(rejection) = Self::check_staged(write, receipts) {
+            return Reply::Rejected(rejection);
+        }
+        self.store_publication(key, blob)
+    }
+
+    fn publish_snapshot(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
+        let StagedPut { key, epoch, blob } = write;
+        if key.tablet > SST_BIT && key.key >= SST_BIT || self.sst_checkpoint(key.tablet).is_some() {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        // Even a retry must check ownership before returning snapshot success.
+        if let Err(rejection) = self.check_epoch(key.tablet, epoch) {
+            return Reply::Rejected(rejection);
+        }
+        if self.is_compacted(key) {
+            return Reply::Rejected(Rejection::Compacted);
+        }
+        if let Some(current) = self.get(key) {
+            return if self.snapshot_key(key.tablet) == Some(key.key)
+                && current.content == blob.content
+            {
+                Reply::Stored(current)
+            } else {
+                Reply::Rejected(Rejection::Conflict)
+            };
+        }
+        let (_, last_key) = self.tablet_head(key.tablet);
+        if last_key.unwrap_or(0).checked_add(1) != Some(key.key) {
+            return Reply::Rejected(Rejection::Conflict);
+        }
+        if let Err(rejection) = Self::check_staged(write, receipts) {
+            return Reply::Rejected(rejection);
+        }
+        self.tablets.get_mut(&key.tablet).unwrap().snapshot_key = Some(key.key);
+        self.store_publication(key, blob)
+    }
+
+    fn check_staged(write: StagedPut, receipts: [StageReceipt; 2]) -> Result<(), Rejection> {
+        let blob = write.blob;
+        if blob.physical_id >> SEQUENCE_BITS == 0 || blob.physical_id & SEQUENCE_MAX == 0 {
+            return Err(Rejection::InvalidPhysicalId);
+        }
+        if receipts[0].member == receipts[1].member
+            || receipts.iter().any(|receipt| receipt.write != write)
+        {
+            return Err(Rejection::InvalidReceipts);
+        }
+        Ok(())
+    }
+
+    fn store_publication(&mut self, key: BlobKey, blob: Blob) -> Reply {
+        self.published.insert(key, blob);
+        self.pending.remove(&key);
+        Reply::Stored(blob)
+    }
+
+    fn check_epoch(&self, tablet: u64, epoch: u64) -> Result<(), Rejection> {
+        let current = self.tablets.get(&tablet).map_or(0, |state| state.epoch);
+        if epoch == 0 || epoch != current {
+            return Err(Rejection::StaleEpoch { current });
+        }
+        Ok(())
+    }
+}

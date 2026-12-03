@@ -1,0 +1,135 @@
+# YDB write path and the FuseDB design
+
+YDB orders writes per tablet, not through one leader per BlobStorage group.
+Each tablet has one active generation, but tablets on different nodes can
+write concurrently into the same group. A DSProxy on the sender's node
+coordinates each write by sending requests directly to the group's VDisks.
+
+1. **Tablet.** The tablet chooses a blob ID that includes tablet ID, channel,
+   generation, step, and cookie. The channel selects the storage group. The
+   tablet sends the journal entry and any referenced blobs asynchronously and
+   can keep multiple steps in flight. It confirms a step after the storage
+   writes succeed and its dependencies are satisfied. See
+   [`tablet_req_writelog.cpp`][writelog] and [`tablet_sys.cpp`][commit].
+2. **BlobStorage.** DSProxy queues `VPut` or `VMultiPut` requests for multiple
+   VDisks without waiting on each disk between sends. The group's redundancy
+   scheme determines when there are enough successful writes. The local PDisk
+   common log batches pending writes and flushes them together. See
+   [`dsproxy_put.cpp`][put], [`dsproxy_put_impl.cpp`][strategy], and
+   [`blobstorage_pdisk_impl_log.cpp`][flush].
+3. **Fencing.** Before rebuilding its journal, a new tablet generation blocks
+   the previous generation on the relevant storage groups. DSProxy gathers a
+   quorum for `Block`; VDisks persist the block and reject blocked generations
+   on the ordinary write path. See [`tablet_sys.cpp`][block-start],
+   [`dsproxy_block.cpp`][block], [`blobstorage_skeleton.cpp`][block-log], and
+   [`blobstorage_hull.cpp`][block-check].
+
+## FuseDB decision
+
+Keep Raft for tablet fencing and authoritative publication. Send immutable blob
+bytes directly to the replica writers and wait for two durable copies before
+proposing publication. Allocate the physical ID outside Raft so a new `Put`
+needs one metadata commit. Keep confirmed absence behind a linearizable read
+barrier and leave unpublished copies invisible. The details are in the
+[BlobStorage contract](blobstorage-v1.md).
+
+Keep a single append writer per local VDisk segment. `VDisk::put_batch` now
+shares one `sync_data()` between all new records written to the same segment
+in that call. The in-process group accepts bounded batches of independent
+writes and shares replication of their metadata entries. Measure throughput
+and tail latency under concurrent load on separate hosts before deciding
+whether to shard metadata across more Raft groups. Multiple groups can
+distribute leader work only if placement also balances the underlying disks
+and network links.
+
+[YDB's distributed storage guide][guide] describes the group layouts and
+[the architecture guide][schema] explains tablet channels and their history.
+
+## Tablet recovery snapshots in YDB
+
+The tablet executor builds a `TLogSnapshot` with schema, compaction state,
+references to table parts, redo that still needs replay, and GC state. The
+snapshot writer serializes and slices it into blobs. These blobs are stored in
+BlobStorage with the redundancy of their groups. The tablet log records the
+snapshot and its blob references. The log writer waits for successful writes of
+the entry and its referenced blobs. [Executor snapshot][make-snap] · [Blob slicing][slice-snap] · [Log writer][writelog]
+
+On restart, the tablet finds the latest log entry and uses its snapshot and
+confirmation positions to reconstruct the log dependencies. The flat executor
+loads the snapshot and applies the required redo. Snapshot confirmation also
+feeds into the GC barrier calculation. [Log recovery][rebuild] · [Snapshot loading][load-snap] · [GC barriers][snap-gc]
+
+FuseDB uses the same recovery pattern with a full KV state in one blob.
+One metadata entry publishes both the blob and its snapshot pointer after two
+replicas have synced the bytes. The new owner reads the pointer and journal
+head together, then loads the snapshot and replays the tail.
+[KV snapshot contract](kv-tablet.md#snapshots)
+
+## Garbage collection in YDB
+
+The flat executor computes how far collection can advance from the earliest
+uncommitted GC delta, the snapshot confirmation position, and any held
+barriers. While a new snapshot awaits confirmation, the preceding snapshot
+still limits collection. The executor sends `CollectGarbage` by tablet and
+channel with a `(generation, step)` barrier and `Keep` and `DoNotKeep` lists.
+[Executor GC logic][snap-gc] · [Collection request][collect-request]
+
+VDisk uses the barrier and keep flags to decide which blobs to retain. A soft
+barrier allows explicitly kept blobs to survive below it. A hard barrier
+overrides keep flags. The replication planner checks the same retention rules
+before scheduling missing parts. VDisk compaction defers releasing obsolete
+chunks while an older local storage snapshot still needs them.
+[Retention rules][barrier-essence] · [Replication planner][repl-plan] · [Chunk release][chunk-release]
+
+FuseDB uses a monotonic boundary in the KV journal. A committed checkpoint
+covers the entire preceding prefix, so the tablet needs no keep list. Raft
+removes that prefix from the set visible to repair. Each VDisk persists the
+retired physical IDs before freeing their payload blocks.
+[FuseDB GC contract](blobstorage-v1.md#journal-compaction-and-garbage-collection)
+
+## VDisk log truncation and catch-up in YDB
+
+For local recovery, Hull serializes its level index and chunk changes into a
+`THullDbEntryPoint` and commits it to PDisk as a starting point. The VDisk log
+cutter takes the minimum LSN still needed by the recovery-log consumers,
+including Hull, SyncLog, and Syncer. It writes `FirstLsnToKeep` to PDisk when
+that bound permits a cut. [Hull entry point][hull-entry] · [Recovery log cutter][log-cutter]
+
+VDisk-to-VDisk catch-up uses `SyncLog`. If a peer's `syncedLsn + 1` precedes
+the available log, YDB switches to `FullSync`. This reads a Hull snapshot of
+blob metadata, generation blocks, and GC barriers in batches. It applies GC
+retention rules to the blob metadata it sends. [SyncLog decision][sync-decision] ·
+[FullSync filtering][full-filter] · [Batch scan][full-batch] · [Index stages][full-stages]
+
+FuseDB puts local recovery and peer catch-up on the same Raft snapshot. It
+saves the applied metadata and drops the covered log prefix in one redb
+transaction. A lagging peer installs that snapshot and replays newer entries.
+The snapshot includes compaction and GC state, and VDisk `repair` copies live
+blob payloads separately. [Raft snapshot contract](blobstorage-v1.md#raft-metadata-snapshots)
+
+[writelog]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet/tablet_req_writelog.cpp#L143-L233
+[commit]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet/tablet_sys.cpp#L1436-L1485
+[put]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_put.cpp#L121-L169
+[strategy]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_put_impl.cpp#L16-L49
+[flush]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl_log.cpp#L901-L975
+[block-start]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet/tablet_sys.cpp#L98-L112
+[block]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_block.cpp#L64-L92
+[block-log]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_skeleton.cpp#L1563-L1585
+[block-check]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/hullop/blobstorage_hull.cpp#L172-L190
+[guide]: https://ydb.tech/docs/en/contributor/distributed-storage
+[schema]: https://ydb.tech/docs/en/contributor/general-schema
+[make-snap]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet_flat/flat_executor.cpp#L3310-L3415
+[slice-snap]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet_flat/logic_snap_main.h#L63-L82
+[rebuild]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet/tablet_req_rebuildhistory.cpp#L430-L476
+[load-snap]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet_flat/flat_boot_snap.h
+[snap-gc]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet_flat/flat_executor_gclogic.cpp#L256-L267
+[collect-request]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet_flat/flat_executor_gclogic.cpp#L410-L474
+[barrier-essence]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/hulldb/barriers/barriers_essence.cpp#L81-L110
+[repl-plan]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/repl/blobstorage_hullrepljob.cpp#L189-L218
+[chunk-release]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/hullop/hullcompdelete/blobstorage_hullcompdelete.cpp#L10-L31
+[hull-entry]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/hullop/blobstorage_hullcommit.h#L230-L247
+[log-cutter]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/common/blobstorage_dblogcutter.cpp#L122-L153
+[sync-decision]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogreader.cpp#L34-L48
+[full-filter]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_syncfull.cpp#L22-L32
+[full-batch]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_syncfull.cpp#L112-L145
+[full-stages]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_syncfull.cpp#L163-L201

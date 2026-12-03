@@ -1,0 +1,498 @@
+use std::io;
+use std::path::Path;
+
+use protobuf::Message as _;
+use raft::prelude::{ConfState, Entry, EntryType, HardState, Message, Snapshot};
+use raft::storage::MemStorage;
+use raft::{
+    Config, GetEntriesContext, ProgressState, RaftState, RawNode, ReadState, SnapshotStatus,
+    StateRole, Storage, StorageError,
+};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+
+use super::{Command, Member, Metadata, Reply, SEQUENCE_BITS, SEQUENCE_MAX};
+use crate::{VDisk, invalid_data};
+
+const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_v1");
+const STATE: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_state_v1");
+const HARD_STATE: u64 = 0;
+const MEMBER_ID: u64 = 1;
+const ALLOCATED_THROUGH: u64 = 2;
+const SNAPSHOT: u64 = 3;
+const ID_BATCH_SIZE: u64 = 1024;
+const SNAPSHOT_INTERVAL: u64 = 1024;
+// Leave room for the protobuf and local RPC envelopes in one frame.
+const MAX_SNAPSHOT_DATA: usize = crate::DEFAULT_SEGMENT_BYTES as usize;
+
+pub(super) struct RaftStorage {
+    log: MemStorage,
+    checkpoint: Snapshot,
+}
+
+impl RaftStorage {
+    fn new() -> Self {
+        Self {
+            log: MemStorage::new_with_conf_state(fixed_conf()),
+            checkpoint: Snapshot::default(),
+        }
+    }
+
+    fn install(&mut self, snapshot: Snapshot) -> raft::Result<()> {
+        // MemStorage keeps the boundary index and term but discards snapshot data.
+        let mut boundary = Snapshot::default();
+        boundary.set_metadata(snapshot.get_metadata().clone());
+        self.log.wl().apply_snapshot(boundary)?;
+        self.checkpoint = snapshot;
+        Ok(())
+    }
+}
+
+impl Storage for RaftStorage {
+    fn initial_state(&self) -> raft::Result<RaftState> {
+        self.log.initial_state()
+    }
+
+    fn entries(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: impl Into<Option<u64>>,
+        context: GetEntriesContext,
+    ) -> raft::Result<Vec<Entry>> {
+        self.log.entries(low, high, max_size, context)
+    }
+
+    fn term(&self, index: u64) -> raft::Result<u64> {
+        self.log.term(index)
+    }
+
+    fn first_index(&self) -> raft::Result<u64> {
+        self.log.first_index()
+    }
+
+    fn last_index(&self) -> raft::Result<u64> {
+        self.log.last_index()
+    }
+
+    fn snapshot(&self, request_index: u64, _to: u64) -> raft::Result<Snapshot> {
+        if self.checkpoint.is_empty() || self.checkpoint.get_metadata().index < request_index {
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
+        Ok(self.checkpoint.clone())
+    }
+}
+
+fn fixed_conf() -> ConfState {
+    (Member::ALL.map(Member::raft_id).to_vec(), vec![]).into()
+}
+
+pub(super) struct Node<D = VDisk> {
+    pub raft: RawNode<RaftStorage>,
+    pub metadata: Metadata,
+    pub disk: D,
+    applied: u64,
+    last_checkpoint_attempt: u64,
+    journal: Database,
+    next_sequence: u64,
+    allocated_through: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Output {
+    pub messages: Vec<Message>,
+    pub applied: Vec<(u64, u64, Reply)>,
+    pub reads: Vec<ReadState>,
+}
+
+impl Node<VDisk> {
+    pub fn open(path: &Path, member: Member, create: bool) -> io::Result<Self> {
+        Self::open_inner(path, member, create, false, VDisk::open(path)?)
+    }
+}
+
+impl Node<()> {
+    pub fn open_local(path: &Path, member: Member) -> io::Result<(Self, VDisk)> {
+        let disk = VDisk::open(path)?;
+        Ok((Self::open_inner(path, member, false, true, ())?, disk))
+    }
+}
+
+impl<D> Node<D> {
+    fn open_inner(
+        path: &Path,
+        member: Member,
+        create: bool,
+        automatic: bool,
+        disk: D,
+    ) -> io::Result<Self> {
+        let journal_path = path.join("raft.redb");
+        let journal = if create {
+            let journal = Database::create(&journal_path).map_err(other)?;
+            let tx = journal.begin_write().map_err(other)?;
+            tx.open_table(LOG).map_err(other)?;
+            {
+                let mut state = tx.open_table(STATE).map_err(other)?;
+                state
+                    .insert(MEMBER_ID, &member.raft_id().to_le_bytes()[..])
+                    .map_err(other)?;
+            }
+            tx.commit().map_err(other)?;
+            std::fs::File::open(path)?.sync_all()?;
+            journal
+        } else {
+            Database::open(&journal_path).map_err(other)?
+        };
+        let mut store = RaftStorage::new();
+        let mut metadata = Metadata::default();
+        let (applied, allocated_through);
+        {
+            let tx = journal.begin_read().map_err(other)?;
+            let state = tx.open_table(STATE).map_err(other)?;
+            if !state
+                .get(MEMBER_ID)
+                .map_err(other)?
+                .is_some_and(|id| id.value() == member.raft_id().to_le_bytes())
+            {
+                return Err(invalid_data("Raft journal belongs to a different member"));
+            }
+            let hard_state = match state.get(HARD_STATE).map_err(other)? {
+                Some(value) => HardState::parse_from_bytes(value.value()).map_err(other)?,
+                None => HardState::default(),
+            };
+            allocated_through = match state.get(ALLOCATED_THROUGH).map_err(other)? {
+                Some(value) => {
+                    let bytes = value
+                        .value()
+                        .try_into()
+                        .map_err(|_| invalid_data("invalid blob ID watermark"))?;
+                    let limit = u64::from_le_bytes(bytes);
+                    if limit > SEQUENCE_MAX {
+                        return Err(invalid_data("blob ID watermark exceeds sequence space"));
+                    }
+                    limit
+                }
+                None => 0,
+            };
+            applied = hard_state.commit;
+            let mut last_index = 0_u64;
+            if let Some(value) = state.get(SNAPSHOT).map_err(other)? {
+                let snapshot = Snapshot::parse_from_bytes(value.value()).map_err(other)?;
+                last_index = snapshot.get_metadata().index;
+                if last_index > applied || snapshot.get_metadata().term > hard_state.term {
+                    return Err(invalid_data("Raft snapshot is ahead of hard state"));
+                }
+                metadata = decode_snapshot(&snapshot)?;
+                store.install(snapshot).map_err(other)?;
+            }
+            let mut memory = store.log.wl();
+            let log = tx.open_table(LOG).map_err(other)?;
+            for row in log.iter().map_err(other)? {
+                let (index, bytes) = row.map_err(other)?;
+                let entry = Entry::parse_from_bytes(bytes.value()).map_err(other)?;
+                if index.value() != entry.index || last_index.checked_add(1) != Some(entry.index) {
+                    return Err(invalid_data("Raft log is not contiguous"));
+                }
+                if entry.index <= applied {
+                    apply_entry(&mut metadata, &entry)?;
+                }
+                last_index = entry.index;
+                memory.append(&[entry]).map_err(other)?;
+            }
+            if applied > last_index {
+                return Err(invalid_data("Raft commit index is past the end of the log"));
+            }
+            memory.set_hardstate(hard_state);
+        }
+        let config = Config {
+            id: member.raft_id(),
+            applied,
+            // Let followers persist multiple metadata entries in one Ready.
+            max_size_per_msg: 256 * 1024,
+            check_quorum: automatic,
+            pre_vote: automatic,
+            // Reads require a quorum via Raft's default Safe read-index mode.
+            ..Config::default()
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let last_checkpoint_attempt = store.checkpoint.get_metadata().index;
+        let raft = RawNode::new(&config, store, &logger).map_err(other)?;
+        Ok(Self {
+            raft,
+            metadata,
+            disk,
+            applied,
+            last_checkpoint_attempt,
+            journal,
+            // A crash can leave unpublished data at any ID in the last batch.
+            next_sequence: allocated_through + 1,
+            allocated_through,
+        })
+    }
+
+    pub fn allocate_blob_id(&mut self) -> io::Result<u64> {
+        if self.next_sequence > self.allocated_through {
+            if self.allocated_through == SEQUENCE_MAX {
+                return Err(io::Error::other("blob ID sequence exhausted"));
+            }
+            let limit = (self.allocated_through + ID_BATCH_SIZE).min(SEQUENCE_MAX);
+            let tx = self.journal.begin_write().map_err(other)?;
+            tx.open_table(STATE)
+                .map_err(other)?
+                .insert(ALLOCATED_THROUGH, &limit.to_le_bytes()[..])
+                .map_err(other)?;
+            tx.commit().map_err(other)?;
+            self.allocated_through = limit;
+        }
+        let id = (self.raft.raft.id << SEQUENCE_BITS) | self.next_sequence;
+        self.next_sequence += 1;
+        Ok(id)
+    }
+
+    pub fn ready(&mut self) -> io::Result<Output> {
+        let mut ready = self.raft.ready();
+        let snapshot = (!ready.snapshot().is_empty()).then(|| ready.snapshot().clone());
+        let installed = snapshot.as_ref().map(decode_snapshot).transpose()?;
+        self.persist(snapshot, ready.entries(), ready.hs())?;
+        if let Some(metadata) = installed {
+            self.applied = self.checkpoint_index();
+            self.last_checkpoint_attempt = self.applied;
+            self.metadata = metadata;
+        }
+
+        let mut out = Output::default();
+        self.apply(ready.take_committed_entries(), &mut out)?;
+        out.messages = ready.take_messages();
+        out.messages.extend(ready.take_persisted_messages());
+        out.reads = ready.take_read_states();
+
+        let mut light = self.raft.advance(ready);
+        if let Some(commit) = light.commit_index() {
+            let mut state = self.raft.store().initial_state().map_err(other)?.hard_state;
+            state.commit = commit;
+            self.persist(None, &[], Some(&state))?;
+        }
+        self.apply(light.take_committed_entries(), &mut out)?;
+        out.messages.extend(light.take_messages());
+        self.raft.advance_apply();
+        Ok(out)
+    }
+
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    pub fn checkpoint_index(&self) -> u64 {
+        self.raft.store().checkpoint.get_metadata().index
+    }
+
+    pub fn report_snapshot(&mut self, to: u64, term: u64, index: u64, delivered: bool) {
+        let raft = &self.raft.raft;
+        if raft.state == StateRole::Leader
+            && raft.term == term
+            && raft.prs().get(to).is_some_and(|progress| {
+                progress.state == ProgressState::Snapshot && progress.pending_snapshot == index
+            })
+        {
+            // Delivery only resumes probing. Replication progress still needs
+            // the follower's append response after durable installation.
+            let status = if delivered {
+                SnapshotStatus::Finish
+            } else {
+                SnapshotStatus::Failure
+            };
+            self.raft.report_snapshot(to, status);
+        }
+    }
+
+    pub fn maybe_checkpoint(&mut self) -> io::Result<()> {
+        if self.applied - self.last_checkpoint_attempt >= SNAPSHOT_INTERVAL {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Returns None if the metadata exceeds the supported snapshot size.
+    pub fn checkpoint(&mut self) -> io::Result<Option<u64>> {
+        let index = self.applied;
+        if index == self.checkpoint_index() {
+            return Ok(Some(index));
+        }
+        self.last_checkpoint_attempt = index;
+        let mut data = vec![2];
+        data.extend(postcard::to_allocvec(&self.metadata).map_err(other)?);
+        if data.len() > MAX_SNAPSHOT_DATA {
+            return Ok(None);
+        }
+        let store = self.raft.store();
+        let mut snapshot = Snapshot::default();
+        snapshot.set_data(data.into());
+        let boundary = snapshot.mut_metadata();
+        boundary.index = index;
+        boundary.term = store.term(index).map_err(other)?;
+        boundary.set_conf_state(fixed_conf());
+
+        let hard_state = store.initial_state().map_err(other)?.hard_state;
+        let last = store.last_index().map_err(other)?;
+        let suffix = if last > index {
+            store
+                .entries(index + 1, last + 1, None, GetEntriesContext::empty(false))
+                .map_err(other)?
+        } else {
+            Vec::new()
+        };
+        let tx = self.journal.begin_write().map_err(other)?;
+        write_snapshot(&tx, &snapshot)?;
+        tx.open_table(LOG)
+            .map_err(other)?
+            .retain_in(..=index, |_, _| false)
+            .map_err(other)?;
+        tx.commit().map_err(other)?;
+
+        let store = self.raft.mut_store();
+        store.install(snapshot).map_err(other)?;
+        let mut memory = store.log.wl();
+        memory.append(&suffix).map_err(other)?;
+        memory.set_hardstate(hard_state);
+        Ok(Some(index))
+    }
+
+    fn persist(
+        &mut self,
+        snapshot: Option<Snapshot>,
+        entries: &[Entry],
+        hard_state: Option<&HardState>,
+    ) -> io::Result<()> {
+        if snapshot.is_none() && entries.is_empty() && hard_state.is_none() {
+            return Ok(());
+        }
+        let tx = self.journal.begin_write().map_err(other)?;
+        if let Some(snapshot) = &snapshot {
+            if !hard_state.is_some_and(|hs| {
+                hs.commit >= snapshot.get_metadata().index
+                    && hs.term >= snapshot.get_metadata().term
+            }) {
+                return Err(invalid_data("missing hard state for Raft snapshot"));
+            }
+            write_snapshot(&tx, snapshot)?;
+        }
+        if snapshot.is_some() || !entries.is_empty() {
+            let mut log = tx.open_table(LOG).map_err(other)?;
+            // Snapshot installation replaces the entire prior log. Otherwise
+            // new entries can replace an uncommitted suffix.
+            let from = if snapshot.is_some() {
+                0
+            } else {
+                entries[0].index
+            };
+            log.retain_in(from.., |_, _| false).map_err(other)?;
+            for entry in entries {
+                let bytes = entry.write_to_bytes().map_err(other)?;
+                log.insert(entry.index, bytes.as_slice()).map_err(other)?;
+            }
+        }
+        if let Some(hs) = hard_state {
+            let mut state = tx.open_table(STATE).map_err(other)?;
+            let bytes = hs.write_to_bytes().map_err(other)?;
+            state.insert(HARD_STATE, bytes.as_slice()).map_err(other)?;
+        }
+        tx.commit().map_err(other)?;
+
+        let store = self.raft.mut_store();
+        if let Some(snapshot) = snapshot {
+            store.install(snapshot).map_err(other)?;
+        }
+        let mut memory = store.log.wl();
+        memory.append(entries).map_err(other)?;
+        if let Some(hs) = hard_state {
+            memory.set_hardstate(hs.clone());
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, entries: Vec<Entry>, out: &mut Output) -> io::Result<()> {
+        for entry in entries {
+            if self.applied.checked_add(1) != Some(entry.index) {
+                return Err(invalid_data("Raft applied entries out of order"));
+            }
+            if let Some(reply) = apply_entry(&mut self.metadata, &entry)? {
+                out.applied.push((entry.term, entry.index, reply));
+            }
+            self.applied = entry.index;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn validate_snapshot_header(snapshot: &Snapshot) -> io::Result<()> {
+    let boundary = snapshot.get_metadata();
+    if boundary.index == 0
+        || boundary.index == u64::MAX
+        || boundary.term == 0
+        || boundary.get_conf_state() != &fixed_conf()
+        || snapshot.data.len() > MAX_SNAPSHOT_DATA
+    {
+        return Err(invalid_data("invalid Raft snapshot header"));
+    }
+    Ok(())
+}
+
+fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
+    validate_snapshot_header(snapshot)?;
+    let Some((&version, data)) = snapshot.data.split_first() else {
+        return Err(invalid_data("unknown Raft snapshot version"));
+    };
+    let (metadata, trailing): (Metadata, _) = match version {
+        1 => {
+            let (old, trailing): (super::MetadataV1, _) =
+                postcard::take_from_bytes(data).map_err(other)?;
+            (old.into(), trailing)
+        }
+        2 => postcard::take_from_bytes(data).map_err(other)?,
+        _ => return Err(invalid_data("unknown Raft snapshot version")),
+    };
+    if !trailing.is_empty() || metadata.last_applied > snapshot.get_metadata().index {
+        return Err(invalid_data("invalid Raft snapshot metadata"));
+    }
+    Ok(metadata)
+}
+
+fn write_snapshot(tx: &redb::WriteTransaction, snapshot: &Snapshot) -> io::Result<()> {
+    let bytes = snapshot.write_to_bytes().map_err(other)?;
+    tx.open_table(STATE)
+        .map_err(other)?
+        .insert(SNAPSHOT, bytes.as_slice())
+        .map_err(other)?;
+    Ok(())
+}
+
+fn apply_entry(metadata: &mut Metadata, entry: &Entry) -> io::Result<Option<Reply>> {
+    if entry.get_entry_type() != EntryType::EntryNormal {
+        return Err(invalid_data("unexpected Raft membership change"));
+    }
+    let Some((&version, data)) = entry.data.split_first() else {
+        return Ok(None); // Raft leader no-op.
+    };
+    if version != 1 {
+        return Err(invalid_data("unknown metadata command version"));
+    }
+    let (command, trailing): (Command, _) = postcard::take_from_bytes(data).map_err(other)?;
+    if !trailing.is_empty() {
+        return Err(invalid_data("trailing metadata command bytes"));
+    }
+    metadata
+        .apply(entry.index, command)
+        .map(Some)
+        .map_err(|_| invalid_data("metadata replay out of order"))
+}
+
+pub(super) fn encode(command: &Command) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![1];
+    bytes.extend(postcard::to_allocvec(command).map_err(other)?);
+    Ok(bytes)
+}
+
+pub(super) fn other(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::other(error)
+}

@@ -1,0 +1,59 @@
+# YDB row tables and DataShard
+
+Source revision `bc7bc2943d8fd853a94684e01e334e94daf5aabc`.
+
+1. SchemeShard validates the table schema and builds partition endpoints for
+   the typed primary key. It creates `DataShard` tablets, installs the schema
+   on them, and persists the table and its partitioning. Initial boundaries
+   can be explicit. Later split and merge operations can change them.
+   [Create table][create] · [Partitioning][partitions]
+2. KQP uses SchemeCache to resolve the table and the tablets covering the key
+   ranges touched by a request. The caller names the table and its keys.
+   [Key resolution][resolve]
+3. DataShard writes go through an execution pipeline. An eligible one-shard
+   write can take the immediate path. The write unit applies row updates and
+   erases to the tablet's local transactional database. Range iterators read
+   using a row version. Tablet commit, recovery, and BlobStorage are described
+   in the [write path notes](ydb-write-path.md).
+   [Immediate writes][write] · [Row mutations][apply] · [Versioned reads][read]
+4. This revision documents the removal of YDB's experimental PostgreSQL
+   wire and SQL compatibility. FuseDB uses PostgreSQL's v3 simple-query
+   protocol for the requested `psql` interface.
+   [YDB compatibility history][pg-history] · [PostgreSQL protocol flow][pg-flow]
+
+## Schema storage
+
+The flat tablet executor's immutable parts and recovery are covered in
+[YDB tablet parts and FuseDB SSTs](ydb-sst.md).
+
+SchemeShard stores the table's alter version and partitioning version, columns
+identified by numeric column ID with name, type and key order, and partition
+records with shard references and encoded key boundaries in its local system
+tables. DataShard installs a versioned schema through its create-table unit
+and loads it back from `UserTables` at startup. It also stores schema snapshots
+keyed by table path and schema version for operations that retain old versions.
+[SchemeShard system tables][scheme-tables] · [DataShard schema install][schema-install]
+· [DataShard startup][schema-load] · [Schema snapshots][schema-history]
+
+FuseDB v1 uses a dedicated replicated catalog tablet. One catalog transaction
+publishes a table ID, schema and partition-map versions, stable numeric column
+IDs with types and nullability, the primary-key column ID, and a static map
+of `u64` key ranges to reserved tablet IDs. The query service resolves rows
+through that map. On first access a DataShard journals its copy of the schema
+and range before accepting row work. It checks the copy after recovery. Typed
+rows carry the schema version and use big-endian primary keys for order. One
+shard transaction commits a batch with its request ID and result. The
+PostgreSQL frontend uses the same table API as local RPC clients.
+
+[create]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard__operation_create_table.cpp#L77-L169
+[partitions]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/ru/core/concepts/datamodel/_includes/table.md#L39-L58
+[resolve]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/kqp/executer_actor/kqp_table_resolver.cpp#L276-L327
+[write]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard__write.cpp#L205-L270
+[apply]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/execute_write_unit.cpp#L518-L566
+[read]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard__read_iterator.cpp#L600-L613
+[pg-history]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/ru/core/postgresql/intro.md
+[pg-flow]: https://www.postgresql.org/docs/current/protocol-flow.html
+[scheme-tables]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard_schema.h#L128-L375
+[schema-install]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/create_table_unit.cpp#L55-L95
+[schema-load]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard__init.cpp#L434-L450
+[schema-history]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_schema_snapshots.cpp#L23-L45

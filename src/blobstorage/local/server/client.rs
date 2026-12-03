@@ -1,0 +1,410 @@
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::super::{Request, Response, exchange, receive, send, socket};
+use super::{Answer, Event, Operation, Query};
+use crate::blobstorage::{
+    Blob, BlobKey, Command, Content, MAX_SST_BLOCKS, Member, Rejection, Reply, SST_BIT,
+    StageReceipt, StagedPut,
+};
+use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE, VDisk};
+
+pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const REPAIR_PAGE: usize = 4;
+pub(super) const GC_PAGE: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+enum PeerRequest {
+    Store { blob: Blob, bytes: Vec<u8> },
+    Fetch(Blob),
+    Has(Blob),
+    CollectGarbage(Vec<u64>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum PeerResponse {
+    Present,
+    Missing,
+    Data(Vec<u8>),
+    Unavailable,
+}
+
+pub(super) struct Client<'a> {
+    pub root: &'a Path,
+    pub member: Member,
+    pub disk: &'a Mutex<VDisk>,
+    pub events: SyncSender<Event>,
+}
+
+pub(super) fn serve_peer(disk: &Mutex<VDisk>, stream: &mut UnixStream) -> io::Result<()> {
+    let reply = match receive(stream)? {
+        PeerRequest::Store { blob, bytes } => store(disk, blob, &bytes),
+        PeerRequest::Fetch(blob) => fetch(disk, blob),
+        PeerRequest::Has(blob) => match fetch(disk, blob) {
+            PeerResponse::Data(_) => PeerResponse::Present,
+            reply => reply,
+        },
+        PeerRequest::CollectGarbage(ids) => collect(disk, &ids),
+    };
+    send(stream, &reply)
+}
+
+fn collect(disk: &Mutex<VDisk>, ids: &[u64]) -> PeerResponse {
+    if ids.len() <= GC_PAGE && disk.lock().unwrap().collect(ids).is_ok() {
+        PeerResponse::Present
+    } else {
+        PeerResponse::Unavailable
+    }
+}
+
+fn store(disk: &Mutex<VDisk>, blob: Blob, bytes: &[u8]) -> PeerResponse {
+    if Content::of(bytes) == blob.content
+        && disk.lock().unwrap().put(blob.physical_id, bytes).is_ok()
+    {
+        PeerResponse::Present
+    } else {
+        PeerResponse::Unavailable
+    }
+}
+
+fn fetch(disk: &Mutex<VDisk>, blob: Blob) -> PeerResponse {
+    let result = disk.lock().unwrap().get(blob.physical_id);
+    match result {
+        Ok(Some(bytes)) if Content::of(&bytes) == blob.content => PeerResponse::Data(bytes),
+        Ok(None) => PeerResponse::Missing,
+        _ => PeerResponse::Unavailable,
+    }
+}
+
+impl Client<'_> {
+    pub fn handle(&self, request: Request) -> Response {
+        match self.dispatch(request) {
+            Ok(response) | Err(response) => response,
+        }
+    }
+
+    fn dispatch(&self, request: Request) -> Result<Response, Response> {
+        match request {
+            Request::Status => match self.ask(Operation::Status)? {
+                Answer::Status { leader, term } => Ok(Response::Status { leader, term }),
+                _ => unreachable!(),
+            },
+            Request::CheckpointRaft => match self.ask(Operation::CheckpointRaft)? {
+                Answer::RaftCheckpoint(index) => Ok(Response::RaftCheckpoint { index }),
+                _ => unreachable!(),
+            },
+            Request::Fence {
+                tablet,
+                expected_epoch,
+                request_id,
+            } => self.propose(Command::Fence {
+                tablet,
+                expected_epoch,
+                request_id,
+            }),
+            Request::Put { key, epoch, bytes } => self.put(key, epoch, bytes, false),
+            Request::PutSnapshot { key, epoch, bytes } => self.put(key, epoch, bytes, true),
+            Request::StageSst {
+                tablet,
+                epoch,
+                base,
+                bytes,
+            } => {
+                let key = BlobKey { tablet, key: 0 };
+                if tablet <= SST_BIT {
+                    return Err(Response::InvalidInput);
+                }
+                let Answer::Id(id) = self.ask(Operation::AllocateId)? else {
+                    unreachable!()
+                };
+                let (write, receipts) = self.stage(key, epoch, bytes, id)?;
+                self.propose(Command::StageSst {
+                    base,
+                    write,
+                    receipts,
+                })
+            }
+            Request::PublishSst {
+                tablet,
+                epoch,
+                base,
+                checkpoint,
+                blocks,
+            } => {
+                if blocks.len() >= MAX_SST_BLOCKS {
+                    return Err(Response::InvalidInput);
+                }
+                self.propose(Command::PublishSst {
+                    tablet,
+                    epoch,
+                    base,
+                    checkpoint,
+                    blocks,
+                })
+            }
+            Request::Get { key } => match self.lookup(key)? {
+                Some(blob) => Ok(Response::Data(Some(self.fetch_any(blob)?))),
+                None => Ok(Response::Data(None)),
+            },
+            Request::Repair { target, after } => self.repair(target, after),
+            Request::CompactTablet {
+                tablet,
+                epoch,
+                snapshot_key,
+            } => self.propose(Command::CompactTablet {
+                tablet,
+                epoch,
+                snapshot_key,
+            }),
+            Request::CollectGarbage { target, after } => self.collect_garbage(target, after),
+            Request::TabletHead { tablet }
+            | Request::TabletRecovery { tablet }
+            | Request::RecoverSst { tablet } => {
+                let Answer::TabletHead {
+                    epoch,
+                    last_key,
+                    snapshot_key,
+                    checkpoint,
+                    staged_blocks,
+                } = self.ask(Operation::Read(Query::TabletHead(tablet)))?
+                else {
+                    unreachable!()
+                };
+                Ok(match request {
+                    Request::RecoverSst { .. } => Response::SstRecovery {
+                        epoch,
+                        last_key,
+                        snapshot_key,
+                        checkpoint,
+                        staged_blocks,
+                    },
+                    Request::TabletRecovery { .. } => Response::TabletRecovery {
+                        epoch,
+                        last_key,
+                        snapshot_key,
+                    },
+                    _ => Response::TabletHead { epoch, last_key },
+                })
+            }
+        }
+    }
+
+    fn ask(&self, operation: Operation) -> Result<Answer, Response> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        let lost = if matches!(operation, Operation::Propose(_)) {
+            Response::OutcomeUnknown
+        } else {
+            Response::Unavailable
+        };
+        self.events
+            .try_send(Event::Client(operation, reply))
+            .map_err(|_| Response::Unavailable)?;
+        receive.recv().map_err(|_| lost)?
+    }
+
+    fn lookup(&self, key: BlobKey) -> Result<Option<Blob>, Response> {
+        match self.ask(Operation::Read(Query::Key(key)))? {
+            Answer::Lookup(blob) => Ok(blob),
+            _ => unreachable!(),
+        }
+    }
+
+    fn propose(&self, command: Command) -> Result<Response, Response> {
+        match self.ask(Operation::Propose(Box::new(command)))? {
+            Answer::Applied(Reply::Fenced(epoch)) => Ok(Response::Fenced(epoch)),
+            Answer::Applied(Reply::Stored(blob)) => Ok(Response::Stored(blob)),
+            Answer::Applied(Reply::Compacted { before }) => Ok(Response::Compacted { before }),
+            Answer::Applied(Reply::SstStaged(key)) => Ok(Response::SstStaged(key)),
+            Answer::Applied(Reply::SstPublished(checkpoint)) => {
+                Ok(Response::SstPublished(checkpoint))
+            }
+            Answer::Applied(Reply::Rejected(rejection)) => Err(Response::Rejected(rejection)),
+            _ => unreachable!(),
+        }
+    }
+
+    fn put(
+        &self,
+        key: BlobKey,
+        epoch: u64,
+        bytes: Vec<u8>,
+        snapshot: bool,
+    ) -> Result<Response, Response> {
+        if bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64
+            || key.tablet > SST_BIT && key.key >= SST_BIT
+        {
+            return Err(Response::InvalidInput);
+        }
+        let content = Content::of(&bytes);
+        let prepare = Operation::PreparePut { key, snapshot };
+        let physical_id = match self.ask(prepare)? {
+            Answer::Id(id) => id,
+            Answer::Lookup(Some(blob)) if blob.content == content => {
+                return Ok(Response::Stored(blob));
+            }
+            Answer::Lookup(Some(_)) => return Err(Response::Rejected(Rejection::Conflict)),
+            Answer::Applied(Reply::Rejected(rejection)) => {
+                return Err(Response::Rejected(rejection));
+            }
+            _ => unreachable!(),
+        };
+        let (write, receipts) = self.replicate(
+            key,
+            epoch,
+            &bytes,
+            Blob {
+                physical_id,
+                content,
+            },
+        )?;
+        let command = if snapshot {
+            Command::PublishSnapshot { write, receipts }
+        } else {
+            Command::PublishStaged { write, receipts }
+        };
+        self.propose(command)
+    }
+
+    fn stage(
+        &self,
+        key: BlobKey,
+        epoch: u64,
+        bytes: Vec<u8>,
+        physical_id: u64,
+    ) -> Result<(StagedPut, [StageReceipt; 2]), Response> {
+        if bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64 {
+            return Err(Response::InvalidInput);
+        }
+        self.replicate(
+            key,
+            epoch,
+            &bytes,
+            Blob {
+                physical_id,
+                content: Content::of(&bytes),
+            },
+        )
+    }
+
+    fn replicate(
+        &self,
+        key: BlobKey,
+        epoch: u64,
+        bytes: &[u8],
+        blob: Blob,
+    ) -> Result<(StagedPut, [StageReceipt; 2]), Response> {
+        let mut peers = Member::ALL.into_iter().filter(|&peer| peer != self.member);
+        let first = peers.next().unwrap();
+        let second = peers.next().unwrap();
+        let (local, remote) = thread::scope(|scope| {
+            let remote = scope.spawn(|| self.store_on(first, blob, bytes));
+            let local = self.store_on(self.member, blob, bytes);
+            (local, remote.join().unwrap())
+        });
+        let members = match (local, remote) {
+            (true, true) => [self.member, first],
+            (true, false) if self.store_on(second, blob, bytes) => [self.member, second],
+            (false, true) if self.store_on(second, blob, bytes) => [first, second],
+            _ => return Err(Response::Unavailable),
+        };
+        let write = StagedPut { key, epoch, blob };
+        let receipts = members.map(|member| StageReceipt { member, write });
+        Ok((write, receipts))
+    }
+
+    fn repair(&self, target: Member, after: Option<BlobKey>) -> Result<Response, Response> {
+        let Answer::Page(mut page) = self.ask(Operation::Read(Query::Repair(after)))? else {
+            unreachable!()
+        };
+        let next = if page.len() > REPAIR_PAGE {
+            page.pop();
+            page.last().map(|&(key, _)| key)
+        } else {
+            None
+        };
+        let mut copied = 0;
+        for (_, blob) in page {
+            let existing = if target == self.member {
+                fetch(self.disk, blob)
+            } else {
+                self.peer(target, &PeerRequest::Has(blob))
+            };
+            match existing {
+                PeerResponse::Present | PeerResponse::Data(_) => continue,
+                PeerResponse::Missing => (),
+                PeerResponse::Unavailable => return Err(Response::Unavailable),
+            }
+            let bytes = self.fetch_any(blob)?;
+            if !self.store_on(target, blob, &bytes) {
+                return Err(Response::Unavailable);
+            }
+            copied += 1;
+        }
+        Ok(Response::Repaired { copied, next })
+    }
+
+    fn collect_garbage(&self, target: Member, after: Option<u64>) -> Result<Response, Response> {
+        let Answer::Garbage(mut ids) = self.ask(Operation::Read(Query::Garbage(after)))? else {
+            unreachable!()
+        };
+        let next = if ids.len() > GC_PAGE {
+            ids.pop();
+            ids.last().copied()
+        } else {
+            None
+        };
+        let processed = ids.len();
+        let reply = if processed == 0 {
+            PeerResponse::Present
+        } else if target == self.member {
+            collect(self.disk, &ids)
+        } else {
+            self.peer(target, &PeerRequest::CollectGarbage(ids))
+        };
+        match reply {
+            PeerResponse::Present => Ok(Response::GarbageCollected { processed, next }),
+            _ => Err(Response::Unavailable),
+        }
+    }
+
+    fn fetch_any(&self, blob: Blob) -> Result<Vec<u8>, Response> {
+        if let PeerResponse::Data(bytes) = fetch(self.disk, blob) {
+            return Ok(bytes);
+        }
+        for peer in Member::ALL.into_iter().filter(|&peer| peer != self.member) {
+            if let PeerResponse::Data(bytes) = self.peer(peer, &PeerRequest::Fetch(blob))
+                && Content::of(&bytes) == blob.content
+            {
+                return Ok(bytes);
+            }
+        }
+        Err(Response::Unavailable)
+    }
+
+    fn store_on(&self, member: Member, blob: Blob, bytes: &[u8]) -> bool {
+        let reply = if member == self.member {
+            store(self.disk, blob, bytes)
+        } else {
+            self.peer(
+                member,
+                &PeerRequest::Store {
+                    blob,
+                    bytes: bytes.to_vec(),
+                },
+            )
+        };
+        matches!(reply, PeerResponse::Present)
+    }
+
+    fn peer(&self, member: Member, request: &PeerRequest) -> PeerResponse {
+        exchange(&socket(self.root, 'p', member), request, PEER_TIMEOUT)
+            .unwrap_or(PeerResponse::Unavailable)
+    }
+}

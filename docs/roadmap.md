@@ -1,0 +1,103 @@
+# FuseDB roadmap
+
+## Scope
+
+Build an OLTP database inspired by YDB: tablets own logical state, BlobStorage
+groups replicate immutable blobs, and VDisks store each replica using normal
+files. The initial cluster uses three replicas on separate hosts. PDisk,
+erasure coding, OLAP, Topics, and CDC are outside the initial scope.
+
+## 0. Local VDisk
+
+- [x] Append immutable records to bounded segment files, with checksums and a
+  sync before acknowledging writes. Use an in-memory index for the prototype.
+- [x] Test reopen, segment rotation, retry semantics, recovery of a partial
+  last record, and rejection of corrupted data.
+- [x] Add a seeded crash model that can interrupt writes and syncs. Compare
+  recovery against a simple reference model, including ambiguous writes whose
+  client did not receive a reply.
+- [x] Record the last published segment in a checksummed, atomically replaced
+  inventory. Detect the loss of a segment, including the latest one, as
+  long as the inventory remains present. Open legacy directories without an
+  inventory by scanning the existing files and then creating one.
+- [x] Store the closed-segment index in redb with a 16 MiB page cache. Commit
+  blob locations and the sealed segment's length in the same transaction. At
+  startup, check indexed file lengths and scan unindexed files one segment at
+  a time. The active segment uses an in-memory map.
+- [x] Add a [reproducible VDisk benchmark](vdisk-bench.md) and record initial
+  peak memory, reopen time, rebuild bandwidth, and Put latency at rotation.
+- [x] Add explicit durable batches to VDisk and test recovery across a
+  segment boundary.
+- [ ] Repeat on target hardware and at terabyte scale before claiming support
+  for large disks.
+
+The crash tests exercise the same append and recovery code as the Linux VDisk.
+The model distinguishes writes visible to the OS from synced data and
+directory entries. It can retain a prefix of unsynced appends on simulated
+power loss and model interruptions around atomic inventory replacement and an
+index transaction. The simulator models an index commit as all-or-nothing. It
+does not model arbitrary sector corruption, reordered bytes, or hardware that
+reports successful syncs without making them durable.
+
+## 1. Replicated BlobStorage
+
+- [x] Define the [BlobStorage v1 contract](blobstorage-v1.md): publish only
+  after two durable copies and a Raft metadata commit; fence tablets through
+  the metadata log and use linearizable reads to establish absence.
+- [x] Implement and test a deterministic metadata state machine for committed
+  fences, reservations, publication, and replay.
+- [x] Run three Raft nodes with persistent journals and local VDisks in one
+  process. Test replica loss, restart, request retries, partitions, fencing,
+  and repair over an in-process transport.
+- [x] [Compare the YDB write path](ydb-write-path.md) and remove `Reserve`
+  from new writes. Allocate IDs locally, stage copies in parallel, and commit
+  a single Raft publication per new blob.
+- [x] Stage and propose batches of independent writes in the in-process group.
+  [Benchmark](blobstorage-bench.md) their throughput and latency with concurrent
+  clients.
+- [ ] Collect independent requests into bounded batches in the replica writer.
+  Measure throughput and tail latency under concurrent group load on separate
+  hosts.
+- [x] Run a [local group](blobstorage-local.md) as three processes over private
+  Unix sockets, without RPC authentication. Verify automatic elections,
+  failover, and paginated repair after a process crash.
+- [ ] Add a multi-host transport and authenticate peers before exposing RPC
+  to untrusted networks.
+- [x] Collect retired journal payloads on each local VDisk with persistent
+  tombstones that prevent late repair from restoring retired IDs.
+- [x] [Checkpoint Raft metadata](blobstorage-v1.md#raft-metadata-snapshots),
+  truncate covered log entries, and let lagging members install the snapshot.
+- [x] Run local VDisk GC automatically, including after Raft catch-up.
+- [ ] Reclaim untracked staged copies, segment metadata, and retired IDs.
+
+## 2. Tablets and OLTP
+
+- [x] Run an [etcd-style KV tablet](kv-tablet.md) in a separate local process
+  with linearizable point and prefix reads, revision comparisons, and atomic
+  multi-key mutations. Recover from the committed journal and test lost
+  replies, owner fencing, and BlobStorage leader failover.
+- [x] Publish [replicated KV snapshots](kv-tablet.md#snapshots) with a fenced
+  pointer and recover from the latest checkpoint plus the journal tail.
+- [x] [Compact the tablet journal](kv-tablet.md#compact-the-journal) after a
+  committed checkpoint and verify recovery after collecting the retired blobs.
+- [x] Run KV snapshots and compaction automatically and verify maintenance
+  resumes after owner and leader loss. [Measure local tail latency](kv-maintenance-bench.md).
+- [x] Route a logical KV namespace by [static key ranges](kv-tablet.md#route-by-key),
+  page across shards, and recover an individual shard behind the same endpoint.
+- Add revision history, `Watch`, and leases to the KV layer.
+- [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
+  and single-shard transactions that survive owner replacement.
+- [x] Persist a versioned table catalog and static key-range routing for row
+  tables. [YDB schema and DataShard comparison](ydb-datashard.md)
+- [x] Store DataShard rows in [replicated SST blocks](datashard.md#sst-storage-and-recovery)
+  with selective reads, fenced manifest publication, and background
+  compaction and GC. [Measure memory, recovery, and tail latency](datashard-sst-bench.md).
+- Compare Blocked Bloom and Binary Fuse on the target workload.
+- Add shard splits and cross-shard transactions with explicitly documented
+  isolation and recovery semantics.
+
+## 3. SQL
+
+- [x] Expose the [initial SQL subset](datashard.md#run-with-psql) through the
+  PostgreSQL simple-query protocol. Verify table creation, multi-row insert,
+  owner restart, and reading committed rows through `psql`.

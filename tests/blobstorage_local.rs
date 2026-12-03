@@ -1,0 +1,1704 @@
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{io::Write, net::Shutdown, os::unix::net::UnixStream};
+
+use fusedb::blobstorage::local::{self, Request, Response};
+use fusedb::blobstorage::{Blob, BlobKey, Member, Rejection};
+use fusedb::datashard::{self as ds, ColumnDef, Mutation as RowMutation, TableDef, Type, Value};
+use fusedb::kv::{self, Compare, Mutation, Txn, TxnResult};
+
+const TABLET: u64 = 42;
+
+struct Cluster {
+    root: PathBuf,
+    children: [Option<Child>; 3],
+    auto_gc: bool,
+}
+
+impl Cluster {
+    fn start_all(root: PathBuf) -> Self {
+        Self::start_all_with_gc(root, true)
+    }
+
+    fn start_all_with_gc(root: PathBuf, auto_gc: bool) -> Self {
+        init(&root);
+        let mut cluster = Self {
+            root,
+            children: [None, None, None],
+            auto_gc,
+        };
+        for member in Member::ALL {
+            cluster.start(member);
+        }
+        cluster
+    }
+
+    fn start(&mut self, member: Member) {
+        let slot = &mut self.children[slot(member)];
+        assert!(slot.is_none());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fusedb-local"));
+        command.arg("serve").arg(&self.root).arg(id(member));
+        if !self.auto_gc {
+            command.arg("--no-auto-gc");
+        }
+        *slot = Some(command.stdin(Stdio::null()).spawn().unwrap());
+    }
+
+    fn stop(&mut self, member: Member) {
+        let mut child = self.children[slot(member)].take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
+    fn leader(&self) -> (Member, u64) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            for member in Member::ALL {
+                if self.children[slot(member)].is_some()
+                    && let Ok(Response::Status {
+                        leader: Some(leader),
+                        term,
+                    }) = local::call(&self.root, member, &Request::Status)
+                    && leader == member
+                {
+                    return (leader, term);
+                }
+            }
+            assert!(Instant::now() < deadline, "no leader elected");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn call(&self, member: Member, request: Request) -> Response {
+        local::call(&self.root, member, &request).unwrap()
+    }
+
+    fn fence(&self, leader: Member, expected_epoch: u64) -> Response {
+        self.call(
+            leader,
+            Request::Fence {
+                tablet: TABLET,
+                expected_epoch,
+                request_id: 10 + expected_epoch,
+            },
+        )
+    }
+
+    fn put(&self, leader: Member, key: u64, epoch: u64, bytes: &[u8]) -> Response {
+        self.call(
+            leader,
+            Request::Put {
+                key: blob_key(key),
+                epoch,
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    fn get(&self, leader: Member, key: u64) -> Response {
+        self.call(leader, Request::Get { key: blob_key(key) })
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().flatten() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn id(member: Member) -> &'static str {
+    match member {
+        Member::One => "1",
+        Member::Two => "2",
+        Member::Three => "3",
+    }
+}
+
+fn slot(member: Member) -> usize {
+    id(member).parse::<usize>().unwrap() - 1
+}
+
+fn blob_key(key: u64) -> BlobKey {
+    BlobKey {
+        tablet: TABLET,
+        key,
+    }
+}
+
+fn stored(response: Response) -> Blob {
+    let Response::Stored(blob) = response else {
+        panic!("expected Stored, got {response:?}")
+    };
+    blob
+}
+
+fn init(root: &Path) {
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_fusedb-local"))
+            .arg("init")
+            .arg(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn separate_processes_elect_recover_and_repair_after_a_leader_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+
+    let (old_leader, old_term) = cluster.leader();
+    assert_eq!(cluster.fence(old_leader, 0), Response::Fenced(1));
+    let before = stored(cluster.put(old_leader, 1, 1, b"before"));
+    cluster.stop(old_leader);
+
+    let (leader, term) = cluster.leader();
+    assert_ne!(leader, old_leader);
+    assert!(term > old_term);
+    assert_eq!(
+        cluster.get(leader, 1),
+        Response::Data(Some(b"before".to_vec()))
+    );
+    assert_eq!(
+        cluster.put(leader, 1, 1, b"before"),
+        Response::Stored(before)
+    );
+    assert_eq!(cluster.fence(leader, 1), Response::Fenced(2));
+    assert_eq!(
+        cluster.put(leader, 2, 1, b"stale"),
+        Response::Rejected(Rejection::StaleEpoch { current: 2 })
+    );
+    assert_eq!(cluster.get(leader, 2), Response::Data(None));
+    let after = stored(cluster.put(leader, 2, 2, b"after"));
+    for key in 3..=6 {
+        stored(cluster.put(leader, key, 2, b"another"));
+    }
+
+    cluster.start(old_leader);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let next = loop {
+        let reply = cluster.call(
+            leader,
+            Request::Repair {
+                target: old_leader,
+                after: None,
+            },
+        );
+        match reply {
+            Response::Repaired {
+                copied: 3,
+                next: Some(next),
+            } => break next,
+            Response::Unavailable if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            _ => panic!("unexpected first repair reply: {reply:?}"),
+        }
+    };
+    assert_eq!(next, blob_key(4));
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Repair {
+                target: old_leader,
+                after: Some(next)
+            }
+        ),
+        Response::Repaired {
+            copied: 2,
+            next: None
+        }
+    );
+
+    cluster.stop(leader);
+    let (leader, _) = cluster.leader();
+    assert_eq!(
+        cluster.get(leader, 2),
+        Response::Data(Some(b"after".to_vec()))
+    );
+    assert_eq!(cluster.put(leader, 2, 2, b"after"), Response::Stored(after));
+
+    let follower = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader && cluster.children[slot(member)].is_some())
+        .unwrap();
+    cluster.stop(follower);
+    assert!(matches!(
+        cluster.get(leader, 99),
+        Response::Unavailable | Response::NotLeader { .. }
+    ));
+
+    // Inspect the repaired replica's data directly; a Get could use another disk.
+    if cluster.children[slot(old_leader)].is_some() {
+        cluster.stop(old_leader);
+    }
+    let disk =
+        fusedb::VDisk::open(cluster.root.join(format!("member-{}", id(old_leader)))).unwrap();
+    assert_eq!(
+        disk.get(after.physical_id).unwrap().as_deref(),
+        Some(b"after".as_slice())
+    );
+}
+
+struct KvProcess(Child);
+
+impl KvProcess {
+    fn start(root: &Path, instance: &str) -> Self {
+        Self::start_with_interval(root, instance, 0)
+    }
+
+    fn start_with_interval(root: &Path, instance: &str, entries: u64) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+                .arg("serve")
+                .arg(root)
+                .arg(instance)
+                .arg(TABLET.to_string())
+                .arg(entries.to_string())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for KvProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn eventually<T>(mut probe: impl FnMut() -> Option<T>, reason: &str) -> T {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(result) = probe() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "{reason}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn send_without_reading_reply(root: &Path, instance: &str, request: &kv::Request) {
+    let mut stream = UnixStream::connect(root.join(format!("kv-{instance}.sock"))).unwrap();
+    let bytes = postcard::to_allocvec(request).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32).to_le_bytes())
+        .unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.shutdown(Shutdown::Both).unwrap();
+}
+
+#[test]
+fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    cluster.leader();
+    let root = &cluster.root;
+    let start = || {
+        KvProcess(
+            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
+                .arg("serve")
+                .arg(root)
+                .arg("0")
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let owner = start();
+    let name = || "accounts".to_string();
+    let call = |request| ds::call(root, &request).unwrap();
+    let open = |request: &ds::Request| {
+        eventually(|| ds::call(root, request).ok(), "DataShard did not start")
+    };
+    let define = ds::Request::Create {
+        request_id: 90,
+        table: name(),
+        definition: TableDef {
+            columns: vec![
+                ColumnDef {
+                    name: "note".into(),
+                    ty: Type::Text,
+                    nullable: true,
+                },
+                ColumnDef {
+                    name: "id".into(),
+                    ty: Type::Uint64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "balance".into(),
+                    ty: Type::Int64,
+                    nullable: false,
+                },
+            ],
+            primary_key: "id".into(),
+            splits: vec![100],
+        },
+    };
+    let Ok(ds::Reply::Table(schema)) = open(&define) else {
+        panic!("table was not created")
+    };
+    assert_eq!(
+        (
+            schema.schema_version,
+            schema.partition_version,
+            schema.primary_key
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!(
+        schema
+            .partitions
+            .iter()
+            .map(|s| s.start)
+            .collect::<Vec<_>>(),
+        [0, 100]
+    );
+    let row = |key, balance| vec![Value::Null, Value::Uint64(key), Value::Int64(balance)];
+    let txn = |request_id, mutations| ds::Request::Transact {
+        request_id,
+        table: name(),
+        mutations,
+    };
+    let get = |key| ds::Request::Get { table: name(), key };
+    let range = |start, limit| ds::Request::Range {
+        table: name(),
+        start,
+        end: None,
+        limit,
+    };
+    let initial = || txn(1, vec![RowMutation::Insert(row(1, -10))]);
+    let seeded = call(initial());
+    assert!(matches!(
+        seeded,
+        Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
+    ));
+    // An old DataShard used the same KV journal and full snapshot as this binary.
+    drop(owner);
+    let legacy = KvProcess(
+        Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+            .arg("serve")
+            .arg(root)
+            .arg("legacy")
+            .arg(schema.partitions[0].tablet.to_string())
+            .arg("0")
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "legacy", &kv::Request::Snapshot).ok(),
+            "legacy owner unavailable"
+        ),
+        Ok(kv::Reply::Snapshot {
+            key: 3,
+            revision: 2
+        })
+    );
+    assert_eq!(
+        kv::local::call(root, "legacy", &kv::Request::Compact).unwrap(),
+        Ok(kv::Reply::Compacted { before: 3 })
+    );
+    drop(legacy);
+    let owner = start();
+    assert_eq!(open(&get(1)), Ok(ds::Reply::Row(Some(row(1, -10)))));
+    assert_eq!(call(initial()), seeded);
+    let Ok(ds::Reply::Snapshot { key: checkpoint }) = call(ds::Request::Snapshot {
+        table: name(),
+        key: 1,
+    }) else {
+        panic!("snapshot not committed")
+    };
+    assert_eq!(
+        call(ds::Request::Compact {
+            table: name(),
+            key: 1
+        }),
+        Ok(ds::Reply::Compacted { before: checkpoint })
+    );
+    let tail = || {
+        txn(
+            2,
+            vec![
+                RowMutation::Upsert(row(1, 10)),
+                RowMutation::Insert(row(2, 20)),
+            ],
+        )
+    };
+    let committed = call(tail());
+    assert!(matches!(
+        committed,
+        Ok(ds::Reply::Transaction(TxnResult { changed: 2, .. }))
+    ));
+    assert!(call(txn(1, vec![RowMutation::Insert(row(u64::MAX, 50))])).is_ok());
+    assert_eq!(
+        call(txn(
+            3,
+            vec![RowMutation::Delete(1), RowMutation::Delete(u64::MAX)]
+        )),
+        Err(ds::Error::CrossShardTransaction)
+    );
+    let duplicate = || {
+        txn(
+            4,
+            vec![RowMutation::Insert(row(1, 1000)), RowMutation::Delete(2)],
+        )
+    };
+    assert_eq!(call(duplicate()), Err(ds::Error::DuplicateKey));
+    assert_eq!(
+        call(txn(
+            5,
+            vec![RowMutation::Upsert(vec![
+                Value::Null,
+                Value::Uint64(1),
+                Value::Null
+            ])]
+        )),
+        Err(ds::Error::InvalidInput)
+    );
+
+    drop(owner);
+    let _restored = start();
+    assert_eq!(open(&define), Ok(ds::Reply::Table(schema.clone())));
+    assert_eq!(
+        call(ds::Request::Describe { table: name() }),
+        Ok(ds::Reply::Table(schema))
+    );
+    assert_eq!(call(tail()), committed);
+    assert_eq!(call(initial()), seeded);
+    assert_eq!(call(duplicate()), Err(ds::Error::DuplicateKey));
+    assert_eq!(call(get(2)), Ok(ds::Reply::Row(Some(row(2, 20)))));
+    assert_eq!(
+        call(range(0, 2)),
+        Ok(ds::Reply::Range {
+            rows: vec![row(1, 10), row(2, 20)],
+            next: Some(3)
+        })
+    );
+    assert_eq!(
+        call(range(3, 1)),
+        Ok(ds::Reply::Range {
+            rows: vec![row(u64::MAX, 50)],
+            next: None
+        })
+    );
+    assert!(matches!(
+        call(txn(6, vec![RowMutation::Delete(2)])),
+        Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
+    ));
+    assert_eq!(call(get(2)), Ok(ds::Reply::Row(None)));
+}
+
+#[test]
+fn datashard_psql_reads_committed_rows_after_owner_restart() {
+    if let Err(error) = Command::new("psql").arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        eprintln!("skipping PostgreSQL client check: psql is not installed");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    cluster.leader();
+    let root = &cluster.root;
+    let start = |mode| {
+        KvProcess(
+            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
+                .arg(mode)
+                .arg(root)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let owner = start("serve");
+    let _pg = start("pg");
+    let psql = |sql| {
+        Command::new("psql")
+            .args([
+                "-X",
+                "-w",
+                "-A",
+                "-t",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "fusedb",
+                "-d",
+                "fusedb",
+                "-p",
+                "5432",
+            ])
+            .arg("-h")
+            .arg(root)
+            .arg("-c")
+            .arg(sql)
+            .output()
+            .unwrap()
+    };
+    let query = |sql| {
+        let output = psql(sql);
+        assert!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let probe = ds::Request::Describe {
+        table: "items".into(),
+    };
+    let ready = || {
+        eventually(
+            || ds::call(root, &probe).ok(),
+            "table service did not start",
+        )
+    };
+    assert_eq!(ready(), Err(ds::Error::TableNotFound));
+    eventually(
+        || psql(";").status.success().then_some(()),
+        "pg listener did not start",
+    );
+    assert_eq!(
+        query(
+            "CREATE TABLE items (id UINT64 PRIMARY KEY, label TEXT, active BOOL, amount BIGINT NOT NULL) SPLIT AT (100);"
+        ),
+        "CREATE TABLE\n"
+    );
+    assert_eq!(
+        query(
+            "INSERT INTO items (id,label,active,amount) VALUES (1,'a''b',true,-5),(2,NULL,false,6)"
+        ),
+        "INSERT 0 2\n"
+    );
+    assert!(matches!(
+        ds::call(
+            root,
+            &ds::Request::Snapshot {
+                table: "items".into(),
+                key: 1
+            }
+        )
+        .unwrap(),
+        Ok(ds::Reply::Snapshot { .. })
+    ));
+    assert_eq!(
+        query("UPSERT INTO items VALUES (100,'boundary',true,8)"),
+        "INSERT 0 1\n"
+    );
+    assert!(
+        !psql("INSERT INTO items VALUES (3,'x',true,1), (101,'y',true,2)")
+            .status
+            .success()
+    );
+    assert_eq!(query("SELECT id FROM items WHERE id = 3"), "");
+
+    drop(owner);
+    let _restored = start("serve");
+    assert!(matches!(ready(), Ok(ds::Reply::Table(_))));
+    assert_eq!(
+        query(
+            "SELECT id, label, active, amount FROM items WHERE id >= 1 AND id <= 100 ORDER BY id;"
+        ),
+        "1|a'b|t|-5\n2||f|6\n100|boundary|t|8\n"
+    );
+    assert_eq!(query("DELETE FROM items WHERE id = 2"), "DELETE 1\n");
+    assert_eq!(
+        query("SELECT id FROM items WHERE id < 100 ORDER BY id LIMIT 2"),
+        "1\n"
+    );
+}
+
+#[test]
+#[ignore = "writes over 128 MiB to a three-member cluster; requires psql"]
+fn datashard_sst_large_table_survives_interrupted_merge() {
+    use fusedb::blobstorage::SstCheckpoint;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let root = cluster.root.clone();
+    let start = |mode, option| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"));
+        command.arg(mode).arg(&root).arg(option);
+        KvProcess(command.spawn().unwrap())
+    };
+    let owner = start("serve", "0");
+    let _pg = start("pg", "5432");
+    let name = || "large_table".to_owned();
+    let create = ds::Request::Create {
+        request_id: 1,
+        table: name(),
+        definition: TableDef {
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ty: Type::Uint64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".into(),
+                    ty: Type::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: "id".into(),
+            splits: vec![],
+        },
+    };
+    let ds::Reply::Table(table) =
+        eventually(|| ds::call(&root, &create).ok(), "owner unavailable").unwrap()
+    else {
+        panic!("missing table")
+    };
+    let tablet = table.partitions[0].tablet;
+    let call = |request| ds::call(&root, &request).unwrap().unwrap();
+    let payload = "x".repeat(60 * 1024);
+    for batch in 0..70 {
+        call(ds::Request::Transact {
+            request_id: batch + 1,
+            table: name(),
+            mutations: (1..=32)
+                .map(|i| {
+                    RowMutation::Upsert(vec![
+                        Value::Uint64(batch * 32 + i),
+                        Value::Text(payload.clone()),
+                    ])
+                })
+                .collect(),
+        });
+    }
+    assert!(70 * 32 * payload.len() > 128 * 1024 * 1024);
+    let snapshot = || ds::Request::Snapshot {
+        table: name(),
+        key: 1,
+    };
+    call(snapshot());
+    // Three runs make the next automatic flush perform a full merge.
+    for id in 1..=2 {
+        call(ds::Request::Transact {
+            request_id: 70 + id,
+            table: name(),
+            mutations: vec![RowMutation::Upsert(vec![
+                Value::Uint64(id),
+                Value::Text(payload.clone()),
+            ])],
+        });
+        call(snapshot());
+    }
+    let checkpoint =
+        |member| match local::call(&root, member, &Request::RecoverSst { tablet }).unwrap() {
+            Response::SstRecovery {
+                checkpoint: Some(checkpoint),
+                staged_blocks,
+                ..
+            } => (checkpoint, staged_blocks),
+            response => panic!("unexpected recovery state: {response:?}"),
+        };
+    let (first, 0) = checkpoint(leader) else {
+        panic!("SST was not published")
+    };
+    let stat = || ds::Request::StorageStats {
+        table: name(),
+        key: 1,
+    };
+    assert!(matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.runs == 3));
+    drop(owner);
+    let owner = start("serve", "1");
+    eventually(
+        || ds::call(&root, &stat()).ok().and_then(Result::ok),
+        "automatic owner unavailable",
+    );
+    let tail = || ds::Request::Transact {
+        request_id: 100,
+        table: name(),
+        mutations: vec![
+            RowMutation::Delete(1),
+            RowMutation::Upsert(vec![Value::Uint64(2), Value::Text("new".into())]),
+            RowMutation::Upsert(vec![Value::Uint64(2241), Value::Text("tail".into())]),
+        ],
+    };
+    let committed = call(tail());
+    eventually(
+        || {
+            let (current, staged) = checkpoint(leader);
+            assert_eq!(current, first);
+            (staged > 0).then_some(())
+        },
+        "merge did not stage blocks",
+    );
+    let during_merge = || ds::Request::Transact {
+        request_id: 101,
+        table: name(),
+        mutations: vec![RowMutation::Upsert(vec![
+            Value::Uint64(2242),
+            Value::Text("during merge".into()),
+        ])],
+    };
+    let concurrent_commit = call(during_merge());
+    assert!(matches!(
+        concurrent_commit,
+        ds::Reply::Transaction(TxnResult { changed: 1, .. })
+    ));
+    assert!(
+        matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.flushing && stats.checkpoint_through == first.through)
+    );
+    drop(owner);
+    let (still, staged) = checkpoint(leader);
+    assert_eq!(still, first);
+    assert!(staged > 0);
+
+    // Force a restart from persisted Raft metadata as well as a new tablet epoch.
+    assert!(matches!(
+        cluster.call(leader, Request::CheckpointRaft),
+        Response::RaftCheckpoint { .. }
+    ));
+    cluster.stop(leader);
+    cluster.start(leader);
+    let (leader, _) = cluster.leader();
+    let owner = start("serve", "0");
+    let get = || ds::Request::Get {
+        table: name(),
+        key: 2,
+    };
+    assert_eq!(
+        eventually(
+            || ds::call(&root, &get()).ok().and_then(Result::ok),
+            "failed to reopen SST shard"
+        ),
+        ds::Reply::Row(Some(vec![Value::Uint64(2), Value::Text("new".into())]))
+    );
+    assert_eq!(checkpoint(leader), (first, 0));
+    assert_eq!(call(tail()), committed);
+    assert_eq!(call(during_merge()), concurrent_commit);
+    assert_eq!(
+        call(ds::Request::Get {
+            table: name(),
+            key: 1
+        }),
+        ds::Reply::Row(None)
+    );
+    // Check every acknowledged row after recovery, including the values in
+    // the original SST, the overrides, and the write made during compaction.
+    let mut start_key = 0;
+    let mut expected_key = 2;
+    loop {
+        let ds::Reply::Range { rows, next } = call(ds::Request::Range {
+            table: name(),
+            start: start_key,
+            end: None,
+            limit: 64,
+        }) else {
+            panic!("large shard scan failed")
+        };
+        for row in rows {
+            let expected_value = match expected_key {
+                2 => "new",
+                2241 => "tail",
+                2242 => "during merge",
+                _ => &payload,
+            };
+            assert!(
+                matches!(row.as_slice(), [Value::Uint64(key), Value::Text(value)] if *key == expected_key && value == expected_value),
+                "unexpected recovered row at key {expected_key}"
+            );
+            expected_key += 1;
+        }
+        let Some(next) = next else { break };
+        assert_eq!(next, expected_key);
+        start_key = next;
+    }
+    assert_eq!(expected_key, 2243);
+    let query = |sql| {
+        let output = Command::new("psql")
+            .args([
+                "-XAwqt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                "fusedb",
+                "-d",
+                "fusedb",
+                "-h",
+            ])
+            .arg(&root)
+            .args(["-p", "5432", "-c", sql])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        query("SELECT id FROM large_table WHERE id >= 2239 ORDER BY id"),
+        "2239\n2240\n2241\n2242\n"
+    );
+    assert_eq!(
+        query("SELECT payload FROM large_table WHERE id = 2240"),
+        format!("{payload}\n")
+    );
+
+    // Merge all runs. The old manifest is no longer readable and the deletion
+    // must remain visible after a second recovery.
+    call(ds::Request::Compact {
+        table: name(),
+        key: 1,
+    });
+    let (SstCheckpoint { through, .. }, 0) = checkpoint(leader) else {
+        panic!("merge not published")
+    };
+    assert_eq!(through, first.through + 2);
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Get {
+                key: BlobKey {
+                    tablet,
+                    key: first.manifest
+                }
+            }
+        ),
+        Response::Data(None)
+    );
+    drop(owner);
+    let _restored = start("serve", "0");
+    eventually(
+        || ds::call(&root, &get()).ok().and_then(Result::ok),
+        "merged SST did not recover",
+    );
+    assert_eq!(
+        query("SELECT id FROM large_table WHERE id < 4 ORDER BY id"),
+        "2\n3\n"
+    );
+}
+
+#[test]
+fn sst_gc_reclaims_replaced_and_abandoned_blocks() {
+    use fusedb::blobstorage::SstCheckpoint;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let tablet = (1 << 63) + 1;
+    let key = |key| BlobKey { tablet, key };
+    let fence = |expected_epoch| {
+        cluster.call(
+            leader,
+            Request::Fence {
+                tablet,
+                expected_epoch,
+                request_id: expected_epoch,
+            },
+        )
+    };
+    let stage = |epoch, base, byte| {
+        let Response::SstStaged(id) = cluster.call(
+            leader,
+            Request::StageSst {
+                tablet,
+                epoch,
+                base,
+                bytes: vec![byte; 16 * 1024],
+            },
+        ) else {
+            panic!("SST not staged")
+        };
+        id
+    };
+    let publish = |epoch, base, manifest| {
+        let checkpoint = SstCheckpoint {
+            manifest,
+            through: 1,
+        };
+        assert_eq!(
+            cluster.call(
+                leader,
+                Request::PublishSst {
+                    tablet,
+                    epoch,
+                    base,
+                    checkpoint,
+                    blocks: vec![],
+                }
+            ),
+            Response::SstPublished(checkpoint)
+        );
+    };
+    assert_eq!(fence(0), Response::Fenced(1));
+    let _journal = stored(cluster.call(
+        leader,
+        Request::Put {
+            key: key(1),
+            epoch: 1,
+            bytes: vec![10; 16 * 1024],
+        },
+    ));
+    let old = stage(1, None, 20);
+    publish(1, None, old);
+    let abandoned = stage(1, Some(old), 30);
+
+    // All records above were stored on the leader in order. Check one byte
+    // at least a page inside each payload, where GC can punch a full block.
+    let segment = std::fs::File::open(cluster.root.join(format!(
+        "member-{}/segment-00000000000000000000.dat",
+        id(leader)
+    )))
+    .unwrap();
+    let probe = |record: u64| {
+        let mut byte = [0];
+        segment
+            .read_exact_at(&mut byte, record * (16 * 1024 + 24) + 24 + 4096)
+            .unwrap();
+        byte[0]
+    };
+    assert_eq!((probe(1), probe(2)), (20, 30));
+
+    assert_eq!(fence(1), Response::Fenced(2));
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Get {
+                key: key(abandoned)
+            }
+        ),
+        Response::Data(None)
+    );
+    let replacement = stage(2, Some(old), 40);
+    publish(2, Some(old), replacement);
+    eventually(
+        || (probe(1) == 0 && probe(2) == 0).then_some(()),
+        "VDisk did not reclaim retired SSTs",
+    );
+    assert_eq!(
+        cluster.call(leader, Request::Get { key: key(old) }),
+        Response::Data(None)
+    );
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Get {
+                key: key(replacement)
+            }
+        ),
+        Response::Data(Some(vec![40; 16 * 1024]))
+    );
+}
+
+#[test]
+fn kv_routes_by_key_and_recovers_one_shard_behind_the_same_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let root = &cluster.root;
+    let start = |command, args: &[&str]| {
+        KvProcess(
+            Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+                .arg(command)
+                .arg(root)
+                .args(args)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let _left = start("serve-shard", &["42", "0"]);
+    let right = start("serve-shard", &["43", "0"]);
+    let _router = start("serve-router", &["store", "42", "m", "43"]);
+    let call = |request: &kv::Request| kv::local::call(root, "store", request).unwrap();
+    let get = |key: &[u8]| kv::Request::Get { key: key.to_vec() };
+    for key in [b"a", b"m"] {
+        eventually(
+            || match kv::local::call(root, "store", &get(key)) {
+                Ok(Ok(kv::Reply::Get { entry: None, .. })) => Some(()),
+                _ => None,
+            },
+            "routed shard did not start",
+        );
+    }
+
+    let put = |request_id, key: &[u8]| kv::Request::Put {
+        request_id,
+        key: key.to_vec(),
+        value: key.to_vec(),
+    };
+    let original = call(&put(1, b"a"));
+    assert_eq!(original, call(&put(1, b"m"))); // IDs and revisions are shard-local.
+    assert!(matches!(
+        original,
+        Ok(kv::Reply::Txn(TxnResult { revision: 1, .. }))
+    ));
+    let snapshot = kv::Request::SnapshotShard { key: b"m".to_vec() };
+    assert!(matches!(
+        call(&snapshot),
+        Ok(kv::Reply::Snapshot { key: 2, .. })
+    ));
+    assert_eq!(
+        call(&kv::Request::CompactShard { key: b"m".to_vec() }),
+        Ok(kv::Reply::Compacted { before: 2 })
+    );
+    assert!(matches!(
+        cluster.call(leader, Request::TabletRecovery { tablet: TABLET }),
+        Response::TabletRecovery {
+            last_key: Some(1),
+            snapshot_key: None,
+            ..
+        }
+    ));
+
+    let tail = kv::Request::Txn {
+        request_id: 2,
+        txn: Txn {
+            compares: vec![Compare {
+                key: b"m".to_vec(),
+                mod_revision: 1,
+            }],
+            success: vec![Mutation::Put {
+                key: b"ma".to_vec(),
+                value: b"tail".to_vec(),
+            }],
+            ..Txn::default()
+        },
+    };
+    let committed = call(&tail);
+    assert!(matches!(
+        committed,
+        Ok(kv::Reply::Txn(TxnResult {
+            succeeded: true,
+            revision: 2,
+            ..
+        }))
+    ));
+    assert_eq!(
+        call(&kv::Request::Txn {
+            request_id: 3,
+            txn: Txn {
+                compares: vec![Compare {
+                    key: b"m".to_vec(),
+                    mod_revision: 1
+                }],
+                success: vec![Mutation::Delete { key: b"m".to_vec() }],
+                failure: vec![Mutation::Delete { key: b"a".to_vec() }],
+            },
+        }),
+        Err(kv::Error::CrossShardTransaction)
+    );
+
+    let range = |prefix: &[u8], after: Option<&[u8]>, limit| kv::Request::Range {
+        prefix: prefix.to_vec(),
+        after: after.map(<[u8]>::to_vec),
+        limit,
+    };
+    let page = |request, keys: &[&[u8]], cursor: Option<&[u8]>| {
+        let Ok(kv::Reply::ShardedRange { entries, next }) = call(&request) else {
+            panic!("expected a routed range page: {request:?}");
+        };
+        let actual: Vec<_> = entries.iter().map(|entry| entry.key.as_slice()).collect();
+        assert_eq!(actual, keys);
+        assert_eq!(next.as_deref(), cursor);
+    };
+    page(range(b"", None, 1), &[b"a"], Some(b"a"));
+    page(range(b"", None, 2), &[b"a", b"m"], Some(b"m"));
+    page(range(b"", Some(b"m"), 2), &[b"ma"], None);
+    page(range(b"m", None, 2), &[b"m", b"ma"], None);
+
+    drop(right);
+    assert_eq!(call(&get(b"m")), Err(kv::Error::Unavailable));
+    assert_eq!(call(&range(b"", None, 2)), Err(kv::Error::Unavailable));
+    page(range(b"a", None, 2), &[b"a"], None);
+
+    let _right = start("serve-shard", &["43", "0"]);
+    eventually(
+        || (call(&tail) == committed).then_some(()),
+        "recovered shard did not deduplicate the journal tail",
+    );
+    assert_eq!(call(&put(1, b"m")), original);
+    page(range(b"", None, 3), &[b"a", b"m", b"ma"], None);
+    assert!(matches!(
+        call(&kv::Request::Delete {
+            request_id: 4,
+            key: b"m".to_vec()
+        }),
+        Ok(kv::Reply::Txn(TxnResult {
+            revision: 3,
+            changed: 1,
+            ..
+        }))
+    ));
+    page(range(b"", None, 3), &[b"a", b"ma"], None);
+}
+
+#[test]
+fn automatic_maintenance_recovers_after_owner_and_leader_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, term) = cluster.leader();
+    let lagging = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader)
+        .unwrap();
+    let other = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader && member != lagging)
+        .unwrap();
+    let root = cluster.root.clone();
+    let owner = KvProcess::start(&root, "a");
+    let payload = vec![42; 16 * 1024];
+    let seed = kv::Request::Put {
+        request_id: 1,
+        key: b"key".to_vec(),
+        value: payload.clone(),
+    };
+    let original = eventually(
+        || kv::local::call(&root, "a", &seed).ok(),
+        "KV a did not start",
+    );
+    assert!(matches!(
+        original,
+        Ok(kv::Reply::Txn(TxnResult { revision: 1, .. }))
+    ));
+    let blob = stored(cluster.put(
+        leader,
+        1,
+        1,
+        &match cluster.get(leader, 1) {
+            Response::Data(Some(bytes)) => bytes,
+            response => panic!("cannot read first journal entry: {response:?}"),
+        },
+    ));
+    for target in Member::ALL {
+        assert!(matches!(
+            cluster.call(
+                leader,
+                Request::Repair {
+                    target,
+                    after: None
+                }
+            ),
+            Response::Repaired { next: None, .. }
+        ));
+    }
+    // Ensure the offline member starts with bytes to reclaim and misses the
+    // removal command. Inspect the first payload directly across processes.
+    let payload_byte = |member| {
+        let segment = root.join(format!(
+            "member-{}/segment-00000000000000000000.dat",
+            id(member)
+        ));
+        let file = std::fs::File::open(segment).unwrap();
+        let mut physical_id = [0; 8];
+        file.read_exact_at(&mut physical_id, 8).unwrap();
+        assert_eq!(u64::from_le_bytes(physical_id), blob.physical_id);
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, 4096).unwrap();
+        byte[0]
+    };
+    for member in Member::ALL {
+        assert_eq!(payload_byte(member), 42);
+    }
+    cluster.stop(lagging);
+    send_without_reading_reply(&root, "a", &kv::Request::Snapshot);
+    eventually(
+        || {
+            matches!(
+                cluster.call(leader, Request::TabletRecovery { tablet: TABLET }),
+                Response::TabletRecovery {
+                    snapshot_key: Some(2),
+                    ..
+                }
+            )
+            .then_some(())
+        },
+        "first snapshot not published",
+    );
+    assert!(matches!(cluster.get(leader, 1), Response::Data(Some(_))));
+    drop(owner);
+
+    let _owner = KvProcess::start_with_interval(&root, "b", 4);
+    eventually(
+        || (cluster.get(leader, 1) == Response::Data(None)).then_some(()),
+        "new owner did not compact existing snapshot while idle",
+    );
+    eventually(
+        || (payload_byte(leader) == 0 && payload_byte(other) == 0).then_some(()),
+        "available VDisks did not collect the prefix",
+    );
+    assert_eq!(payload_byte(lagging), 42);
+    let Response::RaftCheckpoint { index } = cluster.call(leader, Request::CheckpointRaft) else {
+        panic!("Raft checkpoint failed");
+    };
+    cluster.start(lagging);
+    eventually(
+        || match local::call(&root, lagging, &Request::CheckpointRaft) {
+            Ok(Response::RaftCheckpoint { index: applied }) if applied >= index => Some(()),
+            _ => None,
+        },
+        "offlined VDisk did not install updated Raft metadata",
+    );
+    cluster.stop(leader);
+    let (new_leader, new_term) = cluster.leader();
+    assert!(new_term > term);
+    eventually(
+        || (payload_byte(lagging) == 0).then_some(()),
+        "restarted VDisk did not collect the prefix",
+    );
+    assert_eq!(kv::local::call(&root, "b", &seed).unwrap(), original);
+    assert_eq!(
+        cluster.put(new_leader, 1, 2, b"late"),
+        Response::Rejected(Rejection::Compacted)
+    );
+    assert!(matches!(
+        cluster.call(
+            new_leader,
+            Request::Repair {
+                target: lagging,
+                after: None
+            }
+        ),
+        Response::Repaired {
+            copied: 0..=1,
+            next: None
+        }
+    ));
+
+    for id in 2..=5 {
+        assert!(matches!(
+            kv::local::call(
+                &root,
+                "b",
+                &kv::Request::Put {
+                    request_id: id,
+                    key: b"key".to_vec(),
+                    value: payload.clone(),
+                }
+            )
+            .unwrap(),
+            Ok(kv::Reply::Txn(_))
+        ));
+    }
+    eventually(
+        || {
+            matches!(
+                cluster.call(new_leader, Request::TabletRecovery { tablet: TABLET }),
+                Response::TabletRecovery {
+                    epoch: 2,
+                    snapshot_key: Some(7),
+                    ..
+                }
+            )
+            .then_some(())
+        },
+        "automatic snapshot not published at threshold",
+    );
+    eventually(
+        || (cluster.get(new_leader, 2) == Response::Data(None)).then_some(()),
+        "automatic snapshot prefix not compacted while idle",
+    );
+    cluster.stop(lagging);
+    let mut disk = fusedb::VDisk::open(root.join(format!("member-{}", id(lagging)))).unwrap();
+    assert_eq!(disk.get(blob.physical_id).unwrap(), None);
+    assert!(disk.put(blob.physical_id, &payload).is_err());
+}
+
+fn config_txn(request_id: u64) -> kv::Request {
+    kv::Request::Txn {
+        request_id,
+        txn: Txn {
+            compares: vec![Compare {
+                key: b"/config/retries".to_vec(),
+                mod_revision: 0,
+            }],
+            success: vec![
+                Mutation::Put {
+                    key: b"/config/timeout".to_vec(),
+                    value: b"30".to_vec(),
+                },
+                Mutation::Put {
+                    key: b"/config/retries".to_vec(),
+                    value: b"3".to_vec(),
+                },
+            ],
+            failure: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn kv_transaction_survives_lost_reply_and_owner_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let root = &cluster.root;
+    let a = KvProcess::start(root, "a");
+    let get = kv::Request::Get {
+        key: b"/config/timeout".to_vec(),
+    };
+    let call = |instance, request: &kv::Request| kv::local::call(root, instance, request).unwrap();
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "a", &get).ok(),
+            "KV a did not start"
+        ),
+        Ok(kv::Reply::Get {
+            revision: 0,
+            entry: None
+        })
+    );
+
+    // Transmit a valid request and close the connection without reading its
+    // response. Observe only the BlobStorage head before killing the tablet.
+    send_without_reading_reply(root, "a", &config_txn(10));
+    eventually(
+        || match cluster.call(leader, Request::TabletHead { tablet: TABLET }) {
+            Response::TabletHead {
+                epoch: 1,
+                last_key: Some(1),
+            } => Some(()),
+            _ => None,
+        },
+        "transaction did not commit",
+    );
+    drop(a);
+
+    let _b = KvProcess::start(root, "b");
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "b", &config_txn(10)).ok(),
+            "KV b did not start"
+        ),
+        Ok(kv::Reply::Txn(TxnResult {
+            succeeded: true,
+            revision: 1,
+            changed: 2
+        }))
+    );
+    assert_eq!(
+        call(
+            "b",
+            &kv::Request::Delete {
+                request_id: 10,
+                key: b"/config/retries".to_vec()
+            }
+        ),
+        Err(kv::Error::RequestConflict)
+    );
+    // The same comparison now fails. Persist its result without increasing
+    // the KV revision, then remove the key that made the comparison fail.
+    let failed = Ok(kv::Reply::Txn(TxnResult {
+        succeeded: false,
+        revision: 1,
+        changed: 0,
+    }));
+    assert_eq!(call("b", &config_txn(11)), failed);
+
+    let range = |after| kv::Request::Range {
+        prefix: b"/config/".to_vec(),
+        after,
+        limit: 1,
+    };
+    let retries = b"/config/retries".to_vec();
+    assert_eq!(
+        call("b", &range(None)),
+        Ok(kv::Reply::Range {
+            revision: 1,
+            entries: vec![kv::Entry {
+                key: retries.clone(),
+                value: b"3".to_vec(),
+                mod_revision: 1
+            }],
+            next: Some(retries.clone()),
+        })
+    );
+    assert_eq!(
+        call("b", &range(Some(retries.clone()))),
+        Ok(kv::Reply::Range {
+            revision: 1,
+            entries: vec![kv::Entry {
+                key: b"/config/timeout".to_vec(),
+                value: b"30".to_vec(),
+                mod_revision: 1
+            }],
+            next: None,
+        })
+    );
+    let delete = kv::Request::Delete {
+        request_id: 12,
+        key: retries.clone(),
+    };
+    assert_eq!(
+        call("b", &delete),
+        Ok(kv::Reply::Txn(TxnResult {
+            succeeded: true,
+            revision: 2,
+            changed: 1
+        }))
+    );
+
+    let _c = KvProcess::start(root, "c");
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "c", &config_txn(11)).ok(),
+            "KV c did not start"
+        ),
+        failed
+    );
+    assert_eq!(call("b", &get), Err(kv::Error::StaleEpoch { current: 3 }));
+    assert_eq!(
+        call("b", &config_txn(13)),
+        Err(kv::Error::StaleEpoch { current: 3 })
+    );
+
+    let put = kv::Request::Put {
+        request_id: 13,
+        key: retries,
+        value: b"5".to_vec(),
+    };
+    cluster.stop(leader);
+    cluster.leader();
+    let root = &cluster.root;
+    assert_eq!(
+        kv::local::call(root, "c", &put).unwrap(),
+        Ok(kv::Reply::Txn(TxnResult {
+            succeeded: true,
+            revision: 3,
+            changed: 1
+        }))
+    );
+
+    let (leader, _) = cluster.leader();
+    let follower = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader && cluster.children[slot(member)].is_some())
+        .unwrap();
+    cluster.stop(follower);
+    assert_eq!(
+        kv::local::call(&cluster.root, "c", &get).unwrap(),
+        Err(kv::Error::Unavailable)
+    );
+}
+
+#[test]
+fn kv_recovers_checkpoint_and_tail_after_compaction_and_process_failover() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let lagging = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader)
+        .unwrap();
+    cluster.stop(lagging);
+    let root = &cluster.root;
+    let a = KvProcess::start(root, "a");
+    let read = kv::Request::Range {
+        prefix: b"/config/".to_vec(),
+        after: None,
+        limit: 10,
+    };
+    let call = |instance, request: &kv::Request| kv::local::call(root, instance, request).unwrap();
+    let applied = Ok(kv::Reply::Txn(TxnResult {
+        succeeded: true,
+        revision: 1,
+        changed: 2,
+    }));
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "a", &config_txn(1)).ok(),
+            "KV a did not start"
+        ),
+        applied
+    );
+    let rejected = Ok(kv::Reply::Txn(TxnResult {
+        succeeded: false,
+        revision: 1,
+        changed: 0,
+    }));
+    assert_eq!(
+        call("a", &kv::Request::Compact),
+        Err(kv::Error::SnapshotRequired)
+    );
+    assert_eq!(call("a", &config_txn(2)), rejected);
+    assert_eq!(
+        call("a", &kv::Request::Snapshot),
+        Ok(kv::Reply::Snapshot {
+            key: 3,
+            revision: 1
+        })
+    );
+
+    let delete = kv::Request::Delete {
+        request_id: 3,
+        key: b"/config/retries".to_vec(),
+    };
+    let deleted = Ok(kv::Reply::Txn(TxnResult {
+        succeeded: true,
+        revision: 2,
+        changed: 1,
+    }));
+    assert_eq!(call("a", &delete), deleted);
+
+    // Lose the reply to a newer checkpoint. The current owner must still
+    // append mutations, and the next owner must recover from the new pointer.
+    send_without_reading_reply(root, "a", &kv::Request::Snapshot);
+    eventually(
+        || match cluster.call(leader, Request::TabletRecovery { tablet: TABLET }) {
+            Response::TabletRecovery {
+                epoch: 1,
+                snapshot_key: Some(5),
+                last_key: Some(5),
+            } => Some(()),
+            _ => None,
+        },
+        "latest checkpoint did not commit",
+    );
+    let put = kv::Request::Put {
+        request_id: 4,
+        key: b"/config/other".to_vec(),
+        value: b"new".to_vec(),
+    };
+    let appended = Ok(kv::Reply::Txn(TxnResult {
+        succeeded: true,
+        revision: 3,
+        changed: 1,
+    }));
+    assert_eq!(call("a", &put), appended);
+    send_without_reading_reply(root, "a", &kv::Request::Compact);
+    eventually(
+        || (cluster.get(leader, 1) == Response::Data(None)).then_some(()),
+        "journal prefix was not compacted",
+    );
+    assert_eq!(
+        call("a", &kv::Request::Compact),
+        Ok(kv::Reply::Compacted { before: 5 })
+    );
+    for key in 1..5 {
+        assert_eq!(cluster.get(leader, key), Response::Data(None));
+    }
+    assert_eq!(
+        cluster.put(leader, 1, 1, b"late write"),
+        Response::Rejected(Rejection::Compacted)
+    );
+    let Response::RaftCheckpoint { index } = cluster.call(leader, Request::CheckpointRaft) else {
+        panic!("Raft checkpoint failed");
+    };
+    assert!(index > 1);
+    cluster.start(lagging);
+    eventually(
+        || match local::call(&cluster.root, lagging, &Request::CheckpointRaft) {
+            Ok(Response::RaftCheckpoint { index: applied }) if applied >= index => Some(()),
+            _ => None,
+        },
+        "lagging member did not install the Raft snapshot",
+    );
+    for target in Member::ALL {
+        let gc = cluster.call(
+            leader,
+            Request::CollectGarbage {
+                target,
+                after: None,
+            },
+        );
+        assert_eq!(
+            gc,
+            Response::GarbageCollected {
+                processed: 4,
+                next: None
+            }
+        );
+        assert_eq!(
+            cluster.call(
+                leader,
+                Request::CollectGarbage {
+                    target,
+                    after: None
+                }
+            ),
+            gc
+        );
+        assert!(matches!(
+            cluster.call(
+                leader,
+                Request::Repair {
+                    target,
+                    after: None
+                }
+            ),
+            Response::Repaired {
+                copied: 0..=2,
+                next: None
+            }
+        ));
+    }
+    drop(a);
+    cluster.stop(leader);
+    // Require the snapshot receiver to participate in the new quorum from disk.
+    cluster.stop(lagging);
+    cluster.start(lagging);
+    let (leader, _) = cluster.leader();
+    assert_eq!(cluster.get(leader, 1), Response::Data(None));
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::CollectGarbage {
+                target: lagging,
+                after: None
+            }
+        ),
+        Response::GarbageCollected {
+            processed: 4,
+            next: None
+        },
+    );
+    assert_eq!(
+        cluster.call(leader, Request::TabletRecovery { tablet: TABLET }),
+        Response::TabletRecovery {
+            epoch: 1,
+            snapshot_key: Some(5),
+            last_key: Some(6)
+        }
+    );
+
+    let root = &cluster.root;
+    let _b = KvProcess::start(root, "b");
+    let call = |request: &kv::Request| kv::local::call(root, "b", request).unwrap();
+    assert_eq!(
+        eventually(
+            || kv::local::call(root, "b", &read).ok(),
+            "KV b did not recover"
+        ),
+        Ok(kv::Reply::Range {
+            revision: 3,
+            entries: vec![
+                kv::Entry {
+                    key: b"/config/other".to_vec(),
+                    value: b"new".to_vec(),
+                    mod_revision: 3
+                },
+                kv::Entry {
+                    key: b"/config/timeout".to_vec(),
+                    value: b"30".to_vec(),
+                    mod_revision: 1
+                },
+            ],
+            next: None
+        })
+    );
+    assert_eq!(call(&config_txn(1)), applied);
+    assert_eq!(call(&config_txn(2)), rejected);
+    assert_eq!(call(&delete), deleted);
+    assert_eq!(call(&put), appended);
+    assert_eq!(
+        cluster.call(leader, Request::TabletRecovery { tablet: TABLET }),
+        Response::TabletRecovery {
+            epoch: 2,
+            snapshot_key: Some(5),
+            last_key: Some(6)
+        }
+    );
+}
