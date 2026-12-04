@@ -20,25 +20,62 @@ queue or write overloads with the same request and reports their count.
 Each mode starts a fresh three-member group, writes 576 rows of 16 KiB, and
 restarts the owner. The benchmark reports the first successful read and
 then runs two idle phases. The first includes lazy opens of the remaining
-shards. The second runs on open shards. The clients then send transactions of four new rows and
-one point read per transaction. The first automatic flush starts a full
-merge. Reads cover hot keys, a wider key range, holes within block ranges,
-keys outside the index, and recently written rows. The owner reports lookup
-path and maintenance state in the response, without a separate probe between
-operations. `Storage` means a block fetch RPC, irrespective of filesystem
-cache residency. Maintenance state is classified at shard dispatch.
+shards. The second runs on open shards. The clients then send transactions of
+four new rows and one point read per transaction. The first automatic flush
+starts a full merge. Reads cover hot keys, a wider key range, holes within
+block ranges, keys outside the index, and recently written rows. The owner
+reports lookup path and maintenance state in the response, without a separate
+probe between operations. `Storage` means a block fetch RPC, irrespective of
+filesystem cache residency. Maintenance state is classified at shard dispatch.
 
 Timings include client queueing and end-to-end RPC. Throughput is for the whole
 phase. `VmHWM` is peak RSS of the restarted owner, excluding the three
 BlobStorage processes and filesystem cache. Small p99 buckets are useful for
 locating cost, not for estimating a production latency distribution.
 
-## Local shard concurrency
+## Catalog barrier batching
 
 ```sh
 target/release/examples/datashard_sst_bench 256 4 cache 1
 target/release/examples/datashard_sst_bench 256 4 cache 4
 ```
+
+One sequential release comparison on local AArch64 Linux. Both runs used
+four clients and four BlobStorage RPC workers per member. Latencies are in
+milliseconds. `ReadIndex` p99 covers only requests that sent the catalog RPC.
+The mixed phase includes 256 reads and 256 writes. Its catalog timings and
+barrier counts include both request types.
+
+| DataShards | Phase | Ops/s | Read p99 | Catalog p99 | Catalog lock p99 | Catalog `ReadIndex` RPC p99 | Shared barriers | Shard queue p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Idle after restart | 41.3 | 179.91 | 41.58 | 36.85 | 26.23 | 4/256 | 117.98 |
+| 4 | Idle after restart | 58.6 | 366.32 | 84.73 | 55.62 | 56.78 | 91/256 | 3.21 |
+| 1 | Warm idle | 41.1 | 207.56 | 38.92 | 15.34 | 30.94 | 2/256 | 148.37 |
+| 4 | Warm idle | 58.3 | 163.51 | 94.90 | 78.03 | 70.32 | 97/256 | 2.33 |
+| 1 | Mixed | 19.2 | 517.02 | 83.06 | 23.52 | 79.93 | 3/512 | 364.69 |
+| 4 | Mixed | 14.2 | 837.94 | 570.10 | 380.10 | 454.43 | 163/512 | 63.30 |
+
+The first successful read after restart took 286.83 ms on one shard and
+286.55 ms on four. Catalog lock wait for that read was 29.94 and 27.09 ms,
+and its catalog RPC took 16.03 and 10.51 ms, respectively.
+The mixed phase observed a merge at dispatch on 186 of 256 reads on one
+shard and 37 of 256 on four. Mixed write p99 was 855.10 and 1,511.71 ms,
+respectively. Existing-row lookups had the following latency by read path.
+
+| DataShards | Phase and maintenance state | Cache p99 (n) | Storage p99 (n) |
+| --- | --- | ---: | ---: |
+| 1 | Warm idle | 207.56 ms (111) | 268.70 ms (49) |
+| 4 | Warm idle | 155.39 ms (112) | 158.20 ms (48) |
+| 1 | Mixed, merge in progress | 309.92 ms (53) | 275.30 ms (40) |
+| 4 | Mixed, merge in progress | 1,140.02 ms (14) | 750.61 ms (4) |
+
+With four shards, 38% of warm idle reads and 32% of mixed
+requests skipped an individual catalog RPC. Catalog lock wait and RPC p99
+both grew under mixed load on four shards. This run measures the sharing
+rate and the remaining bottlenecks. Estimating the latency gain from
+batching requires paired runs with batching enabled and disabled.
+
+## Local shard concurrency before catalog batching
 
 The two comparisons ran in opposite order on the same local host. Each run
 uses four clients, four BlobStorage RPC workers per member, a

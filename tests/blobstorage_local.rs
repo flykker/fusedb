@@ -959,18 +959,32 @@ fn retired_tablet_stays_fenced_and_physical_gc_resumes_after_crash() {
     for sequence in 1..=65 {
         stored(cluster.call(leader, put(sequence)));
     }
-    let disk_path = cluster.root.join(format!("member-{}", id(leader)));
-    let segment = std::fs::File::open(disk_path.join("segment-00000000000000000000.dat")).unwrap();
+    let open_segment = |member| {
+        let disk_path = cluster.root.join(format!("member-{}", id(member)));
+        std::fs::File::open(disk_path.join("segment-00000000000000000000.dat")).unwrap()
+    };
+    let segment = open_segment(leader);
+    // The leader stages a durable copy on the first other member in order.
+    let lagging = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader)
+        .unwrap();
+    let lagging_segment = open_segment(lagging);
     let allocated = segment.metadata().unwrap().blocks();
-    let payload_byte = |index: u64| {
+    let lagging_allocated = lagging_segment.metadata().unwrap().blocks();
+    let payload_byte = |file: &std::fs::File, index: u64| {
         let mut byte = [0];
         // All writes are the same size and this is a fresh VDisk.
-        segment
-            .read_exact_at(&mut byte, index * (24 + payload.len() as u64) + 4096)
+        file.read_exact_at(&mut byte, index * (24 + payload.len() as u64) + 4096)
             .unwrap();
         byte[0]
     };
-    assert_eq!((payload_byte(0), payload_byte(64)), (42, 42));
+    assert_eq!(
+        (payload_byte(&segment, 0), payload_byte(&segment, 64)),
+        (42, 42)
+    );
+    assert_eq!(payload_byte(&lagging_segment, 64), 42);
+    cluster.stop(lagging);
     assert_eq!(
         cluster.call(leader, Request::RetireTablet { tablet }),
         Response::TabletRetired
@@ -992,10 +1006,9 @@ fn retired_tablet_stays_fenced_and_physical_gc_resumes_after_crash() {
             next: None
         }
     );
-    assert!(matches!(
-        cluster.call(leader, Request::CheckpointRaft),
-        Response::RaftCheckpoint { .. }
-    ));
+    let Response::RaftCheckpoint { index } = cluster.call(leader, Request::CheckpointRaft) else {
+        panic!("leader did not checkpoint retirement")
+    };
     assert!(matches!(
         cluster.call(
             leader,
@@ -1009,18 +1022,42 @@ fn retired_tablet_stays_fenced_and_physical_gc_resumes_after_crash() {
             next: Some(_)
         }
     ));
-    assert_eq!((payload_byte(0), payload_byte(64)), (0, 42));
+    assert_eq!(
+        (payload_byte(&segment, 0), payload_byte(&segment, 64)),
+        (0, 42)
+    );
     let after_first_page = segment.metadata().unwrap().blocks();
     assert!(after_first_page < allocated);
+
+    // The retirement entry is gone from the leader's log. The offline member
+    // has to install the snapshot before its VDisk can collect the retired IDs.
+    assert_eq!(payload_byte(&lagging_segment, 64), 42);
+    cluster.auto_gc = true;
+    cluster.start(lagging);
+    eventually(
+        || match local::call(&cluster.root, lagging, &Request::CheckpointRaft) {
+            Ok(Response::RaftCheckpoint { index: applied }) if applied >= index => Some(()),
+            _ => None,
+        },
+        "lagging member did not install retirement checkpoint",
+    );
+    eventually(
+        || {
+            (payload_byte(&lagging_segment, 64) == 0
+                && lagging_segment.metadata().unwrap().blocks() < lagging_allocated)
+                .then_some(())
+        },
+        "lagging VDisk did not collect the retired tablet",
+    );
     // Kill between GC pages. The restart loads the Raft checkpoint and
     // resumes GC on its own, including the page that never ran.
     cluster.stop(leader);
-    cluster.auto_gc = true;
     cluster.start(leader);
     let (new_leader, _) = cluster.leader();
     eventually(
         || {
-            (payload_byte(64) == 0 && segment.metadata().unwrap().blocks() < after_first_page)
+            (payload_byte(&segment, 64) == 0
+                && segment.metadata().unwrap().blocks() < after_first_page)
                 .then_some(())
         },
         "GC did not resume after restart",
@@ -1220,8 +1257,26 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         panic!("missing table")
     };
     let tablet = table.partitions[0].tablet;
-    let call = |request| ds::call(&root, &request).unwrap().unwrap();
+    let call = |request| {
+        let operation = match &request {
+            ds::Request::Transact { .. } => "Transact",
+            ds::Request::Snapshot { .. } => "Snapshot",
+            ds::Request::StorageStats { .. } => "StorageStats",
+            ds::Request::Get { .. } => "Get",
+            ds::Request::Range { .. } => "Range",
+            _ => unreachable!("unexpected request in the large table test"),
+        };
+        ds::call(&root, &request)
+            .unwrap_or_else(|error| panic!("DataShard {operation} transport: {error}"))
+            .unwrap_or_else(|error| panic!("DataShard {operation}: {error:?}"))
+    };
     let payload = "x".repeat(60 * 1024);
+    let snapshot = || ds::Request::Snapshot {
+        table: name(),
+        key: 1,
+    };
+    // Seed three runs while keeping each synchronous snapshot bounded. The
+    // next automatic flush will merge all three runs, totaling over 128 MiB.
     for batch in 0..70 {
         call(ds::Request::Transact {
             request_id: batch + 1,
@@ -1235,25 +1290,11 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
                 })
                 .collect(),
         });
+        if matches!(batch + 1, 24 | 47 | 70) {
+            assert!(matches!(call(snapshot()), ds::Reply::Snapshot { .. }));
+        }
     }
     assert!(70 * 32 * payload.len() > 128 * 1024 * 1024);
-    let snapshot = || ds::Request::Snapshot {
-        table: name(),
-        key: 1,
-    };
-    call(snapshot());
-    // Three runs make the next automatic flush perform a full merge.
-    for id in 1..=2 {
-        call(ds::Request::Transact {
-            request_id: 70 + id,
-            table: name(),
-            mutations: vec![RowMutation::Upsert(vec![
-                Value::Uint64(id),
-                Value::Text(payload.clone()),
-            ])],
-        });
-        call(snapshot());
-    }
     let checkpoint =
         |member| match local::call(&root, member, &Request::RecoverSst { tablet }).unwrap() {
             Response::SstRecovery {

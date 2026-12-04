@@ -117,9 +117,7 @@ when the barrier starts. Every request uses the catalog lock until it has
 resolved its current route and enqueued the shard command. Before a catalog
 write the owner invalidates the shared result, including when it freezes the
 source or publishes the children. A range scan reacquires the catalog lock
-between shards and retries if the map version changed. `ProfiledGet` and
-`ProfiledTransact` report catalog lock wait, the catalog `ReadIndex` RPC when
-the request performed it, and time waiting for the shard worker.
+between shards and returns `SplitInProgress` if the map version changed.
 
 ## SST storage and recovery
 
@@ -173,8 +171,9 @@ block counts, estimated row and cache memory, and whether a flush or full
 merge is in flight. `ProfiledGet` reports the row and the lookup path
 (memtable, cache, storage, or index-only); `ProfiledTransact` reports the
 transaction result and maintenance state at dispatch.
-Profiled replies also report catalog time (including lock wait and read
-barrier) and time waiting for the shard worker, in microseconds. Use
+Profiled replies report total catalog time, catalog lock wait, the duration
+of the catalog `ReadIndex` RPC if the request performed it, and time waiting
+for the shard worker. All timings are in microseconds. Use
 matching client and server builds for the local Rust RPC. Owners that read
 child checkpoints must support the split manifest format.
 `Transact` commits up to 32 `Insert`, `Upsert`, or `Delete` mutations in a

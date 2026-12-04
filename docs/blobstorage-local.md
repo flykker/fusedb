@@ -104,8 +104,8 @@ Repair pages started after retirement exclude the source. If a repair was
 already in flight, the local tombstone prevents it from writing back a
 collected blob. Physical collection on each VDisk follows the same restart
 path as compaction. The command covers physical IDs known to the Raft state
-machine. Copies from `Put` or `PutSnapshot` that never reached a publication
-proposal still require a separate orphan collector.
+machine. Copies from `Put` or `PutSnapshot` whose proposals never reached
+the state machine still require a separate orphan collector.
 
 To collect manually, send `gc` to the current leader for the target VDisk.
 The final argument is an optional physical ID cursor.
