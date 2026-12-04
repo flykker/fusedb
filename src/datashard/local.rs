@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,6 +101,7 @@ pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::
             .map_err(|err| io::Error::other(format!("opening row-table catalog: {err:?}")))?,
         next_maintenance: Instant::now(),
         snapshot_entries: options.snapshot_entries,
+        batch: ReadBatch::default(),
     });
     let shards = worker::Shards::new(root.clone(), options);
     let (split_wake, split_work) = mpsc::sync_channel(1);
@@ -107,6 +109,7 @@ pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::
         catalog,
         shards,
         split_wake,
+        read_tickets: AtomicU64::new(0),
     };
     let (send, receive) = mpsc::sync_channel::<UnixStream>(RPC_QUEUE);
     let receive = Mutex::new(receive);
@@ -130,10 +133,11 @@ pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::
                     }
                 })?;
         }
+        let root = &root;
         thread::Builder::new()
             .name("datashard-catalog".into())
             .spawn_scoped(scope, move || {
-                service.coordinate(split_work, running);
+                service.coordinate(kv::local::Storage::new(root), split_work, running);
             })?;
         let result = loop {
             match listener.accept() {
@@ -165,30 +169,78 @@ struct Service<'a> {
     catalog: Mutex<Catalog<'a>>,
     shards: worker::Shards,
     split_wake: mpsc::SyncSender<()>,
+    read_tickets: AtomicU64,
 }
 
 struct Catalog<'a> {
     catalog: Tablet<'a>,
     next_maintenance: Instant,
     snapshot_entries: u64,
+    batch: ReadBatch,
 }
 
-impl Service<'_> {
+#[derive(Default)]
+struct ReadBatch {
+    through: u64,
+}
+
+impl ReadBatch {
+    fn invalidate(&mut self) {
+        self.through = 0;
+    }
+
+    fn read(
+        &mut self,
+        ticket: u64,
+        issued: &AtomicU64,
+        barrier: impl FnOnce() -> Result<Duration, kv::Error>,
+    ) -> Result<Option<u64>, kv::Error> {
+        if ticket <= self.through {
+            return Ok(None);
+        }
+        // Only requests registered before this RPC may use its result.
+        let through = issued.load(Ordering::SeqCst);
+        self.invalidate();
+        let elapsed = barrier()?;
+        self.through = through;
+        Ok(Some(micros(elapsed)))
+    }
+}
+
+impl<'a> Service<'a> {
+    fn lock_for_read(&self) -> Result<(MutexGuard<'_, Catalog<'a>>, RoutingTiming), Error> {
+        let started = Instant::now();
+        let ticket = self.read_tickets.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut lock = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        let catalog_lock_micros = micros(started.elapsed());
+        let Catalog { catalog, batch, .. } = &mut *lock;
+        let catalog_read_index_micros =
+            batch.read(ticket, &self.read_tickets, || catalog.timed_read_barrier())?;
+        Ok((
+            lock,
+            RoutingTiming {
+                catalog_lock_micros,
+                catalog_read_index_micros,
+                ..RoutingTiming::default()
+            },
+        ))
+    }
+
     fn handle(&self, request: Request) -> Result<Reply, Error> {
         let started = Instant::now();
-        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
         let (name, operation) = match request {
             Request::Create {
                 request_id,
                 table,
                 definition,
             } => {
+                let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
                 return catalog
                     .create(request_id, &table, &definition)
                     .map(Reply::Table);
             }
             Request::Describe { table } => {
-                catalog.catalog.read_barrier()?;
+                let (catalog, _) = self.lock_for_read()?;
                 return catalog.table(&table).map(Reply::Table);
             }
             Request::Split {
@@ -196,6 +248,7 @@ impl Service<'_> {
                 table,
                 key,
             } => {
+                let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
                 let reply = catalog.start_split(request_id, &table, key);
                 let _ = self.split_wake.try_send(());
                 return reply;
@@ -206,7 +259,6 @@ impl Service<'_> {
                 end,
                 limit,
             } => {
-                drop(catalog);
                 return self.range(&table, start, end, limit);
             }
             Request::Get { table, key } => (
@@ -263,10 +315,9 @@ impl Service<'_> {
             ),
             Request::StorageStats { table, key } => (table, Operation::Stats { key }),
         };
-        catalog.catalog.read_barrier()?;
+        let (catalog, mut timing) = self.lock_for_read()?;
         let table = catalog.table(&name)?;
         let pending = catalog.pending()?;
-        let catalog_micros = micros(started.elapsed());
         let (key, operation) = match operation {
             Operation::Get { key, profiled } => (key, worker::Operation::Get { key, profiled }),
             Operation::Stats { key } => (key, worker::Operation::Stats),
@@ -294,7 +345,8 @@ impl Service<'_> {
         // Catalog mutation and enqueue share the lock. Once an intent is
         // committed, the split job follows every previously admitted command.
         let target = Target::new(&table, table.partition(key));
-        let reply = self.route(&target, pending.as_ref(), operation, catalog_micros)?;
+        timing.catalog_micros = micros(started.elapsed());
+        let reply = self.route(&target, pending.as_ref(), operation, timing)?;
         drop(catalog);
         reply.recv().map_err(|_| UNAVAILABLE)?
     }
@@ -304,12 +356,12 @@ impl Service<'_> {
         target: &Target,
         pending: Option<&split::Intent>,
         operation: worker::Operation,
-        catalog_micros: u64,
+        timing: RoutingTiming,
     ) -> Result<worker::Response, Error> {
         if pending.is_some_and(|intent| intent.source == target.id) {
             return Err(Error::SplitInProgress);
         }
-        self.shards.submit(target, operation, catalog_micros)
+        self.shards.submit(target, operation, timing)
     }
 }
 
@@ -391,10 +443,62 @@ impl Catalog<'_> {
             ],
             failure: vec![],
         };
+        self.batch.invalidate();
         if !write(self.catalog.internal_txn(txn))?.succeeded {
             return Err(Error::CorruptMetadata);
         }
         Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod read_batch_tests {
+    use super::*;
+
+    #[test]
+    fn shares_only_a_successful_barrier_started_after_admission() {
+        let issued = AtomicU64::new(2);
+        let mut batch = ReadBatch::default();
+        let elapsed = Duration::from_micros(42);
+        assert_eq!(
+            batch.read(1, &issued, || {
+                issued.fetch_add(1, Ordering::SeqCst);
+                Ok(elapsed)
+            }),
+            Ok(Some(42))
+        );
+        assert_eq!(batch.read(2, &issued, || unreachable!()), Ok(None));
+        assert_eq!(
+            batch.read(3, &issued, || Err(kv::Error::Unavailable)),
+            Err(kv::Error::Unavailable)
+        );
+        assert_eq!(batch.read(3, &issued, || Ok(elapsed)), Ok(Some(42)));
+    }
+
+    #[test]
+    fn queued_routes_refresh_after_split_intent_and_publication() {
+        let issued = AtomicU64::new(3);
+        let mut batch = ReadBatch::default();
+        let mut map_version = 1;
+        let mut frozen = false;
+        let mut observed = (0, false);
+        for (ticket, expected) in [(1, (1, false)), (2, (1, true)), (3, (2, false))] {
+            batch
+                .read(ticket, &issued, || {
+                    observed = (map_version, frozen);
+                    Ok(Duration::ZERO)
+                })
+                .unwrap();
+            assert_eq!(observed, expected);
+            // The intent and the map publication each invalidate the batch.
+            batch.invalidate();
+            if ticket == 1 {
+                frozen = true;
+            } else {
+                map_version = 2;
+                frozen = false;
+            }
+        }
     }
 }
 
@@ -450,8 +554,7 @@ impl Service<'_> {
         if !(1..=MAX_PAGE).contains(&limit) || end.is_some_and(|end| end < start) {
             return Err(Error::InvalidInput);
         }
-        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
-        catalog.catalog.read_barrier()?;
+        let (mut catalog, _) = self.lock_for_read()?;
         let table = catalog.table(name)?;
         let mut rows = Vec::new();
         if end == Some(start) {
@@ -479,7 +582,7 @@ impl Service<'_> {
                     end: Some(stop.map_or_else(|| ROW_END.to_vec(), row_key)),
                     limit: remaining.max(1),
                 }),
-                0,
+                RoutingTiming::default(),
             )?;
             drop(catalog);
             let Reply::Range {
@@ -501,8 +604,7 @@ impl Service<'_> {
             if next.is_none_or(|start| end.is_some_and(|end| end <= start)) {
                 break;
             }
-            catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
-            catalog.catalog.read_barrier()?;
+            (catalog, _) = self.lock_for_read()?;
             if catalog.table(name)?.partition_version != table.partition_version {
                 return Err(Error::SplitInProgress);
             }

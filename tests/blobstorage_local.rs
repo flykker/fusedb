@@ -1,4 +1,4 @@
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -798,9 +798,22 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
         Response::SstRecovery { checkpoint, .. } => checkpoint,
         reply => panic!("unexpected recovery reply: {reply:?}"),
     };
+    let source_manifest = BlobKey {
+        tablet: source,
+        key: checkpoint(source).unwrap().manifest,
+    };
     let copied_left = eventually(|| checkpoint(left), "left split checkpoint missing");
     assert!(checkpoint(right).is_none());
     assert_eq!(call(describe()), Ok(ds::Reply::Table(original.clone())));
+    assert!(matches!(
+        cluster.call(
+            leader,
+            Request::Get {
+                key: source_manifest
+            }
+        ),
+        Response::Data(Some(_))
+    ));
     assert_eq!(call(get(100)), Err(ds::Error::SplitInProgress));
     assert_eq!(call(get(u64::MAX)), Ok(ds::Reply::Row(Some(row(u64::MAX)))));
     drop(owner);
@@ -843,6 +856,23 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
         Ok(ds::Reply::Table(updated.clone()))
     );
     assert_eq!(call(split()), Ok(ds::Reply::Table(updated.clone())));
+    eventually(
+        || {
+            (cluster.call(leader, Request::RecoverSst { tablet: source })
+                == Response::Rejected(Rejection::TabletRetired))
+            .then_some(())
+        },
+        "catalog did not retire the split source",
+    );
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Get {
+                key: source_manifest
+            }
+        ),
+        Response::Data(None)
+    );
     assert_eq!(call(create), Ok(ds::Reply::Table(updated)));
     assert_eq!(call(crossing()), Ok(confirmed));
     assert_eq!(call(failed_insert()), Err(ds::Error::DuplicateKey));
@@ -905,6 +935,112 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
         call(crossing()),
         Ok(ds::Reply::Transaction(TxnResult { changed: 2, .. }))
     ));
+}
+
+#[test]
+fn retired_tablet_stays_fenced_and_physical_gc_resumes_after_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all_with_gc(dir.path().join("g"), false);
+    let (leader, _) = cluster.leader();
+    let tablet = (1 << 63) + 1;
+    let key = |key| BlobKey { tablet, key };
+    let fence = || Request::Fence {
+        tablet,
+        expected_epoch: 0,
+        request_id: 1,
+    };
+    assert_eq!(cluster.call(leader, fence()), Response::Fenced(1));
+    let payload = vec![42; 64 * 1024];
+    let put = |sequence| Request::Put {
+        key: key(sequence),
+        epoch: 1,
+        bytes: payload.clone(),
+    };
+    for sequence in 1..=65 {
+        stored(cluster.call(leader, put(sequence)));
+    }
+    let disk_path = cluster.root.join(format!("member-{}", id(leader)));
+    let segment = std::fs::File::open(disk_path.join("segment-00000000000000000000.dat")).unwrap();
+    let allocated = segment.metadata().unwrap().blocks();
+    let payload_byte = |index: u64| {
+        let mut byte = [0];
+        // All writes are the same size and this is a fresh VDisk.
+        segment
+            .read_exact_at(&mut byte, index * (24 + payload.len() as u64) + 4096)
+            .unwrap();
+        byte[0]
+    };
+    assert_eq!((payload_byte(0), payload_byte(64)), (42, 42));
+    assert_eq!(
+        cluster.call(leader, Request::RetireTablet { tablet }),
+        Response::TabletRetired
+    );
+    assert_eq!(
+        cluster.call(leader, Request::Get { key: key(65) }),
+        Response::Data(None)
+    );
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Repair {
+                target: leader,
+                after: None
+            }
+        ),
+        Response::Repaired {
+            copied: 0,
+            next: None
+        }
+    );
+    assert!(matches!(
+        cluster.call(leader, Request::CheckpointRaft),
+        Response::RaftCheckpoint { .. }
+    ));
+    assert!(matches!(
+        cluster.call(
+            leader,
+            Request::CollectGarbage {
+                target: leader,
+                after: None
+            }
+        ),
+        Response::GarbageCollected {
+            processed: 64,
+            next: Some(_)
+        }
+    ));
+    assert_eq!((payload_byte(0), payload_byte(64)), (0, 42));
+    let after_first_page = segment.metadata().unwrap().blocks();
+    assert!(after_first_page < allocated);
+    // Kill between GC pages. The restart loads the Raft checkpoint and
+    // resumes GC on its own, including the page that never ran.
+    cluster.stop(leader);
+    cluster.auto_gc = true;
+    cluster.start(leader);
+    let (new_leader, _) = cluster.leader();
+    eventually(
+        || {
+            (payload_byte(64) == 0 && segment.metadata().unwrap().blocks() < after_first_page)
+                .then_some(())
+        },
+        "GC did not resume after restart",
+    );
+    assert_eq!(
+        cluster.call(new_leader, fence()),
+        Response::Rejected(Rejection::TabletRetired)
+    );
+    assert_eq!(
+        cluster.call(new_leader, put(65)),
+        Response::Rejected(Rejection::TabletRetired)
+    );
+    assert_eq!(
+        cluster.call(new_leader, Request::RetireTablet { tablet }),
+        Response::TabletRetired
+    );
+    assert_eq!(
+        cluster.call(new_leader, Request::RecoverSst { tablet }),
+        Response::Rejected(Rejection::TabletRetired)
+    );
 }
 
 #[test]

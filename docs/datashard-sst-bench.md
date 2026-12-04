@@ -11,13 +11,16 @@ BlobStorage RPC worker per member), `pool` (four workers), `cache` (pool plus
 The fourth argument selects the number of DataShards (1–4). With multiple
 shards, the same total population is spread across the ranges. Every shard
 starts with three SST runs and shares one automatic maintenance slot. The
-benchmark reports catalog time and shard queue time separately from
-end-to-end latency. It retries explicit queue or write overloads with the
-same request and reports their count.
+benchmark reports catalog lock wait, catalog `ReadIndex` RPC time, total
+catalog time and shard queue time. The `ReadIndex` timer includes Unix RPC
+transport and BlobStorage scheduling. Requests that share a barrier report
+their own lock wait and count toward `shared barriers`. It retries explicit
+queue or write overloads with the same request and reports their count.
 
 Each mode starts a fresh three-member group, writes 576 rows of 16 KiB, and
-restarts the owner. Four concurrent clients first issue point reads with no
-writes in flight, then send transactions of four new rows and
+restarts the owner. The benchmark reports the first successful read and
+then runs two idle phases. The first includes lazy opens of the remaining
+shards. The second runs on open shards. The clients then send transactions of four new rows and
 one point read per transaction. The first automatic flush starts a full
 merge. Reads cover hot keys, a wider key range, holes within block ranges,
 keys outside the index, and recently written rows. The owner reports lookup

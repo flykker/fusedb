@@ -84,7 +84,7 @@ The reply `RaftCheckpoint { index }` gives the local durable checkpoint index.
 The operation can be repeated after a lost reply. Use `fusedb-kv snapshot` for
 a checkpoint of KV contents. [Raft snapshot contract](blobstorage-v1.md#raft-metadata-snapshots)
 
-## Collect compacted blobs
+## Collect retired blobs
 
 Each member collects retired blobs from its locally applied Raft metadata.
 A separate worker processes up to eight IDs per page with at least 50 ms
@@ -94,6 +94,18 @@ if the retired set grew during a pass, because new IDs can sort before its
 cursor. On restart it repeats the pass, including IDs tombstoned before an
 interrupted punch. Disable automatic collection on a member by adding
 `--no-auto-gc` to `serve`.
+
+DataShard submits `RetireTablet` after the catalog switches to the children.
+The Raft command is idempotent and permanently retires a DataShard tablet ID.
+It removes published journal and SST blobs and tracked reservations from
+metadata and adds their physical IDs to the same GC set used by compaction.
+Later recovery, fencing and publication requests for that tablet are rejected.
+Repair pages started after retirement exclude the source. If a repair was
+already in flight, the local tombstone prevents it from writing back a
+collected blob. Physical collection on each VDisk follows the same restart
+path as compaction. The command covers physical IDs known to the Raft state
+machine. Copies from `Put` or `PutSnapshot` that never reached a publication
+proposal still require a separate orphan collector.
 
 To collect manually, send `gc` to the current leader for the target VDisk.
 The final argument is an optional physical ID cursor.

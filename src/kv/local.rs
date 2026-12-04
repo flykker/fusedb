@@ -156,7 +156,7 @@ fn socket(root: &Path, instance: &str) -> io::Result<PathBuf> {
     Ok(root.join(format!("kv-{instance}.sock")))
 }
 
-struct Storage<'a> {
+pub(crate) struct Storage<'a> {
     root: &'a Path,
     leader: Cell<Option<Member>>,
 }
@@ -168,7 +168,7 @@ struct Recovery {
 }
 
 impl Storage<'_> {
-    fn new(root: &Path) -> Storage<'_> {
+    pub(crate) fn new(root: &Path) -> Storage<'_> {
         Storage {
             root,
             leader: Cell::new(None),
@@ -201,6 +201,7 @@ impl Storage<'_> {
                 | BlobRequest::StageSst { .. }
                 | BlobRequest::PublishSst { .. }
                 | BlobRequest::CompactTablet { .. }
+                | BlobRequest::RetireTablet { .. }
         ) {
             Error::OutcomeUnknown
         } else {
@@ -269,6 +270,13 @@ impl Storage<'_> {
             head,
             snapshot: snapshot_key,
         })
+    }
+
+    pub(crate) fn retire_tablet(&self, tablet: u64) -> Result<(), Error> {
+        match self.request(&BlobRequest::RetireTablet { tablet })? {
+            Response::TabletRetired => Ok(()),
+            _ => Err(Error::CorruptJournal),
+        }
     }
 }
 
@@ -422,11 +430,26 @@ impl<'a> Tablet<'a> {
         self.refresh().map(|_| ())
     }
 
+    pub(crate) fn timed_read_barrier(&mut self) -> Result<std::time::Duration, Error> {
+        let started = std::time::Instant::now();
+        let recovery = self.recovery()?;
+        let read_index = started.elapsed();
+        self.sync(&recovery)?;
+        Ok(read_index)
+    }
+
     /// Read from the state observed by the last successful barrier or commit.
     pub(crate) fn get_current(&self, key: &[u8]) -> Result<Option<super::Entry>, Error> {
         match self.state.get(key)? {
             Reply::Get { entry, .. } => Ok(entry),
             _ => unreachable!("state get returned a different reply"),
+        }
+    }
+
+    pub(crate) fn first_current(&self, prefix: &[u8]) -> Result<Option<super::Entry>, Error> {
+        match self.state.range(prefix, None, 1)? {
+            Reply::Range { entries, .. } => Ok(entries.into_iter().next()),
+            _ => unreachable!("state range returned a different reply"),
         }
     }
 

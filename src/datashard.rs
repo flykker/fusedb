@@ -166,6 +166,9 @@ pub enum Reply {
 pub struct RoutingTiming {
     pub catalog_micros: u64,
     pub shard_queue_micros: u64,
+    pub catalog_lock_micros: u64,
+    /// TabletRecovery RPC time, including Raft ReadIndex and transport.
+    pub catalog_read_index_micros: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

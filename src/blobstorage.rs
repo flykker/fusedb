@@ -149,6 +149,9 @@ pub enum Command {
         write: StagedPut,
         receipts: [StageReceipt; 2],
     },
+    RetireTablet {
+        tablet: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +169,7 @@ pub enum Reply {
     Compacted { before: u64 },
     SstStaged(u64),
     SstPublished(SstCheckpoint),
+    TabletRetired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +182,7 @@ pub enum Rejection {
     InvalidPhysicalId,
     Compacted,
     InvalidSnapshot,
+    TabletRetired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +215,7 @@ pub struct Metadata {
     retired: BTreeSet<u64>,
     sst: BTreeMap<u64, SstTablet>,
     sst_reservations: BTreeMap<u64, SstReservation>,
+    retired_tablets: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +247,21 @@ pub(super) struct MetadataV2 {
     sst: BTreeMap<u64, SstTablet>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct MetadataV3 {
+    common: MetadataV2,
+    sst_reservations: BTreeMap<u64, SstReservation>,
+}
+
+impl From<MetadataV3> for Metadata {
+    fn from(old: MetadataV3) -> Self {
+        Self {
+            sst_reservations: old.sst_reservations,
+            ..old.common.into()
+        }
+    }
+}
+
 impl From<MetadataV2> for Metadata {
     fn from(old: MetadataV2) -> Self {
         Self {
@@ -260,6 +281,7 @@ impl From<MetadataV1> for Metadata {
             retired: old.retired,
             sst: BTreeMap::new(),
             sst_reservations: BTreeMap::new(),
+            retired_tablets: BTreeSet::new(),
         }
     }
 }
@@ -318,7 +340,9 @@ impl Metadata {
                 write,
                 receipts,
             } => {
-                if self.sst_reservations.get(&write.key.tablet)
+                if self.is_retired(write.key.tablet) {
+                    Reply::Rejected(Rejection::TabletRetired)
+                } else if self.sst_reservations.get(&write.key.tablet)
                     != Some(&SstReservation { base, write })
                 {
                     Reply::Rejected(Rejection::UnknownReservation)
@@ -330,6 +354,7 @@ impl Metadata {
                     reply
                 }
             }
+            Command::RetireTablet { tablet } => self.retire_tablet(tablet),
         })
     }
 
@@ -395,6 +420,40 @@ impl Metadata {
         self.retired.len()
     }
 
+    fn is_retired(&self, tablet: u64) -> bool {
+        self.retired_tablets.contains(&tablet)
+    }
+
+    fn retire_tablet(&mut self, tablet: u64) -> Reply {
+        if tablet <= SST_BIT {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
+        if self.retired_tablets.insert(tablet) {
+            let range = BlobKey { tablet, key: 0 }..=BlobKey {
+                tablet,
+                key: u64::MAX,
+            };
+            let remaining: Vec<_> = self
+                .published
+                .range(range.clone())
+                .map(|(&key, _)| key)
+                .collect();
+            for key in remaining {
+                self.retired
+                    .insert(self.published.remove(&key).unwrap().physical_id);
+            }
+            let pending: Vec<_> = self.pending.range(range).map(|(&key, _)| key).collect();
+            for key in pending {
+                self.retired
+                    .insert(self.pending.remove(&key).unwrap().blob.physical_id);
+            }
+            self.retire_sst_reservation(tablet);
+            self.sst.remove(&tablet);
+            self.tablets.remove(&tablet);
+        }
+        Reply::TabletRetired
+    }
+
     fn compact_tablet(&mut self, tablet: u64, epoch: u64, snapshot_key: u64) -> Reply {
         if let Err(rejection) = self.check_epoch(tablet, epoch) {
             return Reply::Rejected(rejection);
@@ -456,6 +515,9 @@ impl Metadata {
     }
 
     fn fence(&mut self, tablet: u64, expected_epoch: u64, request_id: u64) -> Reply {
+        if self.is_retired(tablet) {
+            return Reply::Rejected(Rejection::TabletRetired);
+        }
         let state = self.tablets.entry(tablet).or_default();
         if let Some(&(original_epoch, reply)) = state.fences.get(&request_id) {
             return if expected_epoch == original_epoch {
@@ -676,6 +738,9 @@ impl Metadata {
 
     fn publish_staged(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
         let StagedPut { key, epoch, blob } = write;
+        if self.is_retired(key.tablet) {
+            return self.retire_late_put(write, receipts);
+        }
         if key.tablet > SST_BIT && key.key >= SST_BIT {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
@@ -700,6 +765,9 @@ impl Metadata {
 
     fn publish_snapshot(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
         let StagedPut { key, epoch, blob } = write;
+        if self.is_retired(key.tablet) {
+            return self.retire_late_put(write, receipts);
+        }
         if key.tablet > SST_BIT && key.key >= SST_BIT || self.sst_checkpoint(key.tablet).is_some() {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
@@ -730,6 +798,15 @@ impl Metadata {
         self.store_publication(key, blob)
     }
 
+    fn retire_late_put(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
+        // A concurrent Put may have staged bytes just before retirement.
+        // Its committed proposal still gives GC the physical ID.
+        if Self::check_staged(write, receipts).is_ok() {
+            self.retired.insert(write.blob.physical_id);
+        }
+        Reply::Rejected(Rejection::TabletRetired)
+    }
+
     fn check_staged(write: StagedPut, receipts: [StageReceipt; 2]) -> Result<(), Rejection> {
         Self::check_staged_id(write.blob.physical_id)?;
         if receipts[0].member == receipts[1].member
@@ -754,10 +831,155 @@ impl Metadata {
     }
 
     fn check_epoch(&self, tablet: u64, epoch: u64) -> Result<(), Rejection> {
+        if self.is_retired(tablet) {
+            return Err(Rejection::TabletRetired);
+        }
         let current = self.tablets.get(&tablet).map_or(0, |state| state.epoch);
         if epoch == 0 || epoch != current {
             return Err(Rejection::StaleEpoch { current });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[test]
+    fn retirement_collects_source_manifest_staged_blocks_and_reservations() {
+        let mut metadata = Metadata::default();
+        let source = SST_BIT + 1;
+        let child = SST_BIT + 2;
+        let staged = |tablet, key, id: u64| StagedPut {
+            key: BlobKey { tablet, key },
+            epoch: 1,
+            blob: Blob {
+                physical_id: (1 << SEQUENCE_BITS) + id,
+                content: Content::of(b"data"),
+            },
+        };
+        let receipts =
+            |write| [Member::One, Member::Two].map(|member| StageReceipt { member, write });
+        let mut index = 0;
+        let mut apply = |command| {
+            index += 1;
+            metadata.apply(index, command).unwrap()
+        };
+        for tablet in [source, child] {
+            assert_eq!(
+                apply(Command::Fence {
+                    tablet,
+                    expected_epoch: 0,
+                    request_id: 1
+                }),
+                Reply::Fenced(1)
+            );
+        }
+        let child_journal = staged(child, 1, 1);
+        let source_journal = staged(source, 1, 2);
+        let snapshot = staged(source, 2, 3);
+        for write in [child_journal, source_journal] {
+            assert_eq!(
+                apply(Command::PublishStaged {
+                    write,
+                    receipts: receipts(write)
+                }),
+                Reply::Stored(write.blob)
+            );
+        }
+        assert_eq!(
+            apply(Command::PublishSnapshot {
+                write: snapshot,
+                receipts: receipts(snapshot)
+            }),
+            Reply::Stored(snapshot.blob)
+        );
+        let manifest = staged(source, 0, 4);
+        let Reply::SstStaged(manifest_key) = apply(Command::StageSst {
+            base: None,
+            write: manifest,
+            receipts: receipts(manifest),
+        }) else {
+            panic!("manifest did not stage")
+        };
+        let checkpoint = SstCheckpoint {
+            manifest: manifest_key,
+            through: 2,
+        };
+        assert_eq!(
+            apply(Command::PublishSst {
+                tablet: source,
+                epoch: 1,
+                base: None,
+                checkpoint,
+                blocks: vec![]
+            }),
+            Reply::SstPublished(checkpoint)
+        );
+        let source_tail = staged(source, 3, 5);
+        assert_eq!(
+            apply(Command::PublishStaged {
+                write: source_tail,
+                receipts: receipts(source_tail)
+            }),
+            Reply::Stored(source_tail.blob)
+        );
+        let base = Some(manifest_key);
+        let block = staged(source, 0, 6);
+        assert!(matches!(
+            apply(Command::StageSst {
+                base,
+                write: block,
+                receipts: receipts(block)
+            }),
+            Reply::SstStaged(_)
+        ));
+        let reserved = staged(source, 0, 7);
+        assert_eq!(
+            apply(Command::ReserveSst {
+                base,
+                write: reserved
+            }),
+            Reply::Reserved(reserved.blob)
+        );
+        assert_eq!(
+            apply(Command::RetireTablet { tablet: source }),
+            Reply::TabletRetired
+        );
+        let rejected = Reply::Rejected(Rejection::TabletRetired);
+        assert_eq!(
+            apply(Command::StageReservedSst {
+                base,
+                write: reserved,
+                receipts: receipts(reserved)
+            }),
+            rejected
+        );
+        let late = staged(source, 4, 8);
+        assert_eq!(
+            apply(Command::PublishStaged {
+                write: late,
+                receipts: receipts(late)
+            }),
+            rejected
+        );
+        assert_eq!(
+            metadata.publications().collect::<Vec<_>>(),
+            [(child_journal.key, child_journal.blob)]
+        );
+        assert_eq!(
+            metadata.retired_after(None).collect::<Vec<_>>(),
+            [
+                source_journal,
+                snapshot,
+                manifest,
+                source_tail,
+                block,
+                reserved,
+                late
+            ]
+            .map(|write| write.blob.physical_id)
+        );
     }
 }

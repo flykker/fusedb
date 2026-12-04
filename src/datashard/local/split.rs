@@ -2,6 +2,9 @@ use super::*;
 use crate::datashard::Partition;
 
 const PENDING: &[u8] = b"split/pending";
+// Existing completed records are durable cleanup work, including on upgrade.
+const RETIRING: &[u8] = b"split/done/";
+const RETIRED: &[u8] = b"split/retired/";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Intent {
@@ -20,8 +23,8 @@ struct Completed {
     retired_source: u64,
 }
 
-fn finished_key(id: u64) -> Vec<u8> {
-    [b"split/done/".as_slice(), &id.to_be_bytes()].concat()
+fn finished_key(prefix: &[u8], id: u64) -> Vec<u8> {
+    [prefix, &id.to_be_bytes()].concat()
 }
 
 pub(super) fn initial_key(id: u64) -> Vec<u8> {
@@ -47,7 +50,13 @@ impl Catalog<'_> {
         }
         self.catalog.read_barrier()?;
         let table = self.table(name)?;
-        if let Some(entry) = self.catalog.get_current(&finished_key(request_id))? {
+        if let Some(entry) = self
+            .catalog
+            .get_current(&finished_key(RETIRED, request_id))?
+            .or(self
+                .catalog
+                .get_current(&finished_key(RETIRING, request_id))?)
+        {
             let completed: Completed = decode(&entry.value)?;
             return if completed.name == name && completed.key == key {
                 Ok(Reply::Table(table))
@@ -101,6 +110,7 @@ impl Catalog<'_> {
             ],
             failure: vec![],
         };
+        self.batch.invalidate();
         if !write(self.catalog.internal_txn(txn))?.succeeded {
             return Err(Error::CorruptMetadata);
         }
@@ -130,7 +140,7 @@ impl Catalog<'_> {
         let mut success = vec![
             store(key.clone(), encode(&CatalogEntry::V1(updated))?),
             store(
-                finished_key(intent.request_id),
+                finished_key(RETIRING, intent.request_id),
                 encode(&Completed {
                     name: intent.name.clone(),
                     key: intent.key,
@@ -152,9 +162,31 @@ impl Catalog<'_> {
             success,
             failure: vec![],
         };
+        self.batch.invalidate();
         if !write(self.catalog.internal_txn(txn))?.succeeded {
             return Err(Error::CorruptMetadata);
         }
+        Ok(())
+    }
+
+    fn finish_retirement(&mut self, entry: kv::Entry) -> Result<(), Error> {
+        let id = entry
+            .key
+            .strip_prefix(RETIRING)
+            .ok_or(Error::CorruptMetadata)?;
+        if id.len() != size_of::<u64>() {
+            return Err(Error::CorruptMetadata);
+        }
+        let txn = kv::Txn {
+            compares: vec![compare(entry.key.clone(), entry.mod_revision)],
+            success: vec![
+                store([RETIRED, id].concat(), entry.value),
+                kv::Mutation::Delete { key: entry.key },
+            ],
+            failure: vec![],
+        };
+        self.batch.invalidate();
+        write(self.catalog.internal_txn(txn))?;
         Ok(())
     }
 
@@ -163,6 +195,7 @@ impl Catalog<'_> {
             && self.catalog.maintenance_due(self.snapshot_entries)
             && Instant::now() >= self.next_maintenance
         {
+            self.batch.invalidate();
             let _ = self.catalog.maintain(self.snapshot_entries);
             self.next_maintenance = Instant::now() + MAINTENANCE_INTERVAL;
         }
@@ -170,13 +203,18 @@ impl Catalog<'_> {
 }
 
 impl Service<'_> {
-    pub(super) fn coordinate(&self, wake: mpsc::Receiver<()>, running: mpsc::Receiver<()>) {
+    pub(super) fn coordinate(
+        &self,
+        storage: kv::local::Storage<'_>,
+        wake: mpsc::Receiver<()>,
+        running: mpsc::Receiver<()>,
+    ) {
         let mut refresh = true;
         loop {
             if running.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
                 break;
             }
-            refresh = match self.coordinate_once(refresh) {
+            refresh = match self.coordinate_once(&storage, refresh) {
                 Ok(()) => false,
                 Err(Error::Storage(kv::Error::Overloaded)) => true,
                 Err(error) => {
@@ -188,12 +226,28 @@ impl Service<'_> {
         }
     }
 
-    fn coordinate_once(&self, refresh: bool) -> Result<(), Error> {
+    fn coordinate_once(
+        &self,
+        storage: &kv::local::Storage<'_>,
+        refresh: bool,
+    ) -> Result<(), Error> {
         let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
         if refresh {
             catalog.catalog.read_barrier()?;
         }
         let Some(intent) = catalog.pending()? else {
+            if let Some(entry) = catalog.catalog.first_current(RETIRING)? {
+                let completed: Completed = decode(&entry.value)?;
+                // A committed map update created the entry. The Raft command
+                // is idempotent if we crash before acknowledging it here.
+                drop(catalog);
+                storage.retire_tablet(completed.retired_source)?;
+                return self
+                    .catalog
+                    .lock()
+                    .map_err(|_| UNAVAILABLE)?
+                    .finish_retirement(entry);
+            }
             catalog.maintain();
             return Ok(());
         };
@@ -222,9 +276,11 @@ impl Service<'_> {
         );
         let left = Target::new(&updated, index);
         let right = Target::new(&updated, index + 1);
-        let reply = self
-            .shards
-            .submit(&source, worker::Operation::Copy { left, right }, 0)?;
+        let reply = self.shards.submit(
+            &source,
+            worker::Operation::Copy { left, right },
+            RoutingTiming::default(),
+        )?;
         drop(catalog);
         reply.recv().map_err(|_| UNAVAILABLE)??;
         let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;

@@ -201,7 +201,7 @@ previous owner. Run `compact` to request the same operation on demand.
 checkpoint at `N` and subsequent entries remain available for recovery.
 Compaction preserves KV revisions and deduplication results. The command can
 be repeated after a lost reply. Each VDisk reclaims retired payload blocks
-once it applies the compaction. [Local GC](blobstorage-local.md#collect-compacted-blobs)
+once it applies the compaction. [Local GC](blobstorage-local.md#collect-retired-blobs)
 
 Ownership transfer is manual. The roadmap tracks `Watch`, leases, historical
 reads, and etcd wire compatibility.

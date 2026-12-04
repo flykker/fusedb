@@ -131,14 +131,14 @@ pages taken after compaction omit retired publications.
 The local driver also schedules GC directly from each member's applied Raft
 state. Entries and installed snapshots only contribute retired IDs after
 their state is durable. Collection progresses per VDisk and needs no leader
-RPC. [Local GC](blobstorage-local.md#collect-compacted-blobs)
+RPC. [Local GC](blobstorage-local.md#collect-retired-blobs)
 
 The GC database is durable state and must be kept with the segment files.
 The rebuildable `blobs.redb` can be recreated with it present. Segment lengths,
 headers, and offsets are preserved. Hole punching returns full filesystem
 blocks covered by a retired payload, so small records may free no blocks.
 Record headers and retirement entries accumulate in this version.
-[Local GC command](blobstorage-local.md#collect-compacted-blobs)
+[Local GC command](blobstorage-local.md#collect-retired-blobs)
 
 ## Raft metadata snapshots
 
@@ -147,8 +147,9 @@ The versioned snapshot stores the applied index and term, the fixed voter
 configuration, tablet epochs and fence results, live publications, pending
 reservations, KV snapshot pointers, compaction cutoffs, and retired IDs.
 Version 2 also stores DataShard checkpoints and active and staged block IDs.
-Version 3 adds outstanding SST reservations. The reader accepts versions 1
-and 2 for upgrades. Upgrade all local members before enabling the new writer.
+Version 3 adds outstanding SST reservations. Version 4 also stores the set
+of permanently retired DataShard tablet IDs. The reader accepts versions
+1–3 for upgrades. Upgrade all local members before enabling the new writer.
 One `raft.redb` transaction saves the snapshot and deletes entries at or below
 its index. The local checkpoint keeps the entire suffix, including any
 uncommitted entries. On restart the member loads the snapshot and replays the

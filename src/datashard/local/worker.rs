@@ -30,7 +30,7 @@ pub(super) enum Operation {
 struct Command {
     operation: Operation,
     enqueued: Instant,
-    catalog_micros: u64,
+    timing: RoutingTiming,
     reply: mpsc::SyncSender<Result<Reply, Error>>,
 }
 
@@ -57,7 +57,7 @@ impl Shards {
         &self,
         target: &Target,
         operation: Operation,
-        catalog_micros: u64,
+        timing: RoutingTiming,
     ) -> Result<Response, Error> {
         let mut owners = self.owners.lock().map_err(|_| UNAVAILABLE)?;
         let sender = match owners.entry(target.id) {
@@ -82,7 +82,7 @@ impl Shards {
         let command = Command {
             operation,
             enqueued: Instant::now(),
-            catalog_micros,
+            timing,
             reply,
         };
         match sender.try_send(command) {
@@ -160,8 +160,8 @@ impl Owner {
             match command {
                 Ok(command) => {
                     let timing = RoutingTiming {
-                        catalog_micros: command.catalog_micros,
                         shard_queue_micros: micros(command.enqueued.elapsed()),
+                        ..command.timing
                     };
                     let shard = match &mut tablet {
                         Some(shard) => shard,

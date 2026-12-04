@@ -191,19 +191,24 @@ impl Client<'_> {
                 snapshot_key,
             }),
             Request::CollectGarbage { target, after } => self.collect_garbage(target, after),
+            Request::RetireTablet { tablet } => self.propose(Command::RetireTablet { tablet }),
             Request::TabletHead { tablet }
             | Request::TabletRecovery { tablet }
             | Request::RecoverSst { tablet } => {
-                let Answer::TabletHead {
-                    epoch,
-                    last_key,
-                    snapshot_key,
-                    checkpoint,
-                    staged_blocks,
-                } = self.ask(Operation::Read(Query::TabletHead(tablet)))?
-                else {
-                    unreachable!()
-                };
+                let (epoch, last_key, snapshot_key, checkpoint, staged_blocks) =
+                    match self.ask(Operation::Read(Query::TabletHead(tablet)))? {
+                        Answer::TabletHead {
+                            epoch,
+                            last_key,
+                            snapshot_key,
+                            checkpoint,
+                            staged_blocks,
+                        } => (epoch, last_key, snapshot_key, checkpoint, staged_blocks),
+                        Answer::Applied(Reply::Rejected(rejection)) => {
+                            return Err(Response::Rejected(rejection));
+                        }
+                        _ => unreachable!(),
+                    };
                 Ok(match request {
                     Request::RecoverSst { .. } => Response::SstRecovery {
                         epoch,
@@ -252,6 +257,7 @@ impl Client<'_> {
             Answer::Applied(Reply::SstPublished(checkpoint)) => {
                 Ok(Response::SstPublished(checkpoint))
             }
+            Answer::Applied(Reply::TabletRetired) => Ok(Response::TabletRetired),
             Answer::Applied(Reply::Rejected(rejection)) => Err(Response::Rejected(rejection)),
             _ => unreachable!(),
         }

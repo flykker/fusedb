@@ -258,8 +258,12 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     drop(owner);
     let before = Instant::now();
     let owner = start("1")?;
-    wait(|| match ds::call(&root, &read(1)) {
-        Ok(Ok(Reply::ProfiledRow { row: Some(row), .. })) if row[0] == Value::Uint64(1) => Some(()),
+    let first_read_timing = wait(|| match ds::call(&root, &read(1)) {
+        Ok(Ok(Reply::ProfiledRow {
+            row: Some(row),
+            timing,
+            ..
+        })) if row[0] == Value::Uint64(1) => Some(timing),
         _ => None,
     })?;
     let recovery_ms = millis(before.elapsed());
@@ -285,7 +289,8 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         samples.record_read(read_one(key, exists)?);
         Ok(())
     };
-    let idle = measure(clients, batches, idle)?;
+    let cold = measure(clients, batches, idle)?;
+    let warm = measure(clients, batches, idle)?;
     let mixed = measure(clients, batches, mixed)?;
     let storage = stats()?;
     let status = fs::read_to_string(format!("/proc/{}/status", owner.0.id()))?;
@@ -306,7 +311,15 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         memory("VmHWM:"),
         overloads.load(std::sync::atomic::Ordering::Relaxed),
     );
-    idle.print("idle reads");
+    println!(
+        "  first read after restart: catalog lock={:.2}ms catalog ReadIndex RPC={:?}ms",
+        first_read_timing.catalog_lock_micros as f64 / 1000.0,
+        first_read_timing
+            .catalog_read_index_micros
+            .map(|us| us as f64 / 1000.0)
+    );
+    cold.print("idle reads after restart");
+    warm.print("warm idle reads");
     mixed.print("mixed reads/writes");
     Ok(())
 }
@@ -333,6 +346,8 @@ struct Samples {
     reads: BTreeMap<ReadClass, Vec<f64>>,
     writes: BTreeMap<Maintenance, Vec<f64>>,
     catalog: Vec<f64>,
+    catalog_lock: Vec<f64>,
+    catalog_read_index: Vec<f64>,
     queue: Vec<f64>,
     elapsed: Duration,
 }
@@ -345,6 +360,11 @@ impl Samples {
 
     fn record_timing(&mut self, timing: RoutingTiming) {
         self.catalog.push(timing.catalog_micros as f64 / 1000.0);
+        self.catalog_lock
+            .push(timing.catalog_lock_micros as f64 / 1000.0);
+        if let Some(rpc) = timing.catalog_read_index_micros {
+            self.catalog_read_index.push(rpc as f64 / 1000.0);
+        }
         self.queue.push(timing.shard_queue_micros as f64 / 1000.0);
     }
 
@@ -372,6 +392,19 @@ impl Samples {
             p99(&mut self.catalog),
             p99(&mut self.queue)
         );
+        println!(
+            "    catalog lock p99={:.2}ms shared barriers={}/{}",
+            p99(&mut self.catalog_lock),
+            self.catalog.len() - self.catalog_read_index.len(),
+            self.catalog.len()
+        );
+        if !self.catalog_read_index.is_empty() {
+            println!(
+                "    catalog ReadIndex RPC n={} p99={:.2}ms",
+                self.catalog_read_index.len(),
+                p99(&mut self.catalog_read_index)
+            );
+        }
         for (class, times) in &mut self.reads {
             println!(
                 "    read {:?}/{:?}/present={} n={} p99={:.2}ms",
@@ -423,6 +456,8 @@ fn measure(
                 all.writes.entry(key).or_default().extend(times);
             }
             all.catalog.extend(samples.catalog);
+            all.catalog_lock.extend(samples.catalog_lock);
+            all.catalog_read_index.extend(samples.catalog_read_index);
             all.queue.extend(samples.queue);
         }
         Ok::<_, io::Error>(all)

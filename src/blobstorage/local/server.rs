@@ -300,6 +300,9 @@ fn run_raft(
                         }
                         index.filter(|&i| node.applied() >= i).map(|_| match query {
                             Query::Key(key) => Answer::Lookup(node.metadata.get(*key)),
+                            Query::PrepareExisting(key) if node.metadata.is_retired(key.tablet) => {
+                                Answer::Applied(Reply::Rejected(Rejection::TabletRetired))
+                            }
                             Query::PrepareExisting(key) if node.metadata.is_compacted(*key) => {
                                 Answer::Applied(Reply::Rejected(Rejection::Compacted))
                             }
@@ -316,6 +319,9 @@ fn run_raft(
                                     .take(client::GC_PAGE + 1)
                                     .collect(),
                             ),
+                            Query::TabletHead(tablet) if node.metadata.is_retired(*tablet) => {
+                                Answer::Applied(Reply::Rejected(Rejection::TabletRetired))
+                            }
                             Query::TabletHead(tablet) => {
                                 let (epoch, last_key) = node.metadata.tablet_head(*tablet);
                                 let snapshot_key = node.metadata.snapshot_key(*tablet);
@@ -416,7 +422,8 @@ fn start(
         match operation {
             Operation::AllocateId => Ok(Answer::Id(node.allocate_blob_id()?)),
             Operation::PreparePut { key, snapshot }
-                if !node.metadata.is_compacted(key)
+                if !node.metadata.is_retired(key.tablet)
+                    && !node.metadata.is_compacted(key)
                     && (snapshot || node.metadata.get(key).is_none()) =>
             {
                 Ok(Answer::Id(node.allocate_blob_id()?))

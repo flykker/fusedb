@@ -120,6 +120,10 @@ pub enum Request {
     RecoverSst {
         tablet: u64,
     },
+    /// Internal DataShard operation. Submit only after the catalog switch commits.
+    RetireTablet {
+        tablet: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +176,7 @@ pub enum Response {
         checkpoint: Option<SstCheckpoint>,
         staged_blocks: usize,
     },
+    TabletRetired,
 }
 
 /// Send a single request to a member. Follow `NotLeader` or probe `Status`

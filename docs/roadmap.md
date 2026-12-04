@@ -104,7 +104,10 @@ reports successful syncs without making them durable.
 - [x] [Split a shard manually](datashard.md#shard-queues-and-manual-split)
   with durable child checkpoints and an atomic catalog switch. Verify
   recovery before and after that switch.
-- [ ] Collect storage from retired source tablets after split.
+- [x] Collect storage from retired source tablets after split and resume
+  collection after a VDisk process restart.
+- [x] Share the catalog read barrier among queued requests and measure catalog
+  lock wait and `ReadIndex` RPC time separately.
 - Compare Blocked Bloom and Binary Fuse on the target workload.
 - Add automatic splits and cross-shard transactions with explicitly
   documented isolation and recovery semantics.

@@ -320,7 +320,7 @@ impl<D> Node<D> {
             return Ok(Some(index));
         }
         self.last_checkpoint_attempt = index;
-        let mut data = vec![3];
+        let mut data = vec![4];
         data.extend(postcard::to_allocvec(&self.metadata).map_err(other)?);
         if data.len() > MAX_SNAPSHOT_DATA {
             return Ok(None);
@@ -454,7 +454,12 @@ fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
                 postcard::take_from_bytes(data).map_err(other)?;
             (old.into(), trailing)
         }
-        3 => postcard::take_from_bytes(data).map_err(other)?,
+        3 => {
+            let (old, trailing): (super::MetadataV3, _) =
+                postcard::take_from_bytes(data).map_err(other)?;
+            (old.into(), trailing)
+        }
+        4 => postcard::take_from_bytes(data).map_err(other)?,
         _ => return Err(invalid_data("unknown Raft snapshot version")),
     };
     if !trailing.is_empty() || metadata.last_applied > snapshot.get_metadata().index {

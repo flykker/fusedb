@@ -102,9 +102,24 @@ Both children inherit the source's request fingerprints and results so
 existing IDs can be retried after the split. A batch that now spans both
 children can return its original result or error via an exact retry. New
 cross-shard batches are still rejected. The inherited IDs are reserved in
-both children. The old source worker exits after the copy. Its persisted
-data is retained pending tablet-level garbage collection. Transfer and
-retries temporarily require space for the copied data alongside the source.
+both children. The old source worker exits after the copy. The completion
+record also queues source cleanup. Once the new map is committed, the
+coordinator asks BlobStorage to retire the source. A restart resumes this
+work even for splits completed before this feature was added. BlobStorage
+permanently marks the source tablet as retired, removes its journal,
+checkpoint, and SST references from the repair inventory, and queues their
+physical IDs for VDisk collection. Each VDisk continues collection after a
+restart. Transfer temporarily requires space for the children alongside the
+source. [Physical collection](blobstorage-local.md#collect-retired-blobs)
+
+Catalog reads share a Raft `ReadIndex` RPC with other requests already waiting
+when the barrier starts. Every request uses the catalog lock until it has
+resolved its current route and enqueued the shard command. Before a catalog
+write the owner invalidates the shared result, including when it freezes the
+source or publishes the children. A range scan reacquires the catalog lock
+between shards and retries if the map version changed. `ProfiledGet` and
+`ProfiledTransact` report catalog lock wait, the catalog `ReadIndex` RPC when
+the request performed it, and time waiting for the shard worker.
 
 ## SST storage and recovery
 
