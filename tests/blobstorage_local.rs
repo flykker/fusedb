@@ -303,8 +303,16 @@ impl Drop for KvProcess {
     }
 }
 
-fn eventually<T>(mut probe: impl FnMut() -> Option<T>, reason: &str) -> T {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn eventually<T>(probe: impl FnMut() -> Option<T>, reason: &str) -> T {
+    eventually_within(Duration::from_secs(8), probe, reason)
+}
+
+fn eventually_within<T>(
+    timeout: Duration,
+    mut probe: impl FnMut() -> Option<T>,
+    reason: &str,
+) -> T {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(result) = probe() {
             return result;
@@ -314,8 +322,8 @@ fn eventually<T>(mut probe: impl FnMut() -> Option<T>, reason: &str) -> T {
     }
 }
 
-fn send_without_reading_reply(root: &Path, instance: &str, request: &kv::Request) {
-    let mut stream = UnixStream::connect(root.join(format!("kv-{instance}.sock"))).unwrap();
+fn send_without_reading_reply(socket: PathBuf, request: &impl serde::Serialize) {
+    let mut stream = UnixStream::connect(socket).unwrap();
     let bytes = postcard::to_allocvec(request).unwrap();
     stream
         .write_all(&(bytes.len() as u32).to_le_bytes())
@@ -1217,8 +1225,6 @@ fn datashard_psql_reads_committed_rows_after_owner_restart() {
 #[test]
 #[ignore = "writes over 128 MiB to a three-member cluster; requires psql"]
 fn datashard_sst_large_table_survives_interrupted_merge() {
-    use fusedb::blobstorage::SstCheckpoint;
-
     let dir = tempfile::tempdir().unwrap();
     let mut cluster = Cluster::start_all(dir.path().join("g"));
     let (leader, _) = cluster.leader();
@@ -1450,16 +1456,26 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         format!("{payload}\n")
     );
 
-    // Merge all runs. The old manifest is no longer readable and the deletion
-    // must remain visible after a second recovery.
-    call(ds::Request::Compact {
-        table: name(),
-        key: 1,
-    });
-    let (SstCheckpoint { through, .. }, 0) = checkpoint(leader) else {
-        panic!("merge not published")
-    };
-    assert_eq!(through, first.through + 2);
+    // A full merge can take longer than the client RPC deadline. Observe its
+    // durable publication directly and check the deletion after a restart.
+    send_without_reading_reply(
+        root.join("ds.sock"),
+        &ds::Request::Compact {
+            table: name(),
+            key: 1,
+        },
+    );
+    eventually_within(
+        Duration::from_secs(120),
+        || {
+            let (merged, staged) = checkpoint(leader);
+            (merged.manifest != first.manifest
+                && merged.through == first.through + 2
+                && staged == 0)
+                .then_some(())
+        },
+        "full merge did not publish a checkpoint",
+    );
     assert_eq!(
         cluster.call(
             leader,
@@ -1882,7 +1898,7 @@ fn automatic_maintenance_recovers_after_owner_and_leader_loss() {
         assert_eq!(payload_byte(member), 42);
     }
     cluster.stop(lagging);
-    send_without_reading_reply(&root, "a", &kv::Request::Snapshot);
+    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Snapshot);
     eventually(
         || {
             matches!(
@@ -2032,7 +2048,7 @@ fn kv_transaction_survives_lost_reply_and_owner_crash() {
 
     // Transmit a valid request and close the connection without reading its
     // response. Observe only the BlobStorage head before killing the tablet.
-    send_without_reading_reply(root, "a", &config_txn(10));
+    send_without_reading_reply(root.join("kv-a.sock"), &config_txn(10));
     eventually(
         || match cluster.call(leader, Request::TabletHead { tablet: TABLET }) {
             Response::TabletHead {
@@ -2223,7 +2239,7 @@ fn kv_recovers_checkpoint_and_tail_after_compaction_and_process_failover() {
 
     // Lose the reply to a newer checkpoint. The current owner must still
     // append mutations, and the next owner must recover from the new pointer.
-    send_without_reading_reply(root, "a", &kv::Request::Snapshot);
+    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Snapshot);
     eventually(
         || match cluster.call(leader, Request::TabletRecovery { tablet: TABLET }) {
             Response::TabletRecovery {
@@ -2246,7 +2262,7 @@ fn kv_recovers_checkpoint_and_tail_after_compaction_and_process_failover() {
         changed: 1,
     }));
     assert_eq!(call("a", &put), appended);
-    send_without_reading_reply(root, "a", &kv::Request::Compact);
+    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Compact);
     eventually(
         || (cluster.get(leader, 1) == Response::Data(None)).then_some(()),
         "journal prefix was not compacted",
