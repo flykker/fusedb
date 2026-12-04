@@ -1,9 +1,7 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,7 +43,7 @@ pub(crate) struct BlockCache {
 }
 
 struct CachedBlock {
-    rows: Rc<Vec<RowRecord>>,
+    rows: Arc<Vec<RowRecord>>,
     bytes: usize,
     last_use: u64,
 }
@@ -67,16 +65,16 @@ impl BlockCache {
 
     // Block keys contain the group-wide Raft index, so they cannot alias
     // between tablets or be reused on a later manifest.
-    fn get(&mut self, id: u64) -> Option<Rc<Vec<RowRecord>>> {
+    fn get(&mut self, id: u64) -> Option<Arc<Vec<RowRecord>>> {
         let entry = self.entries.get_mut(&id)?;
         self.lru.remove(&entry.last_use);
         self.clock += 1;
         entry.last_use = self.clock;
         self.lru.insert(self.clock, id);
-        Some(Rc::clone(&entry.rows))
+        Some(Arc::clone(&entry.rows))
     }
 
-    fn insert(&mut self, id: u64, rows: &Rc<Vec<RowRecord>>) {
+    fn insert(&mut self, id: u64, rows: &Arc<Vec<RowRecord>>) {
         let bytes = 256
             + rows.capacity() * std::mem::size_of::<RowRecord>()
             + rows
@@ -85,7 +83,7 @@ impl BlockCache {
                     key.capacity() + value.as_ref().map_or(0, |v| v.bytes.capacity())
                 })
                 .sum::<usize>();
-        if bytes > self.limit {
+        if bytes > self.limit || self.entries.contains_key(&id) {
             return;
         }
         while self.bytes + bytes > self.limit {
@@ -97,7 +95,7 @@ impl BlockCache {
         self.entries.insert(
             id,
             CachedBlock {
-                rows: Rc::clone(rows),
+                rows: Arc::clone(rows),
                 bytes,
                 last_use: self.clock,
             },
@@ -128,6 +126,19 @@ enum Manifest {
         revision: u64,
         index: Index,
     },
+    Split {
+        tablet: u64,
+        through: u64,
+        revision: u64,
+        index: Index,
+        inherited: Inherited,
+    },
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct Inherited {
+    revisions: u64,
+    requests: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,15 +205,16 @@ pub(crate) struct SstTablet<'a> {
     active: Mem,
     flush: Option<Flush>,
     requests: Requests,
-    cache: Rc<RefCell<BlockCache>>,
+    cache: Arc<Mutex<BlockCache>>,
     options: SstOptions,
+    inherited: Option<Inherited>,
 }
 
 impl<'a> SstTablet<'a> {
     pub(crate) fn open(
         root: &'a Path,
         tablet: u64,
-        cache: Rc<RefCell<BlockCache>>,
+        cache: Arc<Mutex<BlockCache>>,
         options: SstOptions,
     ) -> Result<Self, Error> {
         let storage = Storage::new(root);
@@ -221,6 +233,7 @@ impl<'a> SstTablet<'a> {
             requests: Requests::new(),
             cache,
             options,
+            inherited: None,
         };
         owner.sync()?;
         Ok(owner)
@@ -275,13 +288,28 @@ impl<'a> SstTablet<'a> {
     }
 
     fn restore(&mut self, checkpoint: SstCheckpoint) -> Result<(), Error> {
-        let Manifest::V1 {
-            tablet,
-            through,
-            revision,
-            index,
-        } = decode(&fetch(&self.storage, self.tablet, checkpoint.manifest)?)?;
-        if tablet != self.tablet || through != checkpoint.through || revision > through {
+        let (tablet, through, revision, index, inherited) =
+            match decode(&fetch(&self.storage, self.tablet, checkpoint.manifest)?)? {
+                Manifest::V1 {
+                    tablet,
+                    through,
+                    revision,
+                    index,
+                } => (tablet, through, revision, index, None),
+                Manifest::Split {
+                    tablet,
+                    through,
+                    revision,
+                    index,
+                    inherited,
+                } => (tablet, through, revision, index, Some(inherited)),
+            };
+        let base = inherited.unwrap_or_default();
+        if tablet != self.tablet
+            || through != checkpoint.through
+            || base.revisions > base.requests
+            || !(base.revisions..=through.saturating_add(base.revisions)).contains(&revision)
+        {
             return Err(Error::CorruptJournal);
         }
         index.validate(checkpoint.manifest)?;
@@ -302,7 +330,7 @@ impl<'a> SstTablet<'a> {
                 }
             }
         }
-        if !(revision..=through).contains(&(requests.len() as u64)) {
+        if !(revision..=through.saturating_add(base.requests)).contains(&(requests.len() as u64)) {
             return Err(Error::CorruptJournal);
         }
         self.revision = revision;
@@ -310,6 +338,7 @@ impl<'a> SstTablet<'a> {
         self.requests = requests;
         self.index = index;
         self.checkpoint = Some(checkpoint);
+        self.inherited = inherited;
         Ok(())
     }
 
@@ -349,6 +378,19 @@ impl<'a> SstTablet<'a> {
         self.lookup(key, |value| value.map(|v| v.entry(key)))
     }
 
+    pub(crate) fn retry(&mut self, id: u64, txn: &Txn) -> Result<Option<TxnResult>, Error> {
+        self.sync()?;
+        let fingerprint = txn.fingerprint()?;
+        Ok(self
+            .requests
+            .get(&id)
+            .and_then(|&(previous, result)| (previous == fingerprint).then_some(result)))
+    }
+
+    pub(crate) fn finish_flush(&mut self) -> Result<(), Error> {
+        self.finish(true)
+    }
+
     pub(crate) fn maintenance_kind(&self) -> Maintenance {
         match &self.flush {
             None => Maintenance::Idle,
@@ -374,7 +416,7 @@ impl<'a> SstTablet<'a> {
         for run in self.index.runs.iter().rev() {
             let block = run.partition_point(|block| block.last.as_slice() < key);
             if let Some(block) = run.get(block).filter(|block| block.first.as_slice() <= key) {
-                let cached = self.cache.borrow_mut().get(block.id);
+                let cached = self.cache.lock().expect("block cache lock").get(block.id);
                 let records = if let Some(rows) = cached {
                     if path == ReadPath::Index {
                         path = ReadPath::Cache;
@@ -382,14 +424,17 @@ impl<'a> SstTablet<'a> {
                     rows
                 } else {
                     path = ReadPath::Storage;
-                    let rows = Rc::new(read_block(
+                    let rows = Arc::new(read_block(
                         &self.storage,
                         self.tablet,
                         block,
                         self.revision,
                         None,
                     )?);
-                    self.cache.borrow_mut().insert(block.id, &rows);
+                    self.cache
+                        .lock()
+                        .expect("block cache lock")
+                        .insert(block.id, &rows);
                     rows
                 };
                 if let Ok(i) =
@@ -421,13 +466,7 @@ impl<'a> SstTablet<'a> {
             exclusive,
             end,
         };
-        let mut sources = self
-            .index
-            .sources(&self.storage, self.tablet, self.revision, spec, None);
-        if let Some(flush) = &self.flush {
-            sources.push(Source::mem(&flush.frozen, spec));
-        }
-        sources.push(Source::mem(&self.active, spec));
+        let mut sources = self.sources(spec, None);
         while let Some((key, value)) = next_row(&mut sources)? {
             if let Some(value) = value {
                 if entries.len() == limit {
@@ -449,6 +488,93 @@ impl<'a> SstTablet<'a> {
             entries,
             next: None,
         })
+    }
+
+    fn sources<'b>(&'b self, scan: Scan<'b>, budget: Option<&'b IoBudget>) -> Vec<Source<'b>> {
+        let mut sources =
+            self.index
+                .sources(&self.storage, self.tablet, self.revision, scan, budget);
+        if let Some(flush) = &self.flush {
+            sources.push(Source::mem(&flush.frozen, scan));
+        }
+        sources.push(Source::mem(&self.active, scan));
+        sources
+    }
+
+    /// Copy a frozen key range into a freshly bootstrapped child. Its sole
+    /// journal entry installs the child's own schema. A committed import is
+    /// the durable completion marker when the coordinator retries.
+    pub(crate) fn copy_range_to(
+        &mut self,
+        child: &mut SstTablet<'_>,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<(), Error> {
+        self.sync()?;
+        if child.inherited.is_some() && child.last_key == 1 {
+            return Ok(());
+        }
+        if child.checkpoint.is_some()
+            || child.last_key != 1
+            || child.revision != 1
+            || self.revision == 0
+        {
+            return Err(Error::CorruptJournal);
+        }
+        let schema_request = *child.requests.get(&0).ok_or(Error::CorruptJournal)?;
+        let writer = Writer {
+            storage: Storage::new(child.root),
+            tablet: child.tablet,
+            epoch: child.epoch,
+            base: None,
+            budget: (child.options.io_bytes_per_sec != 0)
+                .then(|| IoBudget::new(child.options.io_bytes_per_sec)),
+        };
+        // Stream the live row range, then add the child's schema key, which
+        // sorts after the row keys. No older runs are reachable by the child.
+        let schema = child
+            .active
+            .rows
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut sources = self.sources(
+            Scan {
+                start,
+                exclusive: false,
+                end: Some(end),
+            },
+            writer.budget.as_ref(),
+        );
+        let mut run = writer.write_run(&mut sources, true)?;
+        run.push(writer.write_block(schema)?);
+        let mut index = Index {
+            runs: vec![run],
+            requests: Vec::new(),
+        };
+        writer.write_requests(
+            &mut index,
+            std::iter::once((0, schema_request))
+                .chain(self.requests.range(1..).map(|(&id, &record)| (id, record))),
+        )?;
+        let inherited = Inherited {
+            revisions: self.revision - 1,
+            requests: self.requests.len() as u64 - 1,
+        };
+        let prepared = writer.prepare_manifest(index, 1, self.revision, Some(inherited))?;
+        if let Some(budget) = &writer.budget {
+            budget.wait();
+        }
+        match child.storage.request(&BlobRequest::PublishSst {
+            tablet: child.tablet,
+            epoch: child.epoch,
+            base: None,
+            checkpoint: prepared.checkpoint,
+            blocks: prepared.blocks,
+        })? {
+            Response::SstPublished(checkpoint) if checkpoint == prepared.checkpoint => Ok(()),
+            _ => Err(Error::OutcomeUnknown),
+        }
     }
 
     fn evaluate(&self, txn: &Txn) -> Result<TxnResult, Error> {
@@ -596,6 +722,7 @@ impl<'a> SstTablet<'a> {
         }
         let base = self.checkpoint.map(|checkpoint| checkpoint.manifest);
         let index = self.index.clone();
+        let inherited = self.inherited;
         let frozen = Arc::new(std::mem::take(&mut self.active));
         let input = Arc::clone(&frozen);
         let (send, receive) = mpsc::sync_channel(1);
@@ -609,7 +736,7 @@ impl<'a> SstTablet<'a> {
                     base,
                     budget: (io_bytes_per_sec != 0).then(|| IoBudget::new(io_bytes_per_sec)),
                 };
-                let result = writer.prepare(index, through, revision, &input, merge);
+                let result = writer.prepare(index, through, revision, &input, merge, inherited);
                 drop(input);
                 let _ = send.send(result);
             });
@@ -1004,6 +1131,7 @@ impl Writer<'_> {
         revision: u64,
         mem: &Mem,
         merge: bool,
+        inherited: Option<Inherited>,
     ) -> Result<Prepared, Error> {
         let scan = Scan {
             start: &[],
@@ -1030,8 +1158,20 @@ impl Writer<'_> {
         if !run.is_empty() {
             index.runs.push(run);
         }
+        self.write_requests(
+            &mut index,
+            mem.requests.iter().map(|(&id, &record)| (id, record)),
+        )?;
+        self.prepare_manifest(index, through, revision, inherited)
+    }
+
+    fn write_requests(
+        &self,
+        index: &mut Index,
+        requests: impl Iterator<Item = (u64, RequestRecord)>,
+    ) -> Result<(), Error> {
         let mut batch = Vec::new();
-        for (&id, &record) in &mem.requests {
+        for (id, record) in requests {
             batch.push((id, record));
             if batch.len() == REQUESTS_PER_BLOCK {
                 index
@@ -1042,15 +1182,34 @@ impl Writer<'_> {
         if !batch.is_empty() {
             index.requests.push(self.stage(&RequestBlock::V1(batch))?);
         }
+        Ok(())
+    }
+
+    fn prepare_manifest(
+        &self,
+        index: Index,
+        through: u64,
+        revision: u64,
+        inherited: Option<Inherited>,
+    ) -> Result<Prepared, Error> {
         let blocks: Vec<_> = index.blocks().collect();
         if blocks.len() >= MAX_SST_BLOCKS {
             return Err(Error::SnapshotTooLarge);
         }
-        let manifest = self.stage(&Manifest::V1 {
-            tablet: self.tablet,
-            through,
-            revision,
-            index: index.clone(),
+        let manifest = self.stage(&match inherited {
+            Some(inherited) => Manifest::Split {
+                tablet: self.tablet,
+                through,
+                revision,
+                index: index.clone(),
+                inherited,
+            },
+            None => Manifest::V1 {
+                tablet: self.tablet,
+                through,
+                revision,
+                index: index.clone(),
+            },
         })?;
         index.validate(manifest)?;
         Ok(Prepared {

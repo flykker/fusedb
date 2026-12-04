@@ -371,8 +371,7 @@ impl<'a> Tablet<'a> {
     }
 
     pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
-        let recovery = self.recovery()?;
-        self.sync(&recovery)?;
+        let recovery = self.refresh()?;
         match request {
             Request::Get { key } => self.state.get(&key),
             Request::Range {
@@ -411,6 +410,34 @@ impl<'a> Tablet<'a> {
                 Err(Error::InvalidInput)
             }
         }
+    }
+
+    fn refresh(&mut self) -> Result<Recovery, Error> {
+        let recovery = self.recovery()?;
+        self.sync(&recovery)?;
+        Ok(recovery)
+    }
+
+    pub(crate) fn read_barrier(&mut self) -> Result<(), Error> {
+        self.refresh().map(|_| ())
+    }
+
+    /// Read from the state observed by the last successful barrier or commit.
+    pub(crate) fn get_current(&self, key: &[u8]) -> Result<Option<super::Entry>, Error> {
+        match self.state.get(key)? {
+            Reply::Get { entry, .. } => Ok(entry),
+            _ => unreachable!("state get returned a different reply"),
+        }
+    }
+
+    /// The caller keeps its own durable operation ID in the transaction's keys.
+    pub(crate) fn internal_txn(&mut self, txn: Txn) -> ResponseBody {
+        self.refresh()?;
+        let mut id = u64::MAX - self.state.last_key;
+        while self.state.requests.contains_key(&id) {
+            id = id.checked_sub(1).ok_or(Error::Exhausted)?;
+        }
+        self.commit(id, txn)
     }
 
     fn compact(&mut self, snapshot_key: u64) -> ResponseBody {

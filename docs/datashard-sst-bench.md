@@ -8,10 +8,16 @@ target/release/examples/datashard_sst_bench 128 4
 The optional third argument selects one configuration: `serial` (one
 BlobStorage RPC worker per member), `pool` (four workers), `cache` (pool plus
 4 MiB SST cache), or `paced` (cache plus a 16 MiB/s compaction budget).
+The fourth argument selects the number of DataShards (1–4). With multiple
+shards, the same total population is spread across the ranges. Every shard
+starts with three SST runs and shares one automatic maintenance slot. The
+benchmark reports catalog time and shard queue time separately from
+end-to-end latency. It retries explicit queue or write overloads with the
+same request and reports their count.
 
-Each mode starts a fresh three-member group, writes 576 rows of 16 KiB in
-three SST runs, and restarts the owner. Four concurrent clients first issue
-point reads on the idle shard, then send transactions of four new rows and
+Each mode starts a fresh three-member group, writes 576 rows of 16 KiB, and
+restarts the owner. Four concurrent clients first issue point reads with no
+writes in flight, then send transactions of four new rows and
 one point read per transaction. The first automatic flush starts a full
 merge. Reads cover hot keys, a wider key range, holes within block ranges,
 keys outside the index, and recently written rows. The owner reports lookup
@@ -24,7 +30,36 @@ phase. `VmHWM` is peak RSS of the restarted owner, excluding the three
 BlobStorage processes and filesystem cache. Small p99 buckets are useful for
 locating cost, not for estimating a production latency distribution.
 
-## Concurrent local results
+## Local shard concurrency
+
+```sh
+target/release/examples/datashard_sst_bench 256 4 cache 1
+target/release/examples/datashard_sst_bench 256 4 cache 4
+```
+
+The two comparisons ran in opposite order on the same local host. Each run
+uses four clients, four BlobStorage RPC workers per member, a
+4 MiB shared cache, and no I/O pacing. The mixed phase collects 256 reads and
+256 writes. The idle phase includes the first accesses to shards other than
+the one opened for the restart probe. Catalog p99 includes waiting for the
+catalog lock and performing its read barrier. Shard queue p99 measures time
+from admission until the worker receives a command. End-to-end timings also
+include storage RPCs, lazy shard recovery, and any overload retries.
+
+| DataShards | Mixed ops/s | Mixed read p99 | Mixed write p99 | Mixed catalog p99 | Mixed shard queue p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 21.5–22.4 | 260–264 ms | 294–314 ms | 56–60 ms | 202–205 ms |
+| 4 | 23.7–24.2 | 249–258 ms | 272–290 ms | 153–154 ms | 30–52 ms |
+
+Spreading the work reduced shard queue p99. The catalog took a larger share
+of the mixed request time and end-to-end p99 improved by a smaller margin.
+The single-shard runs returned 12–13 overload replies each. The four-shard
+runs had zero. Idle read p99 was 172–178 ms on one shard and 422–1,000 ms on
+four. Separate shard workers remove
+the dependency on a busy shard's queue, while the catalog and the
+BlobStorage group remain shared.
+
+## BlobStorage worker pool results (before shard concurrency)
 
 Two release runs on local AArch64 Linux, with the mode order reversed on the
 second run, 128 operations in each read or write population, and four clients.

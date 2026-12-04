@@ -570,21 +570,19 @@ fn datashard_sst_cache_preserves_the_owner_read_barrier() {
         table: name(),
         key: 1,
     };
-    let expected = |path| {
-        Ok(ds::Reply::ProfiledRow {
-            row: Some(row()),
-            path,
-            maintenance: ds::Maintenance::Idle,
-        })
+    let check = |expected| {
+        assert!(matches!(call(get()), Ok(ds::Reply::ProfiledRow {
+            row: Some(found), path, maintenance: ds::Maintenance::Idle, ..
+        }) if path == expected && found == row()));
     };
-    assert_eq!(call(get()), expected(ds::ReadPath::Memtable));
+    check(ds::ReadPath::Memtable);
     call(ds::Request::Snapshot {
         table: name(),
         key: 1,
     })
     .unwrap();
-    assert_eq!(call(get()), expected(ds::ReadPath::Storage));
-    assert_eq!(call(get()), expected(ds::ReadPath::Cache));
+    check(ds::ReadPath::Storage);
+    check(ds::ReadPath::Cache);
     assert_eq!(
         cluster.call(
             leader,
@@ -600,6 +598,313 @@ fn datashard_sst_cache_preserves_the_owner_read_barrier() {
         call(get()),
         Err(ds::Error::Storage(kv::Error::StaleEpoch { current: 2 }))
     );
+}
+
+#[test]
+fn datashard_slow_compaction_does_not_hold_other_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    cluster.leader();
+    let root = &cluster.root;
+    let _owner = KvProcess(
+        Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
+            .arg("serve")
+            .arg(root)
+            .args(["3", "0", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    let table = || "parallel_rows".to_owned();
+    let create = ds::Request::Create {
+        request_id: 1,
+        table: table(),
+        definition: TableDef {
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ty: Type::Uint64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".into(),
+                    ty: Type::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: "id".into(),
+            splits: vec![100],
+        },
+    };
+    assert!(matches!(
+        eventually(|| ds::call(root, &create).ok(), "DataShard unavailable"),
+        Ok(ds::Reply::Table(_))
+    ));
+    let call = |request| ds::call(root, &request).unwrap().unwrap();
+    let insert = |request_id, rows: Vec<ds::Row>| {
+        call(ds::Request::Transact {
+            request_id,
+            table: table(),
+            mutations: rows.into_iter().map(RowMutation::Insert).collect(),
+        })
+    };
+    let outside = vec![Value::Uint64(100), Value::Text("fast".into())];
+    insert(1, vec![outside.clone()]);
+    let stalled = UnixStream::connect(root.join("ds.sock")).unwrap();
+    let large = "x".repeat(60 * 1024);
+    for (request_id, start) in [(1, 1), (2, 33)] {
+        insert(
+            request_id,
+            (start..start + 32)
+                .map(|key| vec![Value::Uint64(key), Value::Text(large.clone())])
+                .collect(),
+        );
+    }
+    eventually(
+        || {
+            matches!(call(ds::Request::StorageStats { table: table(), key: 1 }),
+        ds::Reply::StorageStats(stats) if stats.flushing)
+            .then_some(())
+        },
+        "automatic flush not started",
+    );
+
+    let (done, completion) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = call(ds::Request::Compact {
+                table: table(),
+                key: 1,
+            });
+            done.send(result).unwrap();
+        });
+        assert_eq!(
+            call(ds::Request::Get {
+                table: table(),
+                key: 100
+            }),
+            ds::Reply::Row(Some(outside))
+        );
+        assert!(matches!(
+            call(ds::Request::Describe { table: table() }),
+            ds::Reply::Table(_)
+        ));
+        assert!(matches!(
+            completion.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            completion.recv_timeout(Duration::from_secs(20)).unwrap(),
+            ds::Reply::Compacted { .. }
+        ));
+    });
+    drop(stalled);
+}
+
+#[test]
+fn datashard_split_recovers_before_and_after_catalog_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let root = &cluster.root;
+    let start = || {
+        KvProcess(
+            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
+                .arg("serve")
+                .arg(root)
+                .args(["0", "4", "1"])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let owner = start();
+    let name = || "split_rows".to_owned();
+    let create = ds::Request::Create {
+        request_id: 1,
+        table: name(),
+        definition: TableDef {
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ty: Type::Uint64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".into(),
+                    ty: Type::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: "id".into(),
+            splits: vec![1000],
+        },
+    };
+    let Ok(ds::Reply::Table(original)) =
+        eventually(|| ds::call(root, &create).ok(), "DataShard unavailable")
+    else {
+        panic!("cannot create test table");
+    };
+    let source = original.partitions[0].tablet;
+    let left = original.partitions[1].tablet + 1;
+    let right = left + 1;
+    let body = "x".repeat(60 * 1024);
+    let row = |key| vec![Value::Uint64(key), Value::Text(body.clone())];
+    let txn = |request_id, mutations| ds::Request::Transact {
+        request_id,
+        table: name(),
+        mutations,
+    };
+    let call = |request| ds::call(root, &request).unwrap();
+    let crossing = || {
+        txn(
+            10,
+            vec![RowMutation::Insert(row(1)), RowMutation::Insert(row(100))],
+        )
+    };
+    let confirmed = call(crossing()).unwrap();
+    assert!(matches!(
+        confirmed,
+        ds::Reply::Transaction(TxnResult { changed: 2, .. })
+    ));
+    call(txn(
+        11,
+        (101..133)
+            .map(|key| RowMutation::Insert(row(key)))
+            .collect(),
+    ))
+    .unwrap();
+    call(txn(10, vec![RowMutation::Insert(row(u64::MAX))])).unwrap();
+    call(ds::Request::Snapshot {
+        table: name(),
+        key: 1,
+    })
+    .unwrap();
+    call(txn(12, vec![RowMutation::Delete(101)])).unwrap();
+    let failed_insert = || {
+        txn(
+            13,
+            vec![RowMutation::Insert(row(1)), RowMutation::Insert(row(2))],
+        )
+    };
+    assert_eq!(call(failed_insert()), Err(ds::Error::DuplicateKey));
+    let split = || ds::Request::Split {
+        request_id: 50,
+        table: name(),
+        key: 100,
+    };
+    assert_eq!(call(split()), Ok(ds::Reply::SplitPending { source }));
+    let describe = || ds::Request::Describe { table: name() };
+    let get = |key| ds::Request::Get { table: name(), key };
+    let checkpoint = |tablet| match cluster.call(leader, Request::RecoverSst { tablet }) {
+        Response::SstRecovery { checkpoint, .. } => checkpoint,
+        reply => panic!("unexpected recovery reply: {reply:?}"),
+    };
+    let copied_left = eventually(|| checkpoint(left), "left split checkpoint missing");
+    assert!(checkpoint(right).is_none());
+    assert_eq!(call(describe()), Ok(ds::Reply::Table(original.clone())));
+    assert_eq!(call(get(100)), Err(ds::Error::SplitInProgress));
+    assert_eq!(call(get(u64::MAX)), Ok(ds::Reply::Row(Some(row(u64::MAX)))));
+    drop(owner);
+
+    // The new owner resumes the accepted operation without a repeat Split RPC.
+    let owner = start();
+    let updated = eventually(
+        || match ds::call(root, &describe()) {
+            Ok(Ok(ds::Reply::Table(table))) if table.partition_version == 2 => Some(table),
+            _ => None,
+        },
+        "split did not resume after owner kill",
+    );
+    assert_eq!(checkpoint(left), Some(copied_left));
+    assert!(checkpoint(right).is_some());
+    assert_eq!(updated.id, original.id);
+    assert_eq!(updated.schema_version, original.schema_version);
+    assert_eq!(
+        updated.partitions,
+        vec![
+            ds::Partition {
+                start: 0,
+                tablet: left
+            },
+            ds::Partition {
+                start: 100,
+                tablet: right
+            },
+            original.partitions[1].clone(),
+        ]
+    );
+    drop(owner);
+
+    let _restored = start();
+    assert_eq!(
+        eventually(
+            || ds::call(root, &describe()).ok(),
+            "replacement unavailable"
+        ),
+        Ok(ds::Reply::Table(updated.clone()))
+    );
+    assert_eq!(call(split()), Ok(ds::Reply::Table(updated.clone())));
+    assert_eq!(call(create), Ok(ds::Reply::Table(updated)));
+    assert_eq!(call(crossing()), Ok(confirmed));
+    assert_eq!(call(failed_insert()), Err(ds::Error::DuplicateKey));
+    assert_eq!(
+        call(txn(
+            14,
+            vec![RowMutation::Insert(row(2)), RowMutation::Insert(row(101))]
+        )),
+        Err(ds::Error::CrossShardTransaction)
+    );
+    assert_eq!(call(get(2)), Ok(ds::Reply::Row(None)));
+    assert_eq!(call(get(101)), Ok(ds::Reply::Row(None)));
+    let range = |start, limit| ds::Request::Range {
+        table: name(),
+        start,
+        end: None,
+        limit,
+    };
+    assert_eq!(
+        call(range(0, 2)),
+        Ok(ds::Reply::Range {
+            rows: vec![row(1), row(100)],
+            next: Some(101)
+        })
+    );
+    let expected: Vec<_> = (102..133).chain([u64::MAX]).map(row).collect();
+    assert_eq!(
+        call(range(101, 64)),
+        Ok(ds::Reply::Range {
+            rows: expected,
+            next: None
+        })
+    );
+    assert!(matches!(
+        call(txn(15, vec![RowMutation::Delete(100)])),
+        Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
+    ));
+    call(ds::Request::Snapshot {
+        table: name(),
+        key: 100,
+    })
+    .unwrap();
+    assert_eq!(call(get(100)), Ok(ds::Reply::Row(None)));
+
+    let second = ds::Request::Split {
+        request_id: 51,
+        table: name(),
+        key: 50,
+    };
+    assert_eq!(call(second), Ok(ds::Reply::SplitPending { source: left }));
+    eventually(
+        || match ds::call(root, &describe()) {
+            Ok(Ok(ds::Reply::Table(table))) if table.partition_version == 3 => Some(()),
+            _ => None,
+        },
+        "repeated split did not finish",
+    );
+    assert_eq!(call(get(50)), Ok(ds::Reply::Row(None)));
+    assert!(matches!(
+        call(crossing()),
+        Ok(ds::Reply::Transaction(TxnResult { changed: 2, .. }))
+    ));
 }
 
 #[test]
@@ -704,6 +1009,22 @@ fn datashard_psql_reads_committed_rows_after_owner_restart() {
     );
     assert_eq!(query("SELECT id FROM items WHERE id = 3"), "");
 
+    let split = ds::Request::Split {
+        request_id: 1,
+        table: "items".into(),
+        key: 2,
+    };
+    assert!(matches!(
+        ds::call(root, &split).unwrap(),
+        Ok(ds::Reply::SplitPending { .. })
+    ));
+    eventually(
+        || match ds::call(root, &split) {
+            Ok(Ok(ds::Reply::Table(table))) if table.partition_version == 2 => Some(()),
+            _ => None,
+        },
+        "split did not publish",
+    );
     drop(owner);
     let _restored = start("serve");
     assert!(matches!(ready(), Ok(ds::Reply::Table(_))));

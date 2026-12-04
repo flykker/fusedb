@@ -179,6 +179,7 @@ impl QueryError {
                 Self::new("0A000", "statement writes to multiple shards")
             }
             Error::InvalidInput => Self::value(),
+            Error::SplitInProgress => Self::new("40001", "shard split is in progress, retry later"),
             Error::Storage(kv::Error::OutcomeUnknown) => {
                 Self::new("40003", "write outcome unknown")
             }
@@ -186,7 +187,7 @@ impl QueryError {
                 Self::new("57P03", "tablet is unavailable")
             }
             Error::Storage(kv::Error::Overloaded) => {
-                Self::new("53300", "tablet memtable is full; retry later")
+                Self::new("53300", "tablet is overloaded, retry later")
             }
             error => Self::new("XX000", format!("row-table service error: {error:?}")),
         }

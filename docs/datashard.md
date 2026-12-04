@@ -56,7 +56,8 @@ column IDs, types, nullability, primary-key column ID, schema version, and
 versioned partition map. It also advances the tablet ID allocator and records
 the request ID in the same transaction. Each split is the inclusive start of
 the following shard. A table without splits uses one shard. Schema and split
-boundaries are fixed for the lifetime of a table in v1.
+boundaries have separate versions. A manual split changes only the partition
+version.
 
 On first access the owner fences the shard, restores its state, and installs
 or checks its persisted schema and partition assignment. Rows carry a schema
@@ -64,6 +65,46 @@ version and use big-endian key bytes so the underlying ordered index scans in
 numeric `u64` order. A restart fences and loads the catalog before it accepts
 requests, then opens row shards on demand. The catalog retains the
 [KV checkpoint format](kv-tablet.md#snapshots).
+
+## Shard queues and manual split
+
+The owner uses a bounded socket queue and 16 RPC workers. The catalog resolves
+requests at a Raft read barrier and admits them to a queue of up to three
+waiting commands per shard. Each opened shard has one worker. It executes
+commands in order and performs its own maintenance. Waiting for a row shard
+does not hold the catalog lock. Shards share the point cache and the same
+BlobStorage group, and at most one automatic SST worker runs at a time.
+A full shard queue returns `Overloaded` before the command reaches the shard.
+
+```sh
+fusedb-datashard split "$root" 1001 accounts 50
+```
+
+The command and `Request::Split` accept a nonzero request ID and an interior
+key. The key becomes the inclusive lower bound of the right child. Repeat
+the same command to check progress. The first call returns `SplitPending`
+after persisting the intent and allocating two tablet IDs. After commit, the
+same request returns the current table and its partition version. Split
+request IDs have a separate catalog namespace from `Create` IDs.
+
+One split can run at a time in the local catalog. The intent stops admission
+to the source range. The source worker drains admitted commands, finishes
+its in-flight SST flush, and fences the old epoch before copying. It streams
+the live rows into replicated SSTs for both children at the configured
+compaction I/O rate. During the copy, calls that touch the source return
+`SplitInProgress` (SQLSTATE `40001`). Other
+shards remain routable. A single catalog transaction replaces the source
+with both children, increments the partition version, and marks the request
+complete with the retired tablet ID. A restarted owner resumes pending splits
+using the same tablet IDs and skips already published child checkpoints.
+
+Both children inherit the source's request fingerprints and results so
+existing IDs can be retried after the split. A batch that now spans both
+children can return its original result or error via an exact retry. New
+cross-shard batches are still rejected. The inherited IDs are reserved in
+both children. The old source worker exits after the copy. Its persisted
+data is retained pending tablet-level garbage collection. Transfer and
+retries temporarily require space for the copied data alongside the source.
 
 ## SST storage and recovery
 
@@ -117,8 +158,10 @@ block counts, estimated row and cache memory, and whether a flush or full
 merge is in flight. `ProfiledGet` reports the row and the lookup path
 (memtable, cache, storage, or index-only); `ProfiledTransact` reports the
 transaction result and maintenance state at dispatch.
-Use matching client and server builds for the local Rust RPC: the
-`StorageStats` response has new fields.
+Profiled replies also report catalog time (including lock wait and read
+barrier) and time waiting for the shard worker, in microseconds. Use
+matching client and server builds for the local Rust RPC. Owners that read
+child checkpoints must support the split manifest format.
 `Transact` commits up to 32 `Insert`, `Upsert`, or `Delete` mutations in a
 single shard. Rows follow schema column order. A request crossing shard
 boundaries is rejected before any row is modified. Duplicate primary keys in
@@ -129,7 +172,8 @@ owner restart. The request ID namespace for `Create` is scoped to the catalog.
 `Range` reads the half-open interval `[start, end)` in primary-key order,
 with `None` for an unbounded end. Each page contains up to 64 rows. Pass
 `next` as the next inclusive `start`. A page that spans several shards uses
-one read barrier per shard and has no shared snapshot revision.
+one read barrier per shard and has no shared snapshot revision. If the
+partition map changes while gathering a page, retry it from the same start.
 
 ```sh
 cargo test --locked --test blobstorage_local datashard_

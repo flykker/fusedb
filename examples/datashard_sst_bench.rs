@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use fusedb::blobstorage::{Member, local};
 use fusedb::datashard::{
-    self as ds, ColumnDef, Maintenance, Mutation, ReadPath, Reply, Request, StorageStats, TableDef,
-    Type, Value,
+    self as ds, ColumnDef, Maintenance, Mutation, ReadPath, Reply, Request, RoutingTiming,
+    StorageStats, TableDef, Type, Value,
 };
 
 struct Process(Child);
@@ -39,6 +39,10 @@ fn main() -> io::Result<()> {
         return Err(io::Error::other("use 1 to 16 clients"));
     }
     let mode = args.next();
+    let shards = args
+        .next()
+        .map_or(Ok(1), |arg| arg.parse::<u64>())
+        .map_err(io::Error::other)?;
     let bin = std::env::current_exe()?
         .parent()
         .and_then(Path::parent)
@@ -53,10 +57,11 @@ fn main() -> io::Result<()> {
     if mode
         .as_ref()
         .is_some_and(|mode| !configs.iter().any(|(name, ..)| name == mode))
+        || !(1..=4).contains(&shards)
         || args.next().is_some()
     {
         return Err(io::Error::other(
-            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced]]]",
+            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced [SHARDS]]]]",
         ));
     }
     for (name, workers, cache, rate) in configs {
@@ -65,6 +70,7 @@ fn main() -> io::Result<()> {
                 &bin,
                 batches,
                 clients,
+                shards,
                 Config {
                     name,
                     workers,
@@ -84,7 +90,7 @@ struct Config {
     rate: u64,
 }
 
-fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<()> {
+fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("g");
     local::init(&root)?;
@@ -116,6 +122,11 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
             .map(Process)
     };
     let owner = start("0")?;
+    let stride = batches
+        .checked_add(145)
+        .and_then(|count| count.checked_mul(8))
+        .filter(|stride| *stride <= u64::MAX / shards)
+        .ok_or_else(|| io::Error::other("too many batches"))?;
     let table = || "bench".to_owned();
     let describe = Request::Describe { table: table() };
     wait(|| {
@@ -125,8 +136,20 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
         )
         .then_some(())
     })?;
+    let overloads = std::sync::atomic::AtomicUsize::new(0);
     let call = |request| {
-        ds::call(&root, &request)?.map_err(|error| io::Error::other(format!("{error:?}")))
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match ds::call(&root, &request)? {
+                Err(ds::Error::Storage(fusedb::kv::Error::Overloaded))
+                    if Instant::now() < deadline =>
+                {
+                    overloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result.map_err(|error| io::Error::other(format!("{error:?}"))),
+            }
+        }
     };
     let read = |key| Request::ProfiledGet {
         table: table(),
@@ -160,12 +183,12 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
                 },
             ],
             primary_key: "id".into(),
-            splits: vec![],
+            splits: (1..shards).map(|shard| shard * stride).collect(),
         },
     })?;
     let payload = "x".repeat(16 * 1024);
     let transaction = |batch| {
-        let key = batch * 8 + 1;
+        let key = batch % shards * stride + batch / shards * 8 + 1;
         Request::ProfiledTransact {
             request_id: batch + 1,
             table: table(),
@@ -181,7 +204,8 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
             Reply::ProfiledTransaction {
                 result,
                 maintenance,
-            } if result.changed == 4 => Ok((maintenance, millis(before.elapsed()))),
+                timing,
+            } if result.changed == 4 => Ok((maintenance, millis(before.elapsed()), timing)),
             reply => Err(io::Error::other(format!(
                 "unexpected write reply: {reply:?}"
             ))),
@@ -197,6 +221,7 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
                 row,
                 path,
                 maintenance,
+                timing,
             } if if exists {
                 row.as_ref().is_some_and(|row| row[0] == Value::Uint64(key))
             } else {
@@ -210,6 +235,7 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
                         exists,
                     },
                     ms,
+                    timing,
                 ))
             }
             reply => Err(io::Error::other(format!(
@@ -221,10 +247,12 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
     for batch in 0..SEED_BATCHES {
         write_one(batch)?;
         if (batch + 1) % (SEED_BATCHES / 3) == 0 {
-            call(Request::Snapshot {
-                table: table(),
-                key: 1,
-            })?;
+            for shard in 0..shards {
+                call(Request::Snapshot {
+                    table: table(),
+                    key: shard * stride + 1,
+                })?;
+            }
         }
     }
     drop(owner);
@@ -235,19 +263,24 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
         _ => None,
     })?;
     let recovery_ms = millis(before.elapsed());
+    let seed = |i| {
+        let (key, exists) = sample_seed(i, SEED_BATCHES / shards);
+        (i % shards * stride + key, exists)
+    };
     let idle = |i: u64, samples: &mut Samples| -> io::Result<()> {
-        let (key, exists) = sample_seed(i, SEED_BATCHES);
+        let (key, exists) = seed(i);
         samples.record_read(read_one(key, exists)?);
         Ok(())
     };
     let mixed = |i: u64, samples: &mut Samples| -> io::Result<()> {
         let batch = SEED_BATCHES + i;
-        let (state, ms) = write_one(batch)?;
+        let (state, ms, timing) = write_one(batch)?;
         samples.writes.entry(state).or_default().push(ms);
+        samples.record_timing(timing);
         let (key, exists) = if i.is_multiple_of(4) {
-            (batch * 8 + 1, true)
+            (batch % shards * stride + batch / shards * 8 + 1, true)
         } else {
-            sample_seed(i, SEED_BATCHES)
+            seed(i)
         };
         samples.record_read(read_one(key, exists)?);
         Ok(())
@@ -264,13 +297,14 @@ fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<(
             .unwrap_or("n/a")
     };
     println!(
-        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms {storage:?}",
+        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} {storage:?}",
         config.name,
         config.workers,
         config.cache,
         config.rate,
         memory("VmRSS:"),
         memory("VmHWM:"),
+        overloads.load(std::sync::atomic::Ordering::Relaxed),
     );
     idle.print("idle reads");
     mixed.print("mixed reads/writes");
@@ -298,12 +332,20 @@ struct ReadClass {
 struct Samples {
     reads: BTreeMap<ReadClass, Vec<f64>>,
     writes: BTreeMap<Maintenance, Vec<f64>>,
+    catalog: Vec<f64>,
+    queue: Vec<f64>,
     elapsed: Duration,
 }
 
 impl Samples {
-    fn record_read(&mut self, (class, ms): (ReadClass, f64)) {
+    fn record_read(&mut self, (class, ms, timing): (ReadClass, f64, RoutingTiming)) {
         self.reads.entry(class).or_default().push(ms);
+        self.record_timing(timing);
+    }
+
+    fn record_timing(&mut self, timing: RoutingTiming) {
+        self.catalog.push(timing.catalog_micros as f64 / 1000.0);
+        self.queue.push(timing.shard_queue_micros as f64 / 1000.0);
     }
 
     fn print(mut self, phase: &str) {
@@ -325,6 +367,11 @@ impl Samples {
                 p99(&mut writes)
             );
         }
+        println!(
+            "    catalog p99={:.2}ms shard queue p99={:.2}ms",
+            p99(&mut self.catalog),
+            p99(&mut self.queue)
+        );
         for (class, times) in &mut self.reads {
             println!(
                 "    read {:?}/{:?}/present={} n={} p99={:.2}ms",
@@ -375,6 +422,8 @@ fn measure(
             for (key, times) in samples.writes {
                 all.writes.entry(key).or_default().extend(times);
             }
+            all.catalog.extend(samples.catalog);
+            all.queue.extend(samples.queue);
         }
         Ok::<_, io::Error>(all)
     })?;

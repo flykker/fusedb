@@ -1,14 +1,18 @@
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+mod split;
+mod worker;
+
+use std::collections::BTreeSet;
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    Error, MAX_MUTATIONS, MAX_PAGE, Mutation, Reply, Request, Row, StorageStats, Table, TableDef,
+    Error, MAX_MUTATIONS, MAX_PAGE, Mutation, Reply, Request, RoutingTiming, Row, Table, TableDef,
     identifier,
 };
 use crate::blobstorage::local as rpc;
@@ -26,6 +30,10 @@ const MAX_ROW: usize = 64 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const FLUSH_POLL: Duration = Duration::from_millis(20);
+const RPC_WORKERS: usize = 16;
+const RPC_QUEUE: usize = 32;
+const UNAVAILABLE: Error = Error::Storage(kv::Error::Unavailable);
+const OVERLOADED: Error = Error::Storage(kv::Error::Overloaded);
 
 #[derive(Serialize, Deserialize)]
 enum CatalogEntry {
@@ -34,7 +42,16 @@ enum CatalogEntry {
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 enum ShardSchema {
-    V1 { table: Table, partition: usize },
+    V1 {
+        table: Table,
+        partition: usize,
+    },
+    V2 {
+        table: u64,
+        schema_version: u64,
+        start: u64,
+        end: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,46 +93,68 @@ impl Default for ServeOptions {
 }
 
 pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::Result<()> {
-    let snapshot_entries = options.snapshot_entries;
     let root = rpc::private_root(root.as_ref())?;
     let (_lock, listener) = bind_locked(&socket(&root))?;
-    let mut service = Service {
-        root: &root,
+    let catalog = Mutex::new(Catalog {
         catalog: Tablet::open(&root, CATALOG)
             .map_err(|err| io::Error::other(format!("opening row-table catalog: {err:?}")))?,
-        shards: BTreeMap::new(),
-        cache: Rc::new(RefCell::new(BlockCache::new(options.cache_bytes))),
-        sst_options: SstOptions {
-            automatic: snapshot_entries != 0,
-            io_bytes_per_sec: options.compaction_bytes_per_sec,
-        },
+        next_maintenance: Instant::now(),
+        snapshot_entries: options.snapshot_entries,
+    });
+    let shards = worker::Shards::new(root.clone(), options);
+    let (split_wake, split_work) = mpsc::sync_channel(1);
+    let service = Service {
+        catalog,
+        shards,
+        split_wake,
     };
-    let mut maintenance = Instant::now();
-    loop {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = rpc::set_timeouts(&stream, RPC_TIMEOUT).and_then(|()| {
-                    let request = rpc::receive(&mut stream)?;
-                    rpc::send(&mut stream, &service.handle(request))
-                });
+    let (send, receive) = mpsc::sync_channel::<UnixStream>(RPC_QUEUE);
+    let receive = Mutex::new(receive);
+    thread::scope(|scope| {
+        // Owned by the scope body so a failed startup also disconnects workers.
+        let send = send;
+        let (stop, running) = mpsc::channel();
+        let service = &service;
+        let receive = &receive;
+        for _ in 0..RPC_WORKERS {
+            thread::Builder::new()
+                .name("datashard-rpc".into())
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let client = receive.lock().expect("DataShard RPC queue").recv();
+                        let Ok(mut stream) = client else { break };
+                        let _ = rpc::set_timeouts(&stream, RPC_TIMEOUT).and_then(|()| {
+                            let request = rpc::receive(&mut stream)?;
+                            rpc::send(&mut stream, &service.handle(request))
+                        });
+                    }
+                })?;
+        }
+        thread::Builder::new()
+            .name("datashard-catalog".into())
+            .spawn_scoped(scope, move || {
+                service.coordinate(split_work, running);
+            })?;
+        let result = loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    // Do not block the accept loop behind a slow request body.
+                    let _ = send.try_send(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if let Err(error) = wait_for_client(&listener, None) {
+                        break Err(error);
+                    }
+                }
+                Err(error) => break Err(error),
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-            Err(error) => return Err(error),
-        }
-        let due = snapshot_entries != 0 && service.maintenance_due(snapshot_entries);
-        if due && Instant::now() >= maintenance {
-            service.maintain(snapshot_entries);
-            maintenance = Instant::now()
-                + if service.flush_running() {
-                    FLUSH_POLL
-                } else {
-                    MAINTENANCE_INTERVAL
-                };
-        } else {
-            wait_for_client(&listener, due.then_some(maintenance))?;
-        }
-    }
+        };
+        drop(send);
+        drop(stop);
+        let _ = service.split_wake.try_send(());
+        result
+    })
 }
 
 fn socket(root: &Path) -> PathBuf {
@@ -123,44 +162,43 @@ fn socket(root: &Path) -> PathBuf {
 }
 
 struct Service<'a> {
-    root: &'a Path,
-    catalog: Tablet<'a>,
-    shards: BTreeMap<u64, (ShardSchema, SstTablet<'a>)>,
-    cache: Rc<RefCell<BlockCache>>,
-    sst_options: SstOptions,
+    catalog: Mutex<Catalog<'a>>,
+    shards: worker::Shards,
+    split_wake: mpsc::SyncSender<()>,
 }
 
-impl<'a> Service<'a> {
-    fn handle(&mut self, request: Request) -> Result<Reply, Error> {
-        match request {
+struct Catalog<'a> {
+    catalog: Tablet<'a>,
+    next_maintenance: Instant,
+    snapshot_entries: u64,
+}
+
+impl Service<'_> {
+    fn handle(&self, request: Request) -> Result<Reply, Error> {
+        let started = Instant::now();
+        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        let (name, operation) = match request {
             Request::Create {
                 request_id,
                 table,
                 definition,
-            } => self
-                .create(request_id, &table, &definition)
-                .map(Reply::Table),
-            Request::Describe { table } => self.table(&table).map(Reply::Table),
-            Request::Get { table, key } => {
-                let table = self.table(&table)?;
-                let (_, entry) = read(
-                    self.shard(&table, table.partition(key))?
-                        .handle(kv::Request::Get { key: row_key(key) }),
-                )?;
-                let row = entry.map(|entry| decode_row(&table, &entry)).transpose()?;
-                Ok(Reply::Row(row))
+            } => {
+                return catalog
+                    .create(request_id, &table, &definition)
+                    .map(Reply::Table);
             }
-            Request::ProfiledGet { table, key } => {
-                let table = self.table(&table)?;
-                let shard = self.shard(&table, table.partition(key))?;
-                let maintenance = shard.maintenance_kind();
-                let (entry, path) = shard.profiled_get(&row_key(key))?;
-                let row = entry.map(|entry| decode_row(&table, &entry)).transpose()?;
-                Ok(Reply::ProfiledRow {
-                    row,
-                    path,
-                    maintenance,
-                })
+            Request::Describe { table } => {
+                catalog.catalog.read_barrier()?;
+                return catalog.table(&table).map(Reply::Table);
+            }
+            Request::Split {
+                request_id,
+                table,
+                key,
+            } => {
+                let reply = catalog.start_split(request_id, &table, key);
+                let _ = self.split_wake.try_send(());
+                return reply;
             }
             Request::Range {
                 table,
@@ -168,126 +206,171 @@ impl<'a> Service<'a> {
                 end,
                 limit,
             } => {
-                let table = self.table(&table)?;
-                self.range(&table, start, end, limit)
+                drop(catalog);
+                return self.range(&table, start, end, limit);
             }
+            Request::Get { table, key } => (
+                table,
+                Operation::Get {
+                    key,
+                    profiled: false,
+                },
+            ),
+            Request::ProfiledGet { table, key } => (
+                table,
+                Operation::Get {
+                    key,
+                    profiled: true,
+                },
+            ),
             Request::Transact {
                 request_id,
                 table,
                 mutations,
-            } => {
-                let table = self.table(&table)?;
-                self.transact(request_id, &table, mutations, false)
-            }
+            } => (
+                table,
+                Operation::Transact {
+                    request_id,
+                    mutations,
+                    profiled: false,
+                },
+            ),
             Request::ProfiledTransact {
                 request_id,
                 table,
                 mutations,
+            } => (
+                table,
+                Operation::Transact {
+                    request_id,
+                    mutations,
+                    profiled: true,
+                },
+            ),
+            Request::Snapshot { table, key } => (
+                table,
+                Operation::Raw {
+                    key,
+                    request: kv::Request::Snapshot,
+                },
+            ),
+            Request::Compact { table, key } => (
+                table,
+                Operation::Raw {
+                    key,
+                    request: kv::Request::Compact,
+                },
+            ),
+            Request::StorageStats { table, key } => (table, Operation::Stats { key }),
+        };
+        catalog.catalog.read_barrier()?;
+        let table = catalog.table(&name)?;
+        let pending = catalog.pending()?;
+        let catalog_micros = micros(started.elapsed());
+        let (key, operation) = match operation {
+            Operation::Get { key, profiled } => (key, worker::Operation::Get { key, profiled }),
+            Operation::Stats { key } => (key, worker::Operation::Stats),
+            Operation::Raw { key, request } => (key, worker::Operation::Raw(request)),
+            Operation::Transact {
+                request_id,
+                mutations,
+                profiled,
             } => {
-                let table = self.table(&table)?;
-                self.transact(request_id, &table, mutations, true)
-            }
-            Request::Snapshot { table, key } => {
-                let table = self.table(&table)?;
-                match self
-                    .shard(&table, table.partition(key))?
-                    .handle(kv::Request::Snapshot)?
-                {
-                    kv::Reply::Snapshot { key, .. } => Ok(Reply::Snapshot { key }),
-                    _ => Err(Error::CorruptMetadata),
+                let (key, txn, spans_shards) = transaction(request_id, &table, mutations)?;
+                if spans_shards && table.partition_version == 1 {
+                    return Err(Error::CrossShardTransaction);
                 }
+                (
+                    key,
+                    worker::Operation::Transact {
+                        request_id,
+                        txn,
+                        profiled,
+                        retry_only: spans_shards,
+                    },
+                )
             }
-            Request::Compact { table, key } => {
-                let table = self.table(&table)?;
-                match self
-                    .shard(&table, table.partition(key))?
-                    .handle(kv::Request::Compact)?
-                {
-                    kv::Reply::Compacted { before } => Ok(Reply::Compacted { before }),
-                    _ => Err(Error::CorruptMetadata),
-                }
-            }
-            Request::StorageStats { table, key } => {
-                let table = self.table(&table)?;
-                let shard = self.shard(&table, table.partition(key))?;
-                let (checkpoint_through, runs, row_blocks, memtable_bytes, flushing) =
-                    shard.stats();
-                let maintenance = shard.maintenance_kind();
-                Ok(Reply::StorageStats(StorageStats {
-                    checkpoint_through,
-                    runs,
-                    row_blocks,
-                    memtable_bytes,
-                    flushing,
-                    maintenance,
-                    cache_bytes: self.cache.borrow().bytes(),
-                }))
-            }
+        };
+        // Catalog mutation and enqueue share the lock. Once an intent is
+        // committed, the split job follows every previously admitted command.
+        let target = Target::new(&table, table.partition(key));
+        let reply = self.route(&target, pending.as_ref(), operation, catalog_micros)?;
+        drop(catalog);
+        reply.recv().map_err(|_| UNAVAILABLE)?
+    }
+
+    fn route(
+        &self,
+        target: &Target,
+        pending: Option<&split::Intent>,
+        operation: worker::Operation,
+        catalog_micros: u64,
+    ) -> Result<worker::Response, Error> {
+        if pending.is_some_and(|intent| intent.source == target.id) {
+            return Err(Error::SplitInProgress);
         }
+        self.shards.submit(target, operation, catalog_micros)
     }
+}
 
-    fn maintenance_due(&self, entries: u64) -> bool {
-        self.catalog.maintenance_due(entries)
-            || self
-                .shards
-                .values()
-                .any(|(_, shard)| shard.busy() || shard.due(entries))
-    }
+enum Operation {
+    Get {
+        key: u64,
+        profiled: bool,
+    },
+    Transact {
+        request_id: u64,
+        mutations: Vec<Mutation>,
+        profiled: bool,
+    },
+    Raw {
+        key: u64,
+        request: kv::Request,
+    },
+    Stats {
+        key: u64,
+    },
+}
 
-    fn flush_running(&self) -> bool {
-        self.shards.values().any(|(_, shard)| shard.busy())
-    }
-
-    fn maintain(&mut self, entries: u64) {
-        if self.catalog.maintenance_due(entries) {
-            let _ = self.catalog.maintain(entries);
-        }
-        let busy = self.flush_running();
-        if let Some((_, shard)) = self.shards.values_mut().find(|(_, shard)| {
-            if busy {
-                shard.busy()
-            } else {
-                shard.due(entries)
-            }
-        }) && let Err(error) = shard.maintenance()
-            && !matches!(error, kv::Error::Unavailable | kv::Error::OutcomeUnknown)
-        {
-            eprintln!("DataShard SST maintenance: {error:?}");
-        }
-    }
-
-    fn table(&mut self, name: &str) -> Result<Table, Error> {
-        let (_, entry) = read(self.catalog.handle(kv::Request::Get {
-            key: table_key(name)?,
-        }))?;
-        let CatalogEntry::V1(table) = decode(&entry.ok_or(Error::TableNotFound)?.value)?;
+impl Catalog<'_> {
+    fn table(&self, name: &str) -> Result<Table, Error> {
+        let entry = self
+            .catalog
+            .get_current(&table_key(name)?)?
+            .ok_or(Error::TableNotFound)?;
+        let CatalogEntry::V1(table) = decode(&entry.value)?;
         Ok(table)
     }
 
     fn create(&mut self, id: u64, name: &str, definition: &TableDef) -> Result<Table, Error> {
         definition.validate()?;
+        self.catalog.read_barrier()?;
         let key = table_key(name)?;
         let mut request_key = vec![b'i'];
         request_key.extend_from_slice(&id.to_be_bytes());
-        let (_, previous) = read(self.catalog.handle(kv::Request::Get {
-            key: request_key.clone(),
-        }))?;
+        let previous = self.catalog.get_current(&request_key)?;
         if let Some(previous) = previous {
             if previous.value == name.as_bytes() {
                 let table = self.table(name)?;
-                if table == Table::from_definition(table.id, definition) {
+                let initial = if table.partition_version == 1 {
+                    table.clone()
+                } else {
+                    let entry = self
+                        .catalog
+                        .get_current(&split::initial_key(table.id))?
+                        .ok_or(Error::CorruptMetadata)?;
+                    decode(&entry.value)?
+                };
+                if initial == Table::from_definition(table.id, definition) {
                     return Ok(table);
                 }
             }
             return Err(kv::Error::RequestConflict.into());
         }
-        if read(self.catalog.handle(kv::Request::Get { key: key.clone() }))?
-            .1
-            .is_some()
-        {
+        if self.catalog.get_current(&key)?.is_some() {
             return Err(Error::TableExists);
         }
-        let (_, next) = read(self.catalog.handle(kv::Request::Get { key: NEXT.to_vec() }))?;
+        let next = self.catalog.get_current(NEXT)?;
         let start = next
             .as_ref()
             .map_or(Ok(CATALOG + 1), |entry| decode(&entry.value))?;
@@ -308,127 +391,58 @@ impl<'a> Service<'a> {
             ],
             failure: vec![],
         };
-        if !write(self.catalog.handle(kv::Request::Txn {
-            request_id: id,
-            txn,
-        }))?
-        .succeeded
-        {
+        if !write(self.catalog.internal_txn(txn))?.succeeded {
             return Err(Error::CorruptMetadata);
         }
         Ok(table)
     }
+}
 
-    fn shard(&mut self, table: &Table, partition: usize) -> Result<&mut SstTablet<'a>, Error> {
-        let id = table.partitions[partition].tablet;
-        let expected = ShardSchema::V1 {
-            table: table.clone(),
-            partition,
-        };
-        let (schema, tablet) = match self.shards.entry(id) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut tablet =
-                    SstTablet::open(self.root, id, Rc::clone(&self.cache), self.sst_options)?;
-                let (revision, stored) = read(tablet.handle(kv::Request::Get {
-                    key: SHARD_SCHEMA.to_vec(),
-                }))?;
-                let schema = match stored {
-                    Some(stored) => decode(&stored.value)?,
-                    None if revision == 0 => {
-                        let txn = kv::Txn {
-                            compares: vec![compare(SHARD_SCHEMA.to_vec(), 0)],
-                            success: vec![store(SHARD_SCHEMA.to_vec(), encode(&expected)?)],
-                            failure: vec![],
-                        };
-                        if !write(tablet.handle(kv::Request::Txn { request_id: 0, txn }))?.succeeded
-                        {
-                            return Err(Error::CorruptMetadata);
-                        }
-                        ShardSchema::V1 {
-                            table: table.clone(),
-                            partition,
-                        }
-                    }
-                    None => return Err(Error::CorruptMetadata),
-                };
-                entry.insert((schema, tablet))
-            }
-        };
-        if schema != &expected {
-            return Err(Error::CorruptMetadata);
-        }
-        Ok(tablet)
+fn transaction(
+    id: u64,
+    table: &Table,
+    mutations: Vec<Mutation>,
+) -> Result<(u64, kv::Txn, bool), Error> {
+    if id == 0 || !(1..=MAX_MUTATIONS).contains(&mutations.len()) {
+        return Err(Error::InvalidInput);
     }
-
-    fn transact(
-        &mut self,
-        id: u64,
-        table: &Table,
-        mutations: Vec<Mutation>,
-        profiled: bool,
-    ) -> Result<Reply, Error> {
-        if id == 0 || !(1..=MAX_MUTATIONS).contains(&mutations.len()) {
-            return Err(Error::InvalidInput);
-        }
-        let mut keys = BTreeSet::new();
-        let mut partition = None;
-        let mut txn = kv::Txn::default();
-        for mutation in mutations {
-            let key = match &mutation {
-                Mutation::Insert(row) | Mutation::Upsert(row) => table.key(row)?,
-                Mutation::Delete(key) => *key,
-            };
-            let owner = table.partition(key);
-            if partition
-                .replace(owner)
-                .is_some_and(|previous| previous != owner)
-            {
-                return Err(Error::CrossShardTransaction);
-            }
-            if !keys.insert(key) {
-                return Err(Error::DuplicateKey);
-            }
-            let key = row_key(key);
-            if matches!(&mutation, Mutation::Insert(_)) {
-                txn.compares.push(compare(key.clone(), 0));
-            }
-            txn.success.push(match mutation {
-                Mutation::Insert(values) | Mutation::Upsert(values) => {
-                    let value = encode(&StoredRow::V1 {
-                        schema_version: table.schema_version,
-                        values,
-                    })?;
-                    if value.len() > MAX_ROW {
-                        return Err(Error::InvalidInput);
-                    }
-                    store(key, value)
-                }
-                Mutation::Delete(_) => kv::Mutation::Delete { key },
-            });
-        }
-        let tablet = self.shard(table, partition.ok_or(Error::InvalidInput)?)?;
-        let maintenance = tablet.maintenance_kind();
-        let result = write(tablet.handle(kv::Request::Txn {
-            request_id: id,
-            txn,
-        }))?;
-        if !result.succeeded {
+    let mut keys = BTreeSet::new();
+    let mut txn = kv::Txn::default();
+    for mutation in mutations {
+        let key = match &mutation {
+            Mutation::Insert(row) | Mutation::Upsert(row) => table.key(row)?,
+            Mutation::Delete(key) => *key,
+        };
+        if !keys.insert(key) {
             return Err(Error::DuplicateKey);
         }
-        Ok(if profiled {
-            Reply::ProfiledTransaction {
-                result,
-                maintenance,
+        let key = row_key(key);
+        if matches!(&mutation, Mutation::Insert(_)) {
+            txn.compares.push(compare(key.clone(), 0));
+        }
+        txn.success.push(match mutation {
+            Mutation::Insert(values) | Mutation::Upsert(values) => {
+                let value = encode(&StoredRow::V1 {
+                    schema_version: table.schema_version,
+                    values,
+                })?;
+                if value.len() > MAX_ROW {
+                    return Err(Error::InvalidInput);
+                }
+                store(key, value)
             }
-        } else {
-            Reply::Transaction(result)
-        })
+            Mutation::Delete(_) => kv::Mutation::Delete { key },
+        });
     }
+    let first = *keys.first().ok_or(Error::InvalidInput)?;
+    let last = *keys.last().ok_or(Error::InvalidInput)?;
+    Ok((first, txn, table.partition(first) != table.partition(last)))
+}
 
+impl Service<'_> {
     fn range(
-        &mut self,
-        table: &Table,
+        &self,
+        name: &str,
         start: u64,
         end: Option<u64>,
         limit: usize,
@@ -436,6 +450,9 @@ impl<'a> Service<'a> {
         if !(1..=MAX_PAGE).contains(&limit) || end.is_some_and(|end| end < start) {
             return Err(Error::InvalidInput);
         }
+        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        catalog.catalog.read_barrier()?;
+        let table = catalog.table(name)?;
         let mut rows = Vec::new();
         if end == Some(start) {
             return Ok(Reply::Range { rows, next: None });
@@ -452,25 +469,42 @@ impl<'a> Service<'a> {
                 (end, next) => end.or(next),
             };
             let remaining = limit - rows.len();
-            let reply = self.shard(table, index)?.handle(kv::Request::Scan {
-                start: row_key(shard_start),
-                exclusive: false,
-                end: Some(stop.map_or_else(|| ROW_END.to_vec(), row_key)),
-                limit: remaining.max(1),
-            })?;
-            let kv::Reply::Range { entries, next, .. } = reply else {
+            let target = Target::new(&table, index);
+            let reply = self.route(
+                &target,
+                catalog.pending()?.as_ref(),
+                worker::Operation::Raw(kv::Request::Scan {
+                    start: row_key(shard_start),
+                    exclusive: false,
+                    end: Some(stop.map_or_else(|| ROW_END.to_vec(), row_key)),
+                    limit: remaining.max(1),
+                }),
+                0,
+            )?;
+            drop(catalog);
+            let Reply::Range {
+                rows: page,
+                next: continuation,
+            } = reply.recv().map_err(|_| UNAVAILABLE)??
+            else {
                 return Err(Error::CorruptMetadata);
             };
-            if remaining == 0 && !entries.is_empty() {
+            if remaining == 0 && !page.is_empty() {
                 more = true;
                 break;
             }
-            for entry in entries {
-                rows.push(decode_row(table, &entry)?);
-            }
-            if next.is_some() {
+            rows.extend(page);
+            if continuation.is_some() {
                 more = true;
                 break;
+            }
+            if next.is_none_or(|start| end.is_some_and(|end| end <= start)) {
+                break;
+            }
+            catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+            catalog.catalog.read_barrier()?;
+            if catalog.table(name)?.partition_version != table.partition_version {
+                return Err(Error::SplitInProgress);
             }
         }
         let next = if more {
@@ -483,6 +517,52 @@ impl<'a> Service<'a> {
         };
         Ok(Reply::Range { rows, next })
     }
+}
+
+#[derive(Clone)]
+struct Target {
+    id: u64,
+    start: u64,
+    end: Option<u64>,
+    table: Table,
+}
+
+impl Target {
+    fn new(table: &Table, index: usize) -> Self {
+        let partition = &table.partitions[index];
+        Self {
+            id: partition.tablet,
+            start: partition.start,
+            end: table.partitions.get(index + 1).map(|p| p.start),
+            table: table.clone(),
+        }
+    }
+
+    fn schema(&self) -> ShardSchema {
+        ShardSchema::V2 {
+            table: self.table.id,
+            schema_version: self.table.schema_version,
+            start: self.start,
+            end: self.end,
+        }
+    }
+
+    fn matches(&self, stored: ShardSchema) -> bool {
+        match stored {
+            ShardSchema::V1 { table, partition } if partition < table.partitions.len() => {
+                let original = Target::new(&table, partition);
+                original.id == self.id
+                    && original.schema() == self.schema()
+                    && table.columns == self.table.columns
+                    && table.primary_key == self.table.primary_key
+            }
+            other => self.schema() == other,
+        }
+    }
+}
+
+fn micros(duration: Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
 }
 
 fn table_key(name: &str) -> Result<Vec<u8>, Error> {

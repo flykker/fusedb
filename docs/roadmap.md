@@ -71,7 +71,8 @@ reports successful syncs without making them durable.
 - [x] Run concurrent client RPCs with a bounded local worker pool.
 - [x] Reclaim SST copies that reached disk before the stage commit once the
   reservation is retired.
-- [ ] Reclaim untracked ordinary writes, segment metadata, and retired IDs.
+- [ ] Reclaim untracked `Put` and `PutSnapshot` payloads, old SST orphans,
+  segment metadata, and retired IDs.
 
 ## 2. Tablets and OLTP
 
@@ -98,9 +99,15 @@ reports successful syncs without making them durable.
 - [x] Bound the point-read block cache, pace background I/O, and cap write
   admission by shard memtable size. Profile latency by lookup path and
   maintenance state under concurrent client load.
+- [x] Run row-table shards in parallel with bounded queues and measure
+  catalog and shard queue latency separately.
+- [x] [Split a shard manually](datashard.md#shard-queues-and-manual-split)
+  with durable child checkpoints and an atomic catalog switch. Verify
+  recovery before and after that switch.
+- [ ] Collect storage from retired source tablets after split.
 - Compare Blocked Bloom and Binary Fuse on the target workload.
-- Add shard splits and cross-shard transactions with explicitly documented
-  isolation and recovery semantics.
+- Add automatic splits and cross-shard transactions with explicitly
+  documented isolation and recovery semantics.
 
 ## 3. SQL
 

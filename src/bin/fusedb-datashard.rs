@@ -15,7 +15,7 @@ fn run() -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: fusedb-datashard serve ROOT [SNAPSHOT_ENTRIES [CACHE_MIB [COMPACTION_MIB_PER_SEC]]] | pg ROOT [PORT]",
+            "usage: fusedb-datashard serve ROOT [SNAPSHOT_ENTRIES [CACHE_MIB [COMPACTION_MIB_PER_SEC]]] | pg ROOT [PORT] | split ROOT REQUEST_ID TABLE KEY",
         )
     };
     match args.as_slice() {
@@ -43,6 +43,34 @@ fn run() -> io::Result<()> {
         [command, root] if command == "pg" => datashard::pg::serve(root, 5432),
         [command, root, port] if command == "pg" => {
             datashard::pg::serve(root, port.parse().map_err(|_| invalid())?)
+        }
+        [command, root, id, table, key] if command == "split" => {
+            let request = datashard::Request::Split {
+                request_id: id.parse().map_err(|_| invalid())?,
+                table: table.clone(),
+                key: key.parse().map_err(|_| invalid())?,
+            };
+            match datashard::call(root, &request)? {
+                Ok(datashard::Reply::SplitPending { source }) => {
+                    println!("split {id} pending on tablet {source}");
+                }
+                Ok(datashard::Reply::Table(table)) => {
+                    println!(
+                        "split {id} complete, partition version {}",
+                        table.partition_version
+                    );
+                    for partition in table.partitions {
+                        println!("{}\t{}", partition.start, partition.tablet);
+                    }
+                }
+                Ok(reply) => {
+                    return Err(io::Error::other(format!(
+                        "unexpected split reply: {reply:?}"
+                    )));
+                }
+                Err(error) => return Err(io::Error::other(format!("split {id}: {error:?}"))),
+            }
+            Ok(())
         }
         _ => Err(invalid()),
     }

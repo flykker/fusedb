@@ -122,6 +122,12 @@ pub enum Request {
         table: String,
         mutations: Vec<Mutation>,
     },
+    /// Start or check a durable split. `key` is the inclusive start of the right child.
+    Split {
+        request_id: u64,
+        table: String,
+        key: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,11 +150,22 @@ pub enum Reply {
         row: Option<Row>,
         path: ReadPath,
         maintenance: Maintenance,
+        timing: RoutingTiming,
     },
     ProfiledTransaction {
         result: crate::kv::TxnResult,
         maintenance: Maintenance,
+        timing: RoutingTiming,
     },
+    SplitPending {
+        source: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingTiming {
+    pub catalog_micros: u64,
+    pub shard_queue_micros: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -188,6 +205,7 @@ pub enum Error {
     CrossShardTransaction,
     CorruptMetadata,
     Storage(crate::kv::Error),
+    SplitInProgress,
 }
 
 impl From<crate::kv::Error> for Error {
