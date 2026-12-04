@@ -46,7 +46,7 @@ fn run(bin: &Path, automatic: bool, ops: u64) -> io::Result<()> {
     local::init(&root)?;
     let mut processes = Processes::default();
     for member in ["1", "2", "3"] {
-        let mut command = Command::new(bin.join("fusedb-local"));
+        let mut command = Command::new(bin.join("fusedb"));
         command.arg("serve").arg(&root).arg(member);
         if !automatic {
             command.arg("--no-auto-gc");
@@ -60,8 +60,11 @@ fn run(bin: &Path, automatic: bool, ops: u64) -> io::Result<()> {
         })
     })?;
 
-    let mut command = Command::new(bin.join("fusedb-kv"));
-    command.arg("serve").arg(&root).args(["bench", "42"]);
+    let mut command = Command::new(bin.join("fusedb"));
+    command
+        .args(["kv", "serve"])
+        .arg(&root)
+        .args(["bench", "42"]);
     if !automatic {
         command.arg("0");
     }

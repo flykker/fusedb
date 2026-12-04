@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package fusedb.storage.v1;
+
+service BlobStorage {
+  // Raft Message protobuf. This acknowledgement only reports queue admission.
+  rpc Raft(Frame) returns (Accepted);
+  rpc Snapshot(stream Frame) returns (Accepted);
+
+  // The v1 payload is the corresponding FuseDB postcard request or reply.
+  // One call carries one request and one reply. Chunk boundaries are opaque.
+  rpc Peer(stream Frame) returns (stream Frame);
+  rpc Client(stream Frame) returns (stream Frame);
+}
+
+message Frame {
+  bytes payload = 1;
+}
+
+message Accepted {}

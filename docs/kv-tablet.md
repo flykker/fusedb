@@ -11,13 +11,12 @@ the etcd API model. [YDB row-table partitioning](https://github.com/ydb-platform
 Start a three-process BlobStorage group and wait for a Raft leader. The commands
 below use the `root` shell variable from the [local BlobStorage guide](blobstorage-local.md).
 Reserve two unused tablet IDs, `100` and `101`, for the KV journals.
+These low-level KV diagnostics use separate test workers from the same binary.
 
 ```sh
-cargo build --locked --bin fusedb-kv
-kv=target/debug/fusedb-kv
-"$kv" serve-shard "$root" 100 & left_pid=$!
-"$kv" serve-shard "$root" 101 & right_pid=$!
-"$kv" serve-router "$root" store 100 m 101 & router_pid=$!
+"$bin" kv serve-shard "$root" 100 & left_pid=$!
+"$bin" kv serve-shard "$root" 101 & right_pid=$!
+"$bin" kv serve-router "$root" store 100 m 101 & router_pid=$!
 ```
 
 Keys below `m` go to tablet `100`, and `m` and higher keys go to tablet `101`.
@@ -25,13 +24,13 @@ Wait for `get` against both ranges to succeed before writing. Clients use the
 same instance name `store` for all keys.
 
 ```sh
-"$kv" put "$root" store 1 alice left
-"$kv" put "$root" store 2 m boundary
-"$kv" put "$root" store 3 zoe right
-"$kv" get "$root" store zoe
-"$kv" range "$root" store '' 2
-"$kv" range "$root" store '' 2 m
-"$kv" txn "$root" store 4 put alice updated put bob left
+"$bin" kv put "$root" store 1 alice left
+"$bin" kv put "$root" store 2 m boundary
+"$bin" kv put "$root" store 3 zoe right
+"$bin" kv get "$root" store zoe
+"$bin" kv range "$root" store '' 2
+"$bin" kv range "$root" store '' 2 m
+"$bin" kv txn "$root" store 4 put alice updated put bob left
 ```
 
 `serve-router ROOT INSTANCE FIRST_TABLET [SPLIT_KEY TABLET]...` takes strictly
@@ -61,13 +60,13 @@ request history. Reserve each tablet for its assigned range.
   [SNAPSHOT_ENTRIES]` accepts the same snapshot threshold as `serve`.
 
 Restart a stopped shard with the same tablet ID. It fences its previous owner
-and replays its own state from BlobStorage. The router keeps the same socket
+and replays its own state from BlobStorage. The router keeps the same endpoint
 and map. A request for a different shard can succeed while that owner is down.
 
 ```sh
 kill "$right_pid"
 wait "$right_pid" || true
-"$kv" serve-shard "$root" 101 & right_pid=$!
+"$bin" kv serve-shard "$root" 101 & right_pid=$!
 ```
 
 ## Run a single tablet
@@ -77,20 +76,18 @@ reuse the `root` shell variable from the group guide. Choose a tablet ID
 reserved for KV, such as `100` in a fresh group. [Local BlobStorage guide](blobstorage-local.md)
 
 ```sh
-cargo build --locked --bin fusedb-kv
-kv=target/debug/fusedb-kv
-"$kv" serve "$root" a 100 & kv_pid=$!
+"$bin" kv serve "$root" a 100 & kv_pid=$!
 ```
 
 Wait for `get` to print `revision=0` and `not found` before running the writes.
 
 ```sh
-"$kv" get "$root" a /config/timeout
-"$kv" put "$root" a 1 /config/timeout 30
-"$kv" txn "$root" a 2 cmp /config/timeout 1 \
+"$bin" kv get "$root" a /config/timeout
+"$bin" kv put "$root" a 1 /config/timeout 30
+"$bin" kv txn "$root" a 2 cmp /config/timeout 1 \
     put /config/timeout 45 put /config/retries 3
-"$kv" get "$root" a /config/timeout
-"$kv" range "$root" a /config/
+"$bin" kv get "$root" a /config/timeout
+"$bin" kv range "$root" a /config/
 ```
 
 The transaction gives both keys `mod_revision=2`. `cmp KEY 0` matches an
@@ -100,26 +97,26 @@ single key. The CLI accepts UTF-8 arguments. The Rust `kv::local::call` API
 supports arbitrary byte keys and values.
 
 To move the tablet, stop its process and start it with the same tablet ID.
-An instance name selects the Unix socket and can change on restart. If you
+An instance name selects the loopback endpoint and can change on restart. If you
 start a new instance before stopping the previous one, the previous instance
 returns `StaleEpoch` once the new fence commits.
 
 ```sh
 kill "$kv_pid"
 wait "$kv_pid" || true
-"$kv" serve "$root" b 100 &
+"$bin" kv serve "$root" b 100 &
 ```
 
 Once `get` succeeds on instance `b`, retry the transaction.
 
 ```sh
-"$kv" txn "$root" b 2 cmp /config/timeout 1 \
+"$bin" kv txn "$root" b 2 cmp /config/timeout 1 \
     put /config/timeout 45 put /config/retries 3
 ```
 
 The repeated request returns the original result (`succeeded: true`, revision
-2). Both services use Unix sockets inside the private cluster directory
-and trust callers with access to that directory. Reserve the tablet ID for
+2). The diagnostic services bind to loopback TCP, write address files into
+the private cluster directory and trust local callers. Reserve the tablet ID for
 this process. Direct BlobStorage writes to its keys can break the journal.
 
 ## Tablet API and recovery
@@ -168,7 +165,7 @@ threshold with `serve ROOT INSTANCE TABLET SNAPSHOT_ENTRIES`. A threshold of
 demand, use the running tablet's instance name.
 
 ```sh
-"$kv" snapshot "$root" b
+"$bin" kv snapshot "$root" b
 ```
 
 The snapshot saves the key index, each `mod_revision`, the current revision,
@@ -194,7 +191,7 @@ owner resumes compaction from the latest durable pointer after it fences the
 previous owner. Run `compact` to request the same operation on demand.
 
 ```sh
-"$kv" compact "$root" b
+"$bin" kv compact "$root" b
 ```
 
 `compacted_before=N` means every journal key below `N` has been retired. The

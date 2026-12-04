@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::io;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use super::{ResponseBody, TIMEOUT, bind_locked, shard_socket, socket, storage};
+use super::{ResponseBody, endpoint, shard_endpoint, storage};
 use crate::kv::{Error, Mutation, Reply, Request, Txn, prefix_end, valid_key, validate_range};
+use crate::local_rpc;
 
 /// Inclusive lower bound of the next shard, in bytewise key order.
 pub struct Split {
@@ -22,16 +22,16 @@ pub fn serve_router(
 ) -> io::Result<()> {
     let root = storage::private_root(root.as_ref())?;
     let router = Router::new(&root, first_tablet, splits)?;
-    let (_lock, listener) = bind_locked(&socket(&root, instance)?)?;
-    listener.set_nonblocking(false)?;
-    for connection in listener.incoming() {
+    let listener = local_rpc::Listener::bind(&endpoint(&root, instance)?)?;
+    listener.socket.set_nonblocking(false)?;
+    for connection in listener.socket.incoming() {
         let mut stream = match connection {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        let _ = storage::set_timeouts(&stream, TIMEOUT).and_then(|()| {
-            let request = storage::receive(&mut stream)?;
-            storage::send(&mut stream, &router.handle(request))
+        let _ = local_rpc::configure(&stream).and_then(|()| {
+            let request = local_rpc::receive(&mut stream)?;
+            local_rpc::send(&mut stream, &router.handle(request))
         });
     }
     Ok(())
@@ -130,9 +130,8 @@ impl<'a> Router<'a> {
     }
 
     fn forward(&self, index: usize, request: &Request) -> ResponseBody {
-        let path = shard_socket(self.root, self.tablet(index));
-        let mut stream = UnixStream::connect(path).map_err(|_| Error::Unavailable)?;
-        storage::set_timeouts(&stream, TIMEOUT).map_err(|_| Error::Unavailable)?;
+        let path = shard_endpoint(self.root, self.tablet(index));
+        let mut stream = local_rpc::connect(&path).map_err(|_| Error::Unavailable)?;
         let lost = match request {
             Request::Put { .. }
             | Request::Delete { .. }
@@ -141,8 +140,8 @@ impl<'a> Router<'a> {
             | Request::Compact => Error::OutcomeUnknown,
             _ => Error::Unavailable,
         };
-        storage::send(&mut stream, request).map_err(|_| lost)?;
-        storage::receive(&mut stream).map_err(|_| lost)?
+        local_rpc::send(&mut stream, request).map_err(|_| lost)?;
+        local_rpc::receive(&mut stream).map_err(|_| lost)?
     }
 
     fn range(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> ResponseBody {

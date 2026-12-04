@@ -12,7 +12,7 @@ same settings in both modes. The reported latency measures the KV RPC from the
 client's perspective.
 
 ```sh
-cargo build --release --locked --bins --example kv_maintenance_bench
+cargo build --release --locked --bin fusedb --example kv_maintenance_bench
 target/release/examples/kv_maintenance_bench 1200
 target/release/examples/kv_maintenance_bench 1200 on-first
 ```

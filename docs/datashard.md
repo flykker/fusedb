@@ -1,23 +1,18 @@
 # Local row tables
 
-`fusedb-datashard` runs the catalog and the owners of row-table shards in one
-local process. A separate PostgreSQL frontend and Rust clients use the same
-table RPC. BlobStorage replicates the catalog, every shard's journal, and its
-SST blocks. See [how YDB stores and routes row-table schemas](ydb-datashard.md).
+`fusedb serve ROOT MEMBER --pg ADDR:PORT` hosts the PostgreSQL frontend, catalog and row-table
+owners alongside a BlobStorage member. PostgreSQL calls DataShard in-process.
+BlobStorage replicates the catalog, every shard's journal, and its SST blocks.
+[YDB row-table schemas and routing](ydb-datashard.md)
 
 ## Run with psql
 
-Start the three BlobStorage processes and wait for a Raft leader. The commands
-use `root` from the [local BlobStorage guide](blobstorage-local.md). The path
-must be absolute for `psql -h` to select a Unix socket.
+Start the three members as shown in the [local BlobStorage guide](blobstorage-local.md).
+The SQL node replays the catalog once a quorum is available. Use `status` to
+check the election and connect once the SQL node is ready.
 
 ```sh
-cargo build --locked --bins
-ds=target/debug/fusedb-datashard
-"$ds" serve "$root" & owner_pid=$!
-"$ds" pg "$root" & pg_pid=$!
-
-psql -X -h "$root" -p 5432 -U fusedb -d fusedb <<'SQL'
+psql -X -h 127.0.0.1 -p 5432 -U fusedb -d fusedb <<'SQL'
 CREATE TABLE accounts (id UINT64 PRIMARY KEY, name TEXT NOT NULL, balance BIGINT)
     SPLIT AT (100);
 INSERT INTO accounts VALUES (1, 'Alice', 20), (2, 'Bob', 30);
@@ -25,28 +20,45 @@ UPSERT INTO accounts VALUES (100, 'Zoe', 40);
 SELECT id, name, balance FROM accounts WHERE id >= 1 AND id <= 100 ORDER BY id;
 SQL
 
-kill "$owner_pid"
-wait "$owner_pid" || true
-"$ds" serve "$root" & owner_pid=$!
-psql -X -h "$root" -p 5432 -U fusedb -d fusedb \
+kill "$p1"
+wait "$p1" || true
+"$bin" serve "$root" 1 --pg 127.0.0.1:5432 & p1=$!
+# Run the query once the node has recovered.
+psql -X -h 127.0.0.1 -p 5432 -U fusedb -d fusedb \
     -c 'SELECT * FROM accounts ORDER BY id;'
 ```
 
-The frontend listens at `.s.PGSQL.5432` in the private cluster directory. The
-optional `PORT` argument changes the socket suffix. Users and database names
-are accepted as startup parameters for this one local catalog. Directory
-permissions control access. All sessions see the same tables.
+`--pg` accepts a numeric loopback address and port. The listener is plaintext
+and trusts local clients. User and database names are accepted as startup
+parameters for one shared catalog. Each frontend allows 32 sessions, with a
+five-second startup deadline and 60-second socket inactivity timeouts.
 
-The SQL subset uses the PostgreSQL v3 simple-query protocol. It accepts one
-statement per query message. `CREATE TABLE` supports `UINT64`, `BIGINT`,
+The PostgreSQL v3 frontend accepts one statement per simple query or Parse
+message. `CREATE TABLE` supports `UINT64`, `BIGINT`,
 `TEXT` and `BOOLEAN`, with one `UINT64` primary key. `INSERT` rejects duplicates
 and `UPSERT` replaces the full row. Both accept a batch and an optional column
 list. Omitted columns receive `NULL`. `DELETE` takes primary-key equality.
 `SELECT` supports projections, primary-key comparisons joined by `AND`,
 ascending primary-key order and `LIMIT`. A SQL result can contain up to 64
 rows. The SQL frontend uses statement-level commits and generates a new
-request ID for each write it receives. Use the Rust API for explicit retries
-with a stable request ID.
+request ID for each write it receives. SQLSTATE `40003` reports an unknown
+write outcome. Use the Rust API for explicit retries with a stable request ID.
+
+Extended query supports `$1`, `$2`, and so on in values and primary-key
+comparisons. Bind accepts text or binary parameters and results. The frontend
+infers `NUMERIC` for `UINT64` and also accepts integer parameter OIDs for
+integer columns. `NUMERIC` parameters must have integral values and fit the
+destination column. Named statements last for the session. Portals last
+until `Sync`. Use `autocommit=True` with `psycopg` for statement-level commits.
+
+```python
+import psycopg
+
+with psycopg.connect("host=127.0.0.1 dbname=fusedb user=fusedb sslmode=disable",
+                     autocommit=True) as conn:
+    conn.execute("INSERT INTO accounts VALUES (%s, %s, %s)", (3, "Eve", 50))
+    print(conn.execute("SELECT name, balance FROM accounts WHERE id = %s", (3,)).fetchone())
+```
 
 ## Catalog and schema recovery
 
@@ -68,18 +80,20 @@ requests, then opens row shards on demand. The catalog retains the
 
 ## Shard queues and manual split
 
-The owner uses a bounded socket queue and 16 RPC workers. The catalog resolves
-requests at a Raft read barrier and admits them to a queue of up to three
-waiting commands per shard. Each opened shard has one worker. It executes
+The catalog resolves requests at a Raft read barrier and admits them to a queue
+of up to three waiting commands per shard. Each opened shard has one worker. It executes
 commands in order and performs its own maintenance. Waiting for a row shard
 does not hold the catalog lock. Shards share the point cache and the same
 BlobStorage group, and at most one automatic SST worker runs at a time.
 A full shard queue returns `Overloaded` before the command reaches the shard.
 
 ```sh
-fusedb-datashard split "$root" 1001 accounts 50
+"$bin" datashard split "$root" 1001 accounts 50
 ```
 
+Start the SQL node with `--datashard-diagnostics` for this command and the
+Rust `datashard::call` API. This adds a loopback diagnostic endpoint with an
+address file `ds.addr` in the data directory. Like SQL, it trusts local clients.
 The command and `Request::Split` accept a nonzero request ID and an interior
 key. The key becomes the inclusive lower bound of the right child. Repeat
 the same command to check progress. The first call returns `SplitPending`

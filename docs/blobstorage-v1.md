@@ -83,7 +83,7 @@ even when no local copy exists, so a late store cannot resurrect them.
    tablet epoch, physical ID, byte length, and SHA-256 digest. It is issued
    only after verifying the bytes and completing a durable local write.
    The coordinator must associate replies with the intended replicas. Local
-   RPC relies on private Unix socket paths and trusted processes. An untrusted
+   RPC uses plaintext gRPC and relies on an isolated, trusted cluster network. An untrusted
    network deployment must authenticate peers. The in-process driver can stage
    writes from a member other than the Raft leader.
 3. One Raft command (`PublishStaged`) publishes the blob. The state machine

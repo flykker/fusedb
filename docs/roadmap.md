@@ -58,11 +58,16 @@ reports successful syncs without making them durable.
 - [ ] Collect independent requests into bounded batches in the replica writer.
   Measure throughput and tail latency under concurrent group load on separate
   hosts.
-- [x] Run a [local group](blobstorage-local.md) as three processes over private
-  Unix sockets, without RPC authentication. Verify automatic elections,
-  failover, and paginated repair after a process crash.
-- [ ] Add a multi-host transport and authenticate peers before exposing RPC
-  to untrusted networks.
+- [x] Run a [local group](blobstorage-local.md) as three processes. Verify
+  automatic elections, failover, and paginated repair after a process crash.
+- [x] Run three BlobStorage processes over gRPC/Protobuf with static addresses
+  and separate Raft and bulk connections. On loopback, verify leader failure
+  during snapshot transfer, snapshot catch-up, repair, and minority behavior.
+  [Transport setup](networking.md#2-blobstorage-on-three-hosts)
+- [ ] Repeat the network fault tests and measure latency under load on three
+  separate hosts on an isolated network.
+- [ ] Add mTLS peer authentication before exposing member RPC to untrusted
+  networks.
 - [x] Collect retired journal payloads on each local VDisk with persistent
   tombstones that prevent late repair from restoring retired IDs.
 - [x] [Checkpoint Raft metadata](blobstorage-v1.md#raft-metadata-snapshots),
@@ -107,7 +112,7 @@ reports successful syncs without making them durable.
 - [x] Collect storage from retired source tablets after split. Verify
   collection after a VDisk process restart and after Raft snapshot catch-up.
 - [x] Share the catalog read barrier among queued requests and measure catalog
-  lock wait and `ReadIndex` RPC time separately. [Local measurements](datashard-sst-bench.md#catalog-barrier-batching)
+  lock wait and `ReadIndex` RPC time separately. [Local measurements](datashard-sst-bench.md#catalog-barrier-batching-before-the-single-process-node)
 - Compare Blocked Bloom and Binary Fuse on the target workload.
 - Add automatic splits and cross-shard transactions with explicitly
   documented isolation and recovery semantics.
@@ -117,3 +122,11 @@ reports successful syncs without making them durable.
 - [x] Expose the [initial SQL subset](datashard.md#run-with-psql) through the
   PostgreSQL simple-query protocol. Verify table creation, multi-row insert,
   owner restart, and reading committed rows through `psql`.
+- [x] Add an opt-in PostgreSQL listener on loopback TCP and verify `psql`
+  round trips and recovery after restart. [TCP setup](networking.md#1-postgresql-protocol-on-localhost)
+- [x] Add PostgreSQL extended query for typed parameters and test with
+  `psycopg` and `tokio-postgres`.
+- [x] Compose BlobStorage, DataShard and PostgreSQL in one `fusedb` process
+  per node. Route colocated requests in-process and remove Unix sockets.
+  [Node design](node.md)
+- [ ] Add SQL authentication and TLS for access from untrusted networks.

@@ -5,11 +5,13 @@ pub mod pg;
 
 use serde::{Deserialize, Serialize};
 
-pub use local::{ServeOptions, call, serve, serve_with_options};
+pub(crate) use local::serve_on;
+pub use local::{ServeOptions, call};
 
 pub const MAX_PAGE: usize = crate::kv::MAX_RANGE;
 const MAX_COLUMNS: usize = 32;
 const MAX_MUTATIONS: usize = 32;
+const MAX_ROW: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {

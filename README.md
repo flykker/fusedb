@@ -36,16 +36,21 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Run `cargo test --locked` from the repository root. The local prototype runs
-three BlobStorage processes and KV tablets with shard-local revisions, prefix
-scans, conditional transactions, and automatic journal compaction. A local
-router serves a single KV namespace partitioned by key ranges. [Local BlobStorage guide](docs/blobstorage-local.md) · [KV guide](docs/kv-tablet.md)
+Build with `cargo build --locked --bin fusedb`. Each `fusedb serve` process
+runs one BlobStorage member. Add `--pg 127.0.0.1:5432` on the node that should
+also run PostgreSQL and DataShard. SQL calls the colocated DataShard service
+in-process. [Node design](docs/node.md) · [Local cluster](docs/blobstorage-local.md)
 
-The [row-table service](docs/datashard.md) adds a replicated schema catalog,
-typed DataShard rows, single-shard transactions, and a local `psql` frontend.
+The row-table service adds a replicated schema catalog, typed DataShard rows,
+and single-shard transactions. Its PostgreSQL frontend serves simple and
+parameterized queries over loopback TCP. [SQL guide](docs/datashard.md)
 Rows are stored in replicated SST blocks with selective reads and background
 compaction. [YDB tablet parts](docs/ydb-sst.md) · [SST measurements](docs/datashard-sst-bench.md)
 
-See the [VDisk benchmark](docs/vdisk-bench.md), the [BlobStorage contract](docs/blobstorage-v1.md)
+BlobStorage supports a three-member gRPC group with static addresses and
+separate connections for Raft and bulk transfers. [Network setup](docs/networking.md)
+
+Run `cargo test --locked` from the repository root. See the [KV guide](docs/kv-tablet.md),
+the [VDisk benchmark](docs/vdisk-bench.md), the [BlobStorage contract](docs/blobstorage-v1.md)
 and [benchmark](docs/blobstorage-bench.md), the [KV maintenance benchmark](docs/kv-maintenance-bench.md),
 the [comparison with YDB](docs/ydb-write-path.md), and the [roadmap](docs/roadmap.md).

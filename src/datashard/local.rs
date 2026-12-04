@@ -3,9 +3,9 @@ mod worker;
 
 use std::collections::BTreeSet;
 use std::io;
-use std::os::unix::net::UnixStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,22 +13,21 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    Error, MAX_MUTATIONS, MAX_PAGE, Mutation, Reply, Request, RoutingTiming, Row, Table, TableDef,
-    identifier,
+    Error, MAX_MUTATIONS, MAX_PAGE, MAX_ROW, Mutation, Reply, Request, RoutingTiming, Row, Table,
+    TableDef, identifier,
 };
 use crate::blobstorage::local as rpc;
 use crate::kv::{
     self,
-    local::{BlockCache, SstOptions, SstTablet, Tablet, bind_locked, wait_for_client},
+    local::{BlockCache, SstOptions, SstTablet, Tablet},
 };
+use crate::local_rpc;
 
 const CATALOG: u64 = 1 << 63;
 const NEXT: &[u8] = b"next";
 const SHARD_SCHEMA: &[u8] = b"schema";
 const ROW_PREFIX: u8 = b'r';
 const ROW_END: &[u8] = b"s";
-const MAX_ROW: usize = 64 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const FLUSH_POLL: Duration = Duration::from_millis(20);
 const RPC_WORKERS: usize = 16;
@@ -61,19 +60,7 @@ enum StoredRow {
 }
 
 pub fn call(root: impl AsRef<Path>, request: &Request) -> io::Result<Result<Reply, Error>> {
-    rpc::exchange(&socket(root.as_ref()), request, RPC_TIMEOUT)
-}
-
-/// Run the local catalog and row-table owners. The upper half of the tablet ID
-/// space is reserved for this service in the cluster directory.
-pub fn serve(root: impl AsRef<Path>, snapshot_entries: u64) -> io::Result<()> {
-    serve_with_options(
-        root,
-        ServeOptions {
-            snapshot_entries,
-            ..ServeOptions::default()
-        },
-    )
+    local_rpc::exchange(&endpoint(root.as_ref()), request)
 }
 
 #[derive(Clone, Copy)]
@@ -93,67 +80,101 @@ impl Default for ServeOptions {
     }
 }
 
-pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::Result<()> {
-    let root = rpc::private_root(root.as_ref())?;
-    let (_lock, listener) = bind_locked(&socket(&root))?;
+pub(crate) fn serve_on(
+    root: &Path,
+    storage: rpc::Client,
+    options: ServeOptions,
+    pg: Option<TcpListener>,
+    diagnostics: bool,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
+    let _lock = local_rpc::lock(&root.join("catalog.lock"))?;
+    let startup_deadline = Instant::now() + Duration::from_secs(30);
+    let tablet = loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match Tablet::open(storage.clone(), CATALOG) {
+            Ok(tablet) => break tablet,
+            Err(
+                kv::Error::Unavailable | kv::Error::OutcomeUnknown | kv::Error::StaleEpoch { .. },
+            ) if Instant::now() < startup_deadline => thread::sleep(MAINTENANCE_INTERVAL),
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "opening row-table catalog: {error:?}"
+                )));
+            }
+        }
+    };
     let catalog = Mutex::new(Catalog {
-        catalog: Tablet::open(&root, CATALOG)
-            .map_err(|err| io::Error::other(format!("opening row-table catalog: {err:?}")))?,
+        catalog: tablet,
         next_maintenance: Instant::now(),
         snapshot_entries: options.snapshot_entries,
         batch: ReadBatch::default(),
     });
-    let shards = worker::Shards::new(root.clone(), options);
+    let shards = worker::Shards::new(storage.clone(), options);
     let (split_wake, split_work) = mpsc::sync_channel(1);
-    let service = Service {
+    let service = Arc::new(Service {
         catalog,
         shards,
         split_wake,
         read_tickets: AtomicU64::new(0),
-    };
-    let (send, receive) = mpsc::sync_channel::<UnixStream>(RPC_QUEUE);
+    });
+    let listener = diagnostics
+        .then(|| local_rpc::Listener::bind(&endpoint(root)))
+        .transpose()?;
+    let (send, receive) = mpsc::sync_channel::<TcpStream>(RPC_QUEUE);
     let receive = Mutex::new(receive);
     thread::scope(|scope| {
-        // Owned by the scope body so a failed startup also disconnects workers.
         let send = send;
         let (stop, running) = mpsc::channel();
-        let service = &service;
-        let receive = &receive;
-        for _ in 0..RPC_WORKERS {
-            thread::Builder::new()
-                .name("datashard-rpc".into())
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let client = receive.lock().expect("DataShard RPC queue").recv();
-                        let Ok(mut stream) = client else { break };
-                        let _ = rpc::set_timeouts(&stream, RPC_TIMEOUT).and_then(|()| {
-                            let request = rpc::receive(&mut stream)?;
-                            rpc::send(&mut stream, &service.handle(request))
-                        });
-                    }
-                })?;
+        if listener.is_some() {
+            for _ in 0..RPC_WORKERS {
+                let service = &service;
+                let receive = &receive;
+                thread::Builder::new()
+                    .name("datashard-rpc".into())
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let client = receive.lock().expect("DataShard RPC queue").recv();
+                            let Ok(mut stream) = client else { break };
+                            let _ = local_rpc::configure(&stream).and_then(|()| {
+                                let request = local_rpc::receive(&mut stream)?;
+                                local_rpc::send(&mut stream, &service.handle(request))
+                            });
+                        }
+                    })?;
+            }
         }
-        let root = &root;
+        let coordinator = &service;
         thread::Builder::new()
             .name("datashard-catalog".into())
             .spawn_scoped(scope, move || {
-                service.coordinate(kv::local::Storage::new(root), split_work, running);
+                coordinator.coordinate(kv::local::Storage::new(storage), split_work, running);
             })?;
-        let result = loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    // Do not block the accept loop behind a slow request body.
+        let mut sessions = super::pg::Sessions::default();
+        let result = (|| {
+            while !shutdown.load(Ordering::Relaxed) {
+                let mut accepted = false;
+                if let Some(pg) = &pg
+                    && let Some(stream) = accept(pg)?
+                {
+                    sessions.start(service.clone(), stream)?;
+                    accepted = true;
+                }
+                if let Some(listener) = &listener
+                    && let Some(stream) = accept(&listener.socket)?
+                {
                     let _ = send.try_send(stream);
+                    accepted = true;
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(error) = wait_for_client(&listener, None) {
-                        break Err(error);
-                    }
+                if !accepted {
+                    thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => break Err(error),
             }
-        };
+            Ok(())
+        })();
+        drop(sessions);
         drop(send);
         drop(stop);
         let _ = service.split_wake.try_send(());
@@ -161,19 +182,34 @@ pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::
     })
 }
 
-fn socket(root: &Path) -> PathBuf {
-    root.join("ds.sock")
+fn accept(listener: &TcpListener) -> io::Result<Option<TcpStream>> {
+    match listener.accept() {
+        Ok((stream, _)) => Ok(Some(stream)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-struct Service<'a> {
-    catalog: Mutex<Catalog<'a>>,
+fn endpoint(root: &Path) -> PathBuf {
+    root.join("ds.addr")
+}
+
+pub(super) struct Service {
+    catalog: Mutex<Catalog>,
     shards: worker::Shards,
     split_wake: mpsc::SyncSender<()>,
     read_tickets: AtomicU64,
 }
 
-struct Catalog<'a> {
-    catalog: Tablet<'a>,
+struct Catalog {
+    catalog: Tablet,
     next_maintenance: Instant,
     snapshot_entries: u64,
     batch: ReadBatch,
@@ -207,8 +243,8 @@ impl ReadBatch {
     }
 }
 
-impl<'a> Service<'a> {
-    fn lock_for_read(&self) -> Result<(MutexGuard<'_, Catalog<'a>>, RoutingTiming), Error> {
+impl Service {
+    fn lock_for_read(&self) -> Result<(MutexGuard<'_, Catalog>, RoutingTiming), Error> {
         let started = Instant::now();
         let ticket = self.read_tickets.fetch_add(1, Ordering::SeqCst) + 1;
         let mut lock = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
@@ -226,7 +262,7 @@ impl<'a> Service<'a> {
         ))
     }
 
-    fn handle(&self, request: Request) -> Result<Reply, Error> {
+    pub(super) fn handle(&self, request: Request) -> Result<Reply, Error> {
         let started = Instant::now();
         let (name, operation) = match request {
             Request::Create {
@@ -384,7 +420,7 @@ enum Operation {
     },
 }
 
-impl Catalog<'_> {
+impl Catalog {
     fn table(&self, name: &str) -> Result<Table, Error> {
         let entry = self
             .catalog
@@ -543,7 +579,7 @@ fn transaction(
     Ok((first, txn, table.partition(first) != table.partition(last)))
 }
 
-impl Service<'_> {
+impl Service {
     fn range(
         &self,
         name: &str,

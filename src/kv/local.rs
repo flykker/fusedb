@@ -1,25 +1,25 @@
-//! Run a KV tablet as a process in a trusted local BlobStorage directory.
+//! Local KV owners and their optional diagnostic endpoints.
 
 mod router;
 mod sst;
 
 use std::cell::Cell;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read};
+use std::net::TcpListener;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
 use crate::blobstorage::{BlobKey, Member, Rejection};
+use crate::local_rpc;
 
 use super::{Error, Journal, Mutation, Reply, Request, State, Txn};
 
 pub use router::{Split, serve_router};
 pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const OVERSIZED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -40,7 +40,7 @@ pub fn serve_with_snapshot_interval(
     snapshot_entries: u64,
 ) -> io::Result<()> {
     let root = storage::private_root(root.as_ref())?;
-    serve_tablet(&root, &socket(&root, instance)?, tablet, snapshot_entries)
+    serve_tablet(&root, &endpoint(&root, instance)?, tablet, snapshot_entries)
 }
 
 /// Serve a tablet on the stable socket used by the KV router.
@@ -48,7 +48,7 @@ pub fn serve_shard(root: impl AsRef<Path>, tablet: u64, snapshot_entries: u64) -
     let root = storage::private_root(root.as_ref())?;
     serve_tablet(
         &root,
-        &shard_socket(&root, tablet),
+        &shard_endpoint(&root, tablet),
         tablet,
         snapshot_entries,
     )
@@ -57,18 +57,18 @@ pub fn serve_shard(root: impl AsRef<Path>, tablet: u64, snapshot_entries: u64) -
 fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) -> io::Result<()> {
     // Check the socket path before claiming ownership. Clients may queue while
     // we replay, but no requests are processed until recovery has completed.
-    let (_lock, listener) = bind_locked(path)?;
-    let mut owner = Tablet::open(root, tablet)
+    let listener = local_rpc::Listener::bind(path)?;
+    let mut owner = Tablet::open(storage::Client::connect(root)?, tablet)
         .map_err(|err| io::Error::other(format!("opening KV tablet {tablet}: {err:?}")))?;
     let mut next_maintenance = Instant::now();
     let mut automatic = snapshot_entries != 0;
     loop {
-        match listener.accept() {
+        match listener.socket.accept() {
             Ok((mut stream, _)) => {
                 let _ = (|| {
-                    storage::set_timeouts(&stream, TIMEOUT)?;
-                    let response = owner.handle(storage::receive(&mut stream)?);
-                    storage::send(&mut stream, &response)
+                    local_rpc::configure(&stream)?;
+                    let response = owner.handle(local_rpc::receive(&mut stream)?);
+                    local_rpc::send(&mut stream, &response)
                 })();
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -91,31 +91,18 @@ fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) ->
                 next_maintenance = Instant::now() + delay;
                 continue;
             }
-            wait_for_client(&listener, Some(next_maintenance))?;
+            wait_for_client(&listener.socket, Some(next_maintenance))?;
         } else {
-            wait_for_client(&listener, None)?;
+            wait_for_client(&listener.socket, None)?;
         }
     }
 }
 
-pub(crate) fn bind_locked(path: &Path) -> io::Result<(File, UnixListener)> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.try_lock().map_err(io::Error::from)?;
-    Ok((lock, storage::bind(path)?))
+fn shard_endpoint(root: &Path, tablet: u64) -> PathBuf {
+    root.join(format!("ks-{tablet}.addr"))
 }
 
-fn shard_socket(root: &Path, tablet: u64) -> PathBuf {
-    root.join(format!("ks-{tablet}.sock"))
-}
-
-pub(crate) fn wait_for_client(
-    listener: &UnixListener,
-    deadline: Option<Instant>,
-) -> io::Result<()> {
+pub(crate) fn wait_for_client(listener: &TcpListener, deadline: Option<Instant>) -> io::Result<()> {
     let timeout = deadline.map_or(-1, |deadline| {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let millis = remaining.as_nanos().div_ceil(1_000_000);
@@ -139,10 +126,10 @@ pub(crate) fn wait_for_client(
 /// A transport error on a mutation may mean the reply was lost. Retry with the
 /// same request ID and transaction. The instance can be a tablet or a router.
 pub fn call(root: impl AsRef<Path>, instance: &str, request: &Request) -> io::Result<ResponseBody> {
-    storage::exchange(&socket(root.as_ref(), instance)?, request, TIMEOUT)
+    local_rpc::exchange(&endpoint(root.as_ref(), instance)?, request)
 }
 
-fn socket(root: &Path, instance: &str) -> io::Result<PathBuf> {
+fn endpoint(root: &Path, instance: &str) -> io::Result<PathBuf> {
     if instance.is_empty()
         || !instance
             .bytes()
@@ -153,11 +140,11 @@ fn socket(root: &Path, instance: &str) -> io::Result<PathBuf> {
             "invalid KV instance name",
         ));
     }
-    Ok(root.join(format!("kv-{instance}.sock")))
+    Ok(root.join(format!("kv-{instance}.addr")))
 }
 
-pub(crate) struct Storage<'a> {
-    root: &'a Path,
+pub(crate) struct Storage {
+    pub(crate) client: storage::Client,
     leader: Cell<Option<Member>>,
 }
 
@@ -167,11 +154,11 @@ struct Recovery {
     snapshot: Option<u64>,
 }
 
-impl Storage<'_> {
-    pub(crate) fn new(root: &Path) -> Storage<'_> {
+impl Storage {
+    pub(crate) fn new(client: storage::Client) -> Storage {
         Storage {
-            root,
-            leader: Cell::new(None),
+            leader: Cell::new(client.local_member()),
+            client,
         }
     }
 
@@ -213,7 +200,7 @@ impl Storage<'_> {
                 .position(|&member| Some(member) == preferred)
                 .unwrap_or(0);
             let member = remaining.remove(index);
-            match storage::call(self.root, member, request) {
+            match self.client.request(member, request) {
                 Ok(Response::NotLeader { leader }) => preferred = leader,
                 Err(_) => preferred = None,
                 Ok(response) => {
@@ -280,19 +267,19 @@ impl Storage<'_> {
     }
 }
 
-pub(crate) struct Tablet<'a> {
+pub(crate) struct Tablet {
     tablet: u64,
     epoch: u64,
-    storage: Storage<'a>,
+    storage: Storage,
     state: State,
     snapshot_key: Option<u64>,
     compacted_before: u64,
     reconcile: bool,
 }
 
-impl<'a> Tablet<'a> {
-    pub(crate) fn open(root: &'a Path, tablet: u64) -> Result<Self, Error> {
-        let storage = Storage::new(root);
+impl Tablet {
+    pub(crate) fn open(client: storage::Client, tablet: u64) -> Result<Self, Error> {
+        let storage = Storage::new(client);
         let expected_epoch = storage.recovery(tablet)?.epoch;
         let epoch = storage.claim(tablet, expected_epoch)?;
         let mut owner = Self {

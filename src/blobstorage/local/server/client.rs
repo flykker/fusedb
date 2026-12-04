@@ -1,14 +1,13 @@
 use std::io;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::super::{Request, Response, exchange, receive, send, socket};
+use super::super::network::Addresses;
+use super::super::network::{self, Lane};
+use super::super::{Request, Response};
 use super::{Answer, Event, Operation, Query, WRITE_LOCKS, WriteLocks};
 use crate::blobstorage::{
     Blob, BlobKey, Command, Content, MAX_SST_BLOCKS, Member, Rejection, Reply, SST_BIT,
@@ -16,7 +15,6 @@ use crate::blobstorage::{
 };
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE, VDisk};
 
-pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const REPAIR_PAGE: usize = 4;
 pub(super) const GC_PAGE: usize = 64;
 
@@ -36,16 +34,22 @@ enum PeerResponse {
     Unavailable,
 }
 
-pub(super) struct Client<'a> {
-    pub root: &'a Path,
+#[derive(Clone)]
+pub(in crate::blobstorage::local) struct Client {
+    pub(super) addresses: Arc<Addresses>,
     pub member: Member,
-    pub disk: &'a Mutex<VDisk>,
-    pub events: SyncSender<Event>,
-    pub write_locks: &'a WriteLocks,
+    pub(super) disk: Arc<Mutex<VDisk>>,
+    pub(super) events: SyncSender<Event>,
+    pub(super) write_locks: Arc<WriteLocks>,
+    pub(super) slots: Arc<tokio::sync::Semaphore>,
 }
 
-pub(super) fn serve_peer(disk: &Mutex<VDisk>, stream: &mut UnixStream) -> io::Result<()> {
-    let reply = match receive(stream)? {
+pub(super) fn peer_handler(disk: Arc<Mutex<VDisk>>) -> impl Fn(Vec<u8>) -> io::Result<Vec<u8>> {
+    network::handler(move |request| handle_peer(&disk, request))
+}
+
+fn handle_peer(disk: &Mutex<VDisk>, request: PeerRequest) -> PeerResponse {
+    match request {
         PeerRequest::Store { blob, bytes } => store(disk, blob, &bytes),
         PeerRequest::Fetch(blob) => fetch(disk, blob),
         PeerRequest::Has(blob) => match fetch(disk, blob) {
@@ -53,8 +57,7 @@ pub(super) fn serve_peer(disk: &Mutex<VDisk>, stream: &mut UnixStream) -> io::Re
             reply => reply,
         },
         PeerRequest::CollectGarbage(ids) => collect(disk, &ids),
-    };
-    send(stream, &reply)
+    }
 }
 
 fn collect(disk: &Mutex<VDisk>, ids: &[u64]) -> PeerResponse {
@@ -84,7 +87,12 @@ fn fetch(disk: &Mutex<VDisk>, blob: Blob) -> PeerResponse {
     }
 }
 
-impl Client<'_> {
+impl Client {
+    pub(in crate::blobstorage::local) fn admit(&self, request: &Request) -> io::Result<Response> {
+        let _slot = self.slots.try_acquire().map_err(io::Error::other)?;
+        Ok(self.handle(request.clone()))
+    }
+
     pub fn handle(&self, request: Request) -> Response {
         match self.dispatch(request) {
             Ok(response) | Err(response) => response,
@@ -351,7 +359,7 @@ impl Client<'_> {
         let mut copied = 0;
         for (_, blob) in page {
             let existing = if target == self.member {
-                fetch(self.disk, blob)
+                fetch(&self.disk, blob)
             } else {
                 self.peer(target, &PeerRequest::Has(blob))
             };
@@ -383,7 +391,7 @@ impl Client<'_> {
         let reply = if processed == 0 {
             PeerResponse::Present
         } else if target == self.member {
-            collect(self.disk, &ids)
+            collect(&self.disk, &ids)
         } else {
             self.peer(target, &PeerRequest::CollectGarbage(ids))
         };
@@ -394,7 +402,7 @@ impl Client<'_> {
     }
 
     fn fetch_any(&self, blob: Blob) -> Result<Vec<u8>, Response> {
-        if let PeerResponse::Data(bytes) = fetch(self.disk, blob) {
+        if let PeerResponse::Data(bytes) = fetch(&self.disk, blob) {
             return Ok(bytes);
         }
         for peer in Member::ALL.into_iter().filter(|&peer| peer != self.member) {
@@ -409,7 +417,7 @@ impl Client<'_> {
 
     fn store_on(&self, member: Member, blob: Blob, bytes: &[u8]) -> bool {
         let reply = if member == self.member {
-            store(self.disk, blob, bytes)
+            store(&self.disk, blob, bytes)
         } else {
             self.peer(
                 member,
@@ -423,7 +431,13 @@ impl Client<'_> {
     }
 
     fn peer(&self, member: Member, request: &PeerRequest) -> PeerResponse {
-        exchange(&socket(self.root, 'p', member), request, PEER_TIMEOUT)
-            .unwrap_or(PeerResponse::Unavailable)
+        network::exchange(
+            &self.addresses,
+            member,
+            Lane::Peer,
+            request,
+            network::BULK_TIMEOUT,
+        )
+        .unwrap_or(PeerResponse::Unavailable)
     }
 }

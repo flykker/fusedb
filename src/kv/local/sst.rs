@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -193,9 +192,8 @@ struct Prepared {
     blocks: Vec<u64>,
 }
 
-pub(crate) struct SstTablet<'a> {
-    root: &'a Path,
-    storage: Storage<'a>,
+pub(crate) struct SstTablet {
+    storage: Storage,
     tablet: u64,
     epoch: u64,
     last_key: u64,
@@ -210,17 +208,16 @@ pub(crate) struct SstTablet<'a> {
     inherited: Option<Inherited>,
 }
 
-impl<'a> SstTablet<'a> {
+impl SstTablet {
     pub(crate) fn open(
-        root: &'a Path,
+        client: crate::blobstorage::local::Client,
         tablet: u64,
         cache: Arc<Mutex<BlockCache>>,
         options: SstOptions,
     ) -> Result<Self, Error> {
-        let storage = Storage::new(root);
+        let storage = Storage::new(client);
         let epoch = storage.claim(tablet, recover(&storage, tablet)?.epoch)?;
         let mut owner = Self {
-            root,
             storage,
             tablet,
             epoch,
@@ -506,7 +503,7 @@ impl<'a> SstTablet<'a> {
     /// the durable completion marker when the coordinator retries.
     pub(crate) fn copy_range_to(
         &mut self,
-        child: &mut SstTablet<'_>,
+        child: &mut SstTablet,
         start: &[u8],
         end: &[u8],
     ) -> Result<(), Error> {
@@ -523,7 +520,7 @@ impl<'a> SstTablet<'a> {
         }
         let schema_request = *child.requests.get(&0).ok_or(Error::CorruptJournal)?;
         let writer = Writer {
-            storage: Storage::new(child.root),
+            storage: Storage::new(child.storage.client.clone()),
             tablet: child.tablet,
             epoch: child.epoch,
             base: None,
@@ -714,7 +711,7 @@ impl<'a> SstTablet<'a> {
 
     fn start(&mut self, merge: bool, io_bytes_per_sec: u64) -> Result<(), Error> {
         debug_assert!(self.flush.is_none());
-        let root = self.root.to_path_buf();
+        let client = self.storage.client.clone();
         let (tablet, epoch) = (self.tablet, self.epoch);
         let (through, revision) = (self.last_key, self.revision);
         if through == 0 {
@@ -730,7 +727,7 @@ impl<'a> SstTablet<'a> {
             .name("sst-compaction".into())
             .spawn(move || {
                 let writer = Writer {
-                    storage: Storage::new(&root),
+                    storage: Storage::new(client),
                     tablet,
                     epoch,
                     base,
@@ -824,7 +821,7 @@ impl<'a> SstTablet<'a> {
     }
 }
 
-fn recover(storage: &Storage<'_>, tablet: u64) -> Result<Recovery, Error> {
+fn recover(storage: &Storage, tablet: u64) -> Result<Recovery, Error> {
     let Response::SstRecovery {
         epoch,
         last_key,
@@ -853,7 +850,7 @@ fn recover(storage: &Storage<'_>, tablet: u64) -> Result<Recovery, Error> {
     })
 }
 
-fn fetch(storage: &Storage<'_>, tablet: u64, key: u64) -> Result<Vec<u8>, Error> {
+fn fetch(storage: &Storage, tablet: u64, key: u64) -> Result<Vec<u8>, Error> {
     match storage.request(&BlobRequest::Get {
         key: BlobKey { tablet, key },
     })? {
@@ -905,7 +902,7 @@ impl Index {
 
     fn sources<'a>(
         &'a self,
-        storage: &'a Storage<'_>,
+        storage: &'a Storage,
         tablet: u64,
         revision: u64,
         scan: Scan<'a>,
@@ -930,7 +927,7 @@ impl Index {
 }
 
 fn read_block(
-    storage: &Storage<'_>,
+    storage: &Storage,
     tablet: u64,
     block: &Block,
     revision: u64,
@@ -978,7 +975,7 @@ enum Source<'a> {
     Disk {
         blocks: std::slice::Iter<'a, Block>,
         rows: std::iter::Peekable<std::vec::IntoIter<RowRecord>>,
-        storage: &'a Storage<'a>,
+        storage: &'a Storage,
         tablet: u64,
         revision: u64,
         scan: Scan<'a>,
@@ -1066,8 +1063,8 @@ fn next_row(sources: &mut [Source<'_>]) -> Result<Option<RowRecord>, Error> {
     Ok(row)
 }
 
-struct Writer<'a> {
-    storage: Storage<'a>,
+struct Writer {
+    storage: Storage,
     tablet: u64,
     epoch: u64,
     base: Option<u64>,
@@ -1104,7 +1101,7 @@ impl IoBudget {
     }
 }
 
-impl Writer<'_> {
+impl Writer {
     fn stage(&self, block: &impl Serialize) -> Result<u64, Error> {
         let bytes = postcard::to_allocvec(block).map_err(|_| Error::SnapshotTooLarge)?;
         if bytes.len() as u64 > crate::DEFAULT_SEGMENT_BYTES - crate::HEADER_SIZE as u64 {

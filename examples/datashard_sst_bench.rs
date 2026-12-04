@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fusedb::blobstorage::{Member, local};
+use fusedb::blobstorage::local;
 use fusedb::datashard::{
     self as ds, ColumnDef, Maintenance, Mutation, ReadPath, Reply, Request, RoutingTiming,
     StorageStats, TableDef, Type, Value,
@@ -95,9 +95,9 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     let root = dir.path().join("g");
     local::init(&root)?;
     let mut members = Vec::new();
-    for member in ["1", "2", "3"] {
+    for member in ["2", "3"] {
         members.push(Process(
-            Command::new(bin.join("fusedb-local"))
+            Command::new(bin.join("fusedb"))
                 .arg("serve")
                 .arg(&root)
                 .arg(member)
@@ -105,19 +105,22 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                 .spawn()?,
         ));
     }
-    wait(|| {
-        Member::ALL.into_iter().find(|&member| {
-            matches!(
-                local::call(&root, member, &local::Request::Status),
-                Ok(local::Response::Status { leader: Some(leader), .. }) if leader == member
-            )
-        })
-    })?;
     let start = |entries: &str| {
-        Command::new(bin.join("fusedb-datashard"))
+        Command::new(bin.join("fusedb"))
             .arg("serve")
             .arg(&root)
-            .args([entries, &config.cache.to_string(), &config.rate.to_string()])
+            .args([
+                "1",
+                "--datashard-diagnostics",
+                "--rpc-workers",
+                &config.workers.to_string(),
+                "--snapshot-entries",
+                entries,
+                "--cache-mib",
+                &config.cache.to_string(),
+                "--compaction-mib-per-sec",
+                &config.rate.to_string(),
+            ])
             .spawn()
             .map(Process)
     };
@@ -137,6 +140,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         .then_some(())
     })?;
     let overloads = std::sync::atomic::AtomicUsize::new(0);
+    let storage_retries = std::sync::atomic::AtomicUsize::new(0);
     let call = |request| {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -145,6 +149,29 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                     if Instant::now() < deadline =>
                 {
                     overloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(ds::Error::Storage(fusedb::kv::Error::Unavailable))
+                    if matches!(
+                        request,
+                        Request::ProfiledGet { .. } | Request::StorageStats { .. }
+                    ) && Instant::now() < deadline =>
+                {
+                    storage_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(ds::Error::Storage(
+                    fusedb::kv::Error::OutcomeUnknown | fusedb::kv::Error::Unavailable,
+                )) if matches!(
+                    request,
+                    Request::Create { .. }
+                        | Request::ProfiledTransact { .. }
+                        | Request::Snapshot { .. }
+                ) && Instant::now() < deadline =>
+                {
+                    // The same transaction keeps its request ID and payload.
+                    // SST snapshots reconcile the current checkpoint before retrying.
+                    storage_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 result => return result.map_err(|error| io::Error::other(format!("{error:?}"))),
@@ -200,7 +227,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     let write_one = |batch| {
         let txn = transaction(batch);
         let before = Instant::now();
-        match call(txn)? {
+        match call(txn).map_err(|error| io::Error::other(format!("batch {batch}: {error}")))? {
             Reply::ProfiledTransaction {
                 result,
                 maintenance,
@@ -214,7 +241,8 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     let read_one = |key, exists| {
         let request = read(key);
         let before = Instant::now();
-        let reply = call(request)?;
+        let reply =
+            call(request).map_err(|error| io::Error::other(format!("read {key}: {error}")))?;
         let ms = millis(before.elapsed());
         match reply {
             Reply::ProfiledRow {
@@ -251,6 +279,11 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                 call(Request::Snapshot {
                     table: table(),
                     key: shard * stride + 1,
+                })
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "snapshot after batch {batch} on shard {shard}: {error}"
+                    ))
                 })?;
             }
         }
@@ -302,7 +335,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
             .unwrap_or("n/a")
     };
     println!(
-        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} {storage:?}",
+        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} storage_retries={} {storage:?}",
         config.name,
         config.workers,
         config.cache,
@@ -310,6 +343,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         memory("VmRSS:"),
         memory("VmHWM:"),
         overloads.load(std::sync::atomic::Ordering::Relaxed),
+        storage_retries.load(std::sync::atomic::Ordering::Relaxed),
     );
     println!(
         "  first read after restart: catalog lock={:.2}ms catalog ReadIndex RPC={:?}ms",

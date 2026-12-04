@@ -6,6 +6,8 @@ mod crash_tests;
 pub mod datashard;
 mod index;
 pub mod kv;
+mod local_rpc;
+pub mod node;
 mod storage;
 
 use std::collections::{HashMap, HashSet};

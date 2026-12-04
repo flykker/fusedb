@@ -1,35 +1,73 @@
-//! A fixed three-process group on a trusted local Unix filesystem.
+//! A fixed three-member group over isolated TCP.
 
+mod network;
 mod server;
 
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Write};
+use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 use super::{Blob, BlobKey, Member, Rejection, SstCheckpoint};
-use crate::{DEFAULT_SEGMENT_BYTES, invalid_data};
+use crate::DEFAULT_SEGMENT_BYTES;
 
-pub(crate) use server::bind;
+use network::{Addresses, Lane};
 
 const MAX_FRAME: usize = DEFAULT_SEGMENT_BYTES as usize + 64 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Bootstrap a new private directory. Its parent must already exist.
+/// Bootstrap three local members with distinct loopback endpoints for development.
 pub fn init(root: impl AsRef<Path>) -> io::Result<()> {
     let root = root.as_ref();
+    let mut listeners = Vec::new();
+    let mut config = String::new();
+    use std::fmt::Write as _;
+    for id in 1..=3 {
+        write!(config, "{id}").unwrap();
+        for _ in 0..4 {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            write!(config, " {}", listener.local_addr()?).unwrap();
+            listeners.push(listener);
+        }
+        config.push('\n');
+    }
     DirBuilder::new().mode(0o700).create(root)?;
     super::group::Group::create(root)?;
+    let path = root.join("members.conf");
+    fs::write(&path, config)?;
+    File::open(path)?.sync_all()?;
+    File::open(root)?.sync_all()?;
+    sync_parent(root)
+}
+
+/// Bootstrap only the local member of a three-host group.
+pub fn init_member(root: impl AsRef<Path>, member: Member) -> io::Result<()> {
+    let root = root.as_ref();
+    DirBuilder::new().mode(0o700).create(root)?;
+    let path = member_path(root, member);
+    fs::create_dir(&path)?;
+    drop(super::raft_node::Node::open(&path, member, true)?);
+    File::open(root)?.sync_all()?;
+    sync_parent(root)
+}
+
+fn sync_parent(root: &Path) -> io::Result<()> {
     File::open(
         root.canonicalize()?
             .parent()
-            .expect("new cluster directory has a parent"),
+            .expect("new cluster root has a parent"),
     )?
     .sync_all()
+}
+
+fn member_path(root: &Path, member: Member) -> PathBuf {
+    root.join(format!("member-{}", member.raft_id()))
 }
 
 /// Run one member until the process is stopped or a local Raft failure occurs.
@@ -51,15 +89,78 @@ pub fn serve_with_workers(
     automatic_gc: bool,
     workers: usize,
 ) -> io::Result<()> {
+    serve_with_local(
+        root.as_ref(),
+        member,
+        automatic_gc,
+        workers,
+        &AtomicBool::new(false),
+        None::<fn(Client, &AtomicBool) -> io::Result<()>>,
+    )
+}
+
+pub(crate) fn serve_with_local(
+    root: &Path,
+    member: Member,
+    automatic_gc: bool,
+    workers: usize,
+    shutdown: &AtomicBool,
+    companion: Option<impl FnOnce(Client, &AtomicBool) -> io::Result<()> + Send>,
+) -> io::Result<()> {
     if !(1..=16).contains(&workers) {
         return Err(crate::invalid_input(
             "RPC worker count must be between 1 and 16",
         ));
     }
-    server::serve(private_root(root.as_ref())?, member, automatic_gc, workers)
+    let root = private_root(root)?;
+    let addresses = Arc::new(Addresses::read(&root)?);
+    server::serve(
+        &root,
+        addresses,
+        member,
+        automatic_gc,
+        workers,
+        shutdown,
+        companion,
+    )
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Route typed requests to the colocated member and use gRPC for remote members.
+#[derive(Clone)]
+pub(crate) struct Client {
+    addresses: Arc<Addresses>,
+    local: Option<server::Client>,
+}
+
+impl Client {
+    pub(crate) fn connect(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            addresses: Arc::new(Addresses::read(root)?),
+            local: None,
+        })
+    }
+
+    pub(crate) fn local_member(&self) -> Option<Member> {
+        self.local.as_ref().map(|client| client.member)
+    }
+
+    pub(crate) fn request(&self, member: Member, request: &Request) -> io::Result<Response> {
+        if let Some(client) = &self.local
+            && member == client.member
+        {
+            return client.admit(request);
+        }
+        network::exchange(
+            &self.addresses,
+            member,
+            Lane::Client,
+            request,
+            CLIENT_TIMEOUT,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Request {
     Status,
     Fence {
@@ -182,7 +283,14 @@ pub enum Response {
 /// Send a single request to a member. Follow `NotLeader` or probe `Status`
 /// on other members after a failure. A transport error may lose a write reply.
 pub fn call(root: impl AsRef<Path>, member: Member, request: &Request) -> io::Result<Response> {
-    exchange(&socket(root.as_ref(), 'c', member), request, CLIENT_TIMEOUT)
+    Client::connect(root.as_ref())?.request(member, request)
+}
+
+/// Static endpoints for diagnostics, in RAFT, SNAPSHOT, PEER, CLIENT order.
+pub fn endpoints(root: impl AsRef<Path>, member: Member) -> io::Result<[SocketAddr; 4]> {
+    let addresses = Addresses::read(root.as_ref())?;
+    Ok([Lane::Raft, Lane::Snapshot, Lane::Peer, Lane::Client]
+        .map(|lane| addresses.get(member, lane)))
 }
 
 pub(crate) fn private_root(root: &Path) -> io::Result<PathBuf> {
@@ -195,49 +303,4 @@ pub(crate) fn private_root(root: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(root)
-}
-
-fn socket(root: &Path, kind: char, member: Member) -> PathBuf {
-    root.join(format!("{kind}{}.sock", member.raft_id()))
-}
-
-pub(crate) fn exchange<T: Serialize, R: DeserializeOwned>(
-    path: &Path,
-    request: &T,
-    timeout: Duration,
-) -> io::Result<R> {
-    let mut stream = UnixStream::connect(path)?;
-    set_timeouts(&stream, timeout)?;
-    send(&mut stream, request)?;
-    receive(&mut stream)
-}
-
-pub(crate) fn set_timeouts(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))
-}
-
-pub(crate) fn send(stream: &mut UnixStream, value: &impl Serialize) -> io::Result<()> {
-    let bytes = postcard::to_allocvec(value).map_err(super::raft_node::other)?;
-    if bytes.len() > MAX_FRAME {
-        return Err(invalid_data("local RPC frame is too large"));
-    }
-    stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    stream.write_all(&bytes)
-}
-
-pub(crate) fn receive<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
-    let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len == 0 || len > MAX_FRAME {
-        return Err(invalid_data("invalid local RPC frame length"));
-    }
-    let mut bytes = vec![0; len];
-    stream.read_exact(&mut bytes)?;
-    let (value, trailing) = postcard::take_from_bytes(&bytes).map_err(super::raft_node::other)?;
-    if !trailing.is_empty() {
-        return Err(invalid_data("trailing local RPC bytes"));
-    }
-    Ok(value)
 }

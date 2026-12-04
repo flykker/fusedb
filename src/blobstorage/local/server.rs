@@ -1,14 +1,11 @@
 mod client;
 mod gc;
 
-use std::fs;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +13,14 @@ use protobuf::Message as _;
 use raft::StateRole;
 use raft::prelude::{Message, MessageType};
 
-use super::{CLIENT_TIMEOUT, Response, receive, send, set_timeouts, socket};
+use super::network::{self, Addresses, Lane};
+use super::{CLIENT_TIMEOUT, Response, member_path};
 use crate::blobstorage::raft_node::{Node, encode, other, validate_snapshot_header};
 use crate::blobstorage::{Blob, BlobKey, Command, Member, Rejection, Reply, SstCheckpoint};
 use crate::invalid_data;
+pub(super) use client::Client;
 
 const TICK: Duration = Duration::from_millis(50);
-const IDLE: Duration = Duration::from_millis(5);
 const RAFT_TIMEOUT: Duration = Duration::from_millis(250);
 const OP_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_QUEUE: usize = 32;
@@ -52,6 +50,12 @@ enum Operation {
 struct Outbound {
     bytes: Vec<u8>,
     snapshot: Option<(u64, u64)>, // term of the sender and index of the snapshot
+}
+
+struct Peer {
+    member: Member,
+    raft: SyncSender<Outbound>,
+    snapshot: SyncSender<Outbound>,
 }
 
 enum Query {
@@ -101,153 +105,183 @@ enum Wait {
     },
 }
 
+struct StopOnExit<'a>(&'a AtomicBool);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub(super) fn serve(
-    root: PathBuf,
+    root: &Path,
+    addresses: Arc<Addresses>,
     member: Member,
     automatic_gc: bool,
     workers: usize,
+    shutdown: &AtomicBool,
+    companion: Option<impl FnOnce(super::Client, &AtomicBool) -> io::Result<()> + Send>,
 ) -> io::Result<()> {
-    let member_path = root.join(format!("member-{}", member.raft_id()));
-    // Take the VDisk lock before replacing stale sockets after a crash.
-    let (node, disk) = Node::open_local(&member_path, member)?;
-    let disks = Mutex::new(disk);
-    let write_locks: WriteLocks = std::array::from_fn(|_| Mutex::new(()));
-    let raft_listener = bind(&socket(&root, 'r', member))?;
-    let peer_listener = bind(&socket(&root, 'p', member))?;
-    let client_listener = bind(&socket(&root, 'c', member))?;
-    let shutdown = AtomicBool::new(false);
+    let (node, disk) = Node::open_local(&member_path(root, member), member)?;
+    let disk = Arc::new(Mutex::new(disk));
+    let write_locks = Arc::new(std::array::from_fn(|_| Mutex::new(())));
     let (events, inbox) = mpsc::sync_channel(PEER_QUEUE);
+    let (snapshots, snapshot_inbox) = mpsc::sync_channel(1);
+    let client = client::Client {
+        addresses: addresses.clone(),
+        member,
+        disk: disk.clone(),
+        events: events.clone(),
+        write_locks,
+        slots: Arc::new(tokio::sync::Semaphore::new(workers)),
+    };
+    let mut listeners = Vec::new();
+    {
+        for (lane, count, timeout) in [
+            (Lane::Raft, PEER_QUEUE, RAFT_TIMEOUT),
+            (Lane::Snapshot, 1, network::BULK_TIMEOUT),
+        ] {
+            let events = events.clone();
+            let snapshots = snapshots.clone();
+            listeners.push(network::listen(
+                addresses.get(member, lane),
+                lane,
+                count,
+                timeout,
+                move |bytes| {
+                    let message = decode_raft(member, &bytes, lane == Lane::Snapshot)?;
+                    if lane == Lane::Snapshot {
+                        snapshots.try_send(message).map_err(other)?;
+                    } else {
+                        events.try_send(Event::Raft(message)).map_err(other)?;
+                    }
+                    Ok(Vec::new())
+                },
+            )?);
+        }
+        listeners.push(network::listen(
+            addresses.get(member, Lane::Peer),
+            Lane::Peer,
+            1,
+            network::BULK_TIMEOUT,
+            client::peer_handler(disk.clone()),
+        )?);
+        let client = client.clone();
+        listeners.push(network::listen_with_slots(
+            addresses.get(member, Lane::Client),
+            Lane::Client,
+            client.slots.clone(),
+            CLIENT_TIMEOUT,
+            network::handler(move |request| client.handle(request)),
+        )?);
+    }
 
     thread::scope(|scope| {
-        let shutdown = &shutdown;
-        let disk = &disks;
-        let root = &root;
-        let raft_events = events.clone();
+        let addresses = &addresses;
+        let companion = companion.map(|serve| {
+            let client = super::Client {
+                addresses: addresses.clone(),
+                local: Some(client),
+            };
+            scope.spawn(move || {
+                let _stop = StopOnExit(shutdown);
+                serve(client, shutdown)
+            })
+        });
         let mut outbound = Vec::new();
         for peer in Member::ALL.into_iter().filter(|&peer| peer != member) {
-            let path = socket(root, 'r', peer);
-            let (tx, rx) = mpsc::sync_channel::<Outbound>(PEER_QUEUE);
-            outbound.push((peer, tx));
-            let events = events.clone();
-            scope.spawn(move || {
-                while !shutdown.load(Ordering::Relaxed) {
-                    let Ok(message) = rx.recv() else { break };
-                    let delivered = super::exchange::<_, bool>(&path, &message.bytes, RAFT_TIMEOUT)
-                        .is_ok_and(|accepted| accepted);
-                    if let Some((term, index)) = message.snapshot
-                        && events
-                            .send(Event::SnapshotDelivery {
-                                to: peer.raft_id(),
-                                term,
-                                index,
-                                delivered,
-                            })
-                            .is_err()
-                    {
-                        break;
+            let sender = |capacity| {
+                let (tx, rx) = mpsc::sync_channel::<Outbound>(capacity);
+                let events = events.clone();
+                scope.spawn(move || {
+                    while !shutdown.load(Ordering::Relaxed) {
+                        let Ok(message) = rx.recv() else { break };
+                        let snapshot = message.snapshot.is_some();
+                        let timeout = if snapshot {
+                            network::BULK_TIMEOUT
+                        } else {
+                            RAFT_TIMEOUT
+                        };
+                        let delivered =
+                            network::send_raft(addresses, peer, message.bytes, snapshot, timeout)
+                                .is_ok();
+                        if let Some((term, index)) = message.snapshot
+                            && events
+                                .send(Event::SnapshotDelivery {
+                                    to: peer.raft_id(),
+                                    term,
+                                    index,
+                                    delivered,
+                                })
+                                .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
-        }
-        scope.spawn(move || {
-            listen(&raft_listener, shutdown, RAFT_TIMEOUT, |stream| {
-                let bytes: Vec<u8> = receive(stream)?;
-                let message = Message::parse_from_bytes(&bytes).map_err(other)?;
-                if message.to != member.raft_id()
-                    || message.from == message.to
-                    || Member::from_id(message.from).is_none()
-                {
-                    return Err(invalid_data("invalid Raft route"));
-                }
-                if message.get_msg_type() == MessageType::MsgSnapshot {
-                    validate_snapshot_header(message.get_snapshot())?;
-                }
-                raft_events
-                    .try_send(Event::Raft(Box::new(message)))
-                    .map_err(other)?;
-                // Transport acknowledgment only; the Raft response is sent
-                // separately after the journal has been persisted.
-                send(stream, &true)
-            });
-        });
-        scope.spawn(move || {
-            listen(&peer_listener, shutdown, client::PEER_TIMEOUT, |stream| {
-                client::serve_peer(disk, stream)
-            });
-        });
-        for _ in 0..workers {
-            let listener = &client_listener;
-            let write_locks = &write_locks;
-            let events = events.clone();
-            scope.spawn(move || {
-                let client = client::Client {
-                    root,
-                    member,
-                    disk,
-                    events,
-                    write_locks,
-                };
-                listen(listener, shutdown, CLIENT_TIMEOUT, |stream| {
-                    let request = receive(stream)?;
-                    send(stream, &client.handle(request))
                 });
+                tx
+            };
+            outbound.push(Peer {
+                member: peer,
+                raft: sender(PEER_QUEUE),
+                snapshot: sender(1),
             });
         }
 
+        let disk = &disk;
         let mut collection = automatic_gc.then(|| {
             let (jobs, pages) = mpsc::sync_channel(1);
             let (results, completed) = mpsc::channel();
             scope.spawn(move || gc::worker(disk, pages, results));
             gc::Scheduler::new(jobs, completed)
         });
-        let result = run_raft(node, inbox, &outbound, collection.as_mut(), workers);
-        drop(collection);
+        let result = run_raft(
+            node,
+            inbox,
+            snapshot_inbox,
+            &outbound,
+            collection.as_mut(),
+            workers,
+            shutdown,
+        );
         shutdown.store(true, Ordering::Relaxed);
+        drop(listeners);
+        drop(collection);
         drop(outbound);
-        result
+        let companion = companion.map_or(Ok(()), |task| task.join().unwrap());
+        result.and(companion)
     })
 }
 
-pub(crate) fn bind(path: &Path) -> io::Result<UnixListener> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)?,
-        Ok(_) => return Err(invalid_data("refusing to replace a non-socket entry")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
+fn decode_raft(member: Member, bytes: &[u8], snapshot: bool) -> io::Result<Box<Message>> {
+    let message = Message::parse_from_bytes(bytes).map_err(other)?;
+    let is_snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
+    if message.to != member.raft_id()
+        || message.from == message.to
+        || Member::from_id(message.from).is_none()
+        || snapshot != is_snapshot
+    {
+        return Err(invalid_data("invalid Raft route or lane"));
     }
-    let listener = UnixListener::bind(path)?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-fn listen(
-    listener: &UnixListener,
-    shutdown: &AtomicBool,
-    timeout: Duration,
-    mut handle: impl FnMut(&mut UnixStream) -> io::Result<()>,
-) {
-    while !shutdown.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = set_timeouts(&stream, timeout).and_then(|()| handle(&mut stream));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
-            Err(_) => thread::sleep(IDLE),
-        }
+    if is_snapshot {
+        validate_snapshot_header(message.get_snapshot())?;
     }
+    Ok(Box::new(message))
 }
 
 fn run_raft(
     mut node: Node<()>,
     inbox: Receiver<Event>,
-    outbound: &[(Member, SyncSender<Outbound>)],
+    snapshots: Receiver<Box<Message>>,
+    outbound: &[Peer],
     mut collection: Option<&mut gc::Scheduler>,
     workers: usize,
+    shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let mut next_tick = Instant::now() + TICK;
     let mut read_id = 0_u64;
     let mut pending: Vec<Pending> = Vec::with_capacity(workers);
-    loop {
+    while !shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_tick {
             node.raft.tick();
@@ -267,11 +301,24 @@ fn run_raft(
         while node.raft.has_ready() {
             let output = node.ready()?;
             for message in output.messages {
-                if let Some((_, tx)) = outbound.iter().find(|(m, _)| m.raft_id() == message.to) {
+                if let Some(peer) = outbound
+                    .iter()
+                    .find(|peer| peer.member.raft_id() == message.to)
+                {
                     let snapshot = (message.get_msg_type() == MessageType::MsgSnapshot)
                         .then(|| (message.term, message.get_snapshot().get_metadata().index));
                     let bytes = message.write_to_bytes().map_err(other)?;
-                    if tx.try_send(Outbound { bytes, snapshot }).is_err()
+                    let tx = if snapshot.is_some() {
+                        &peer.snapshot
+                    } else {
+                        &peer.raft
+                    };
+                    let fits = if snapshot.is_some() {
+                        bytes.len() <= super::MAX_FRAME
+                    } else {
+                        bytes.len() <= network::MAX_CONTROL
+                    };
+                    if (!fits || tx.try_send(Outbound { bytes, snapshot }).is_err())
                         && let Some((term, index)) = snapshot
                     {
                         node.report_snapshot(message.to, term, index, false);
@@ -373,6 +420,10 @@ fn run_raft(
         if submitted_reads {
             continue;
         }
+        if let Ok(snapshot) = snapshots.try_recv() {
+            let _ = node.raft.step(*snapshot);
+            continue;
+        }
         match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(Event::Raft(message)) => {
                 let _ = node.raft.step(*message);
@@ -399,6 +450,7 @@ fn run_raft(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
+    Ok(())
 }
 
 fn start(

@@ -1,52 +1,83 @@
-//! PostgreSQL v3 simple-query frontend for the local row-table service.
+//! PostgreSQL v3 frontend for the local row-table service.
 
+mod extended;
 mod sql;
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::time::Duration;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use super::{Column, Error, MAX_PAGE, Mutation, Reply, Request, Row, Table, Type, Value, call};
-use crate::blobstorage::local::private_root;
-use crate::kv::{self, local::bind_locked};
-use sql::{Filter, Operator, Statement};
+use super::local::Service;
+use super::{Column, Error, MAX_PAGE, MAX_ROW, Mutation, Reply, Request, Row, Table, Type, Value};
+use crate::kv;
+use sql::{Filter, Literal, Operator, Statement};
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+const MAX_SESSIONS: usize = 32;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const PROTOCOL_V3: u32 = 196_608;
 const SSL_REQUEST: u32 = 80_877_103;
 const GSS_REQUEST: u32 = 80_877_104;
 const CANCEL_REQUEST: u32 = 80_877_102;
 
-/// Listen for `psql -h ROOT -p PORT` on a Unix socket in the private cluster root.
-pub fn serve(root: impl AsRef<Path>, port: u16) -> io::Result<()> {
-    let root = private_root(root.as_ref())?;
-    let path = root.join(format!(".s.PGSQL.{port}"));
-    let (_lock, listener) = bind_locked(&path)?;
-    listener.set_nonblocking(false)?;
-    for connection in listener.incoming() {
-        match connection {
-            Ok(mut connection) => {
-                let root = root.clone();
-                std::thread::Builder::new().spawn(move || {
-                    let _ = session(&root, &mut connection);
-                })?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
+pub(crate) fn bind(address: SocketAddr) -> io::Result<TcpListener> {
+    if !address.ip().is_loopback() {
+        return Err(crate::invalid_input(
+            "PostgreSQL TCP requires a loopback address",
+        ));
     }
-    Ok(())
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
 }
 
-fn session(root: &Path, connection: &mut UnixStream) -> io::Result<()> {
-    connection.set_read_timeout(Some(IO_TIMEOUT))?;
-    connection.set_write_timeout(Some(IO_TIMEOUT))?;
+fn timeouts(connection: &TcpStream, timeout: Duration) -> io::Result<()> {
+    connection.set_read_timeout(Some(timeout))?;
+    connection.set_write_timeout(Some(timeout))
+}
+
+#[derive(Default)]
+pub(super) struct Sessions(Vec<(TcpStream, JoinHandle<()>)>);
+
+impl Sessions {
+    pub fn start(&mut self, service: Arc<Service>, mut connection: TcpStream) -> io::Result<()> {
+        self.0.retain(|(_, task)| !task.is_finished());
+        if self.0.len() < MAX_SESSIONS {
+            connection.set_nonblocking(false)?;
+            connection.set_nodelay(true)?;
+            let socket = connection.try_clone()?;
+            let task = thread::Builder::new()
+                .name("postgres-session".into())
+                .spawn(move || {
+                    let _ = session(&service, &mut connection);
+                    let _ = connection.shutdown(Shutdown::Both);
+                })?;
+            self.0.push((socket, task));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Sessions {
+    fn drop(&mut self) {
+        for (socket, _) in &self.0 {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        for (_, task) in self.0.drain(..) {
+            let _ = task.join();
+        }
+    }
+}
+
+fn session(service: &Service, connection: &mut TcpStream) -> io::Result<()> {
+    let startup_deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        let startup = read_body(connection)?;
+        let startup = read_startup(connection, startup_deadline)?;
         let Some(code) = startup.first_chunk::<4>().copied().map(u32::from_be_bytes) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -65,6 +96,7 @@ fn session(root: &Path, connection: &mut UnixStream) -> io::Result<()> {
             }
         }
     }
+    timeouts(connection, IO_TIMEOUT)?;
     message(connection, b'R', &0u32.to_be_bytes())?;
     for (key, value) in [
         ("server_version", "15.0"),
@@ -80,15 +112,23 @@ fn session(root: &Path, connection: &mut UnixStream) -> io::Result<()> {
     }
     ready(connection)?;
 
+    let mut extended = extended::Session::default();
+    let mut wait_for_sync = false;
     loop {
         let mut tag = [0];
         if connection.read(&mut tag)? == 0 {
             return Ok(());
         }
         let body = read_body(connection)?;
+        if tag[0] == b'X' {
+            return Ok(());
+        }
+        if wait_for_sync && tag[0] != b'S' {
+            continue;
+        }
         match tag[0] {
-            b'X' => return Ok(()),
             b'Q' => {
+                extended.clear_unnamed();
                 let result = body
                     .strip_suffix(&[0])
                     .filter(|body| !body.contains(&0))
@@ -97,7 +137,7 @@ fn session(root: &Path, connection: &mut UnixStream) -> io::Result<()> {
                     .and_then(sql::parse)
                     .and_then(|statement| {
                         statement
-                            .map(|statement| execute(root, statement))
+                            .map(|statement| execute(service, statement, &[]))
                             .transpose()
                     });
                 match result {
@@ -107,18 +147,39 @@ fn session(root: &Path, connection: &mut UnixStream) -> io::Result<()> {
                 }
                 ready(connection)?;
             }
-            _ => {
-                send_error(
-                    connection,
-                    &QueryError::new("0A000", "only the simple-query protocol is supported"),
-                )?;
-                return Ok(());
+            b'S' if body.is_empty() => {
+                wait_for_sync = false;
+                extended.sync();
+                ready(connection)?;
             }
+            _ => match extended.handle(service, connection, tag[0], &body) {
+                Ok(()) => (),
+                Err(extended::Error::Query(error)) => {
+                    send_error(connection, &error)?;
+                    wait_for_sync = true;
+                }
+                Err(extended::Error::Io(error)) => return Err(error),
+            },
         }
     }
 }
 
-fn read_body(connection: &mut UnixStream) -> io::Result<Vec<u8>> {
+fn read_startup(connection: &mut TcpStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    struct Startup<'a>(&'a mut TcpStream, Instant);
+    impl Read for Startup<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.1.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "startup deadline"));
+            }
+            timeouts(self.0, remaining)?;
+            self.0.read(bytes)
+        }
+    }
+    read_body(&mut Startup(connection, deadline))
+}
+
+fn read_body(connection: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
     connection.read_exact(&mut len)?;
     let len = u32::from_be_bytes(len) as usize;
@@ -138,14 +199,14 @@ fn cstring(body: &mut Vec<u8>, text: &str) {
     body.push(0);
 }
 
-fn message(connection: &mut UnixStream, tag: u8, body: &[u8]) -> io::Result<()> {
+fn message(connection: &mut impl Write, tag: u8, body: &[u8]) -> io::Result<()> {
     let mut header = [tag; 5];
     header[1..].copy_from_slice(&((body.len() + 4) as u32).to_be_bytes());
     connection.write_all(&header)?;
     connection.write_all(body)
 }
 
-fn ready(connection: &mut UnixStream) -> io::Result<()> {
+fn ready(connection: &mut impl Write) -> io::Result<()> {
     message(connection, b'Z', b"I")
 }
 
@@ -194,7 +255,7 @@ impl QueryError {
     }
 }
 
-fn send_error(connection: &mut UnixStream, error: &QueryError) -> io::Result<()> {
+fn send_error(connection: &mut impl Write, error: &QueryError) -> io::Result<()> {
     let mut body = vec![b'S'];
     cstring(&mut body, "ERROR");
     body.push(b'C');
@@ -213,68 +274,31 @@ enum Output {
     },
 }
 
-fn send_output(connection: &mut UnixStream, output: Output) -> io::Result<()> {
+fn send_output(connection: &mut impl Write, output: Output) -> io::Result<()> {
     let command = match output {
         Output::Command(command) => command,
         Output::Rows { columns, rows } => {
-            let mut body = (columns.len() as u16).to_be_bytes().to_vec();
-            for column in &columns {
-                cstring(&mut body, &column.definition.name);
-                body.extend_from_slice(&0u32.to_be_bytes()); // No PostgreSQL relation OID.
-                body.extend_from_slice(&0u16.to_be_bytes());
-                let (oid, size): (u32, i16) = match column.definition.ty {
-                    Type::Uint64 => (1700, -1), // NUMERIC holds the full unsigned range.
-                    Type::Int64 => (20, 8),
-                    Type::Text => (25, -1),
-                    Type::Bool => (16, 1),
-                };
-                body.extend_from_slice(&oid.to_be_bytes());
-                body.extend_from_slice(&size.to_be_bytes());
-                body.extend_from_slice(&(-1i32).to_be_bytes());
-                body.extend_from_slice(&0u16.to_be_bytes()); // Text format.
-            }
-            message(connection, b'T', &body)?;
-            for row in &rows {
-                body.clear();
-                body.extend_from_slice(&(row.len() as u16).to_be_bytes());
-                for value in row {
-                    match value {
-                        Value::Null => body.extend_from_slice(&(-1i32).to_be_bytes()),
-                        Value::Uint64(value) => field(&mut body, &value.to_string()),
-                        Value::Int64(value) => field(&mut body, &value.to_string()),
-                        Value::Text(value) => field(&mut body, value),
-                        Value::Bool(value) => field(&mut body, if *value { "t" } else { "f" }),
-                    }
-                }
-                message(connection, b'D', &body)?;
-            }
+            extended::row_description(connection, &columns, &[])?;
+            extended::send_rows(connection, &rows, &[])?;
             format!("SELECT {}", rows.len())
         }
     };
+    complete(connection, &command)
+}
+
+fn complete(connection: &mut impl Write, command: &str) -> io::Result<()> {
     let mut body = Vec::new();
-    cstring(&mut body, &command);
+    cstring(&mut body, command);
     message(connection, b'C', &body)
 }
 
-fn field(body: &mut Vec<u8>, text: &str) {
-    body.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    body.extend_from_slice(text.as_bytes());
+fn request(service: &Service, request: Request) -> Result<Reply, QueryError> {
+    service.handle(request).map_err(QueryError::storage)
 }
 
-fn request(root: &Path, request: Request) -> Result<Reply, QueryError> {
-    call(root, &request)
-        .map_err(|_| match request {
-            Request::Create { .. } | Request::Transact { .. } => {
-                QueryError::new("40003", "write outcome unknown")
-            }
-            _ => QueryError::new("57P03", "row-table service is unavailable"),
-        })?
-        .map_err(QueryError::storage)
-}
-
-fn describe(root: &Path, table: &str) -> Result<Table, QueryError> {
+fn describe(service: &Service, table: &str) -> Result<Table, QueryError> {
     match request(
-        root,
+        service,
         Request::Describe {
             table: table.into(),
         },
@@ -319,11 +343,15 @@ fn column_indexes(schema: &Table, names: Option<Vec<String>>) -> Result<Vec<usiz
     )
 }
 
-fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
+fn execute(
+    service: &Service,
+    statement: Statement,
+    params: &[Literal],
+) -> Result<Output, QueryError> {
     match statement {
         Statement::Create { table, definition } => {
             match request(
-                root,
+                service,
                 Request::Create {
                     request_id: request_id()?,
                     table,
@@ -340,7 +368,7 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
             rows,
             upsert,
         } => {
-            let schema = describe(root, &table)?;
+            let schema = describe(service, &table)?;
             let positions = column_indexes(&schema, columns)?;
             if positions.iter().collect::<BTreeSet<_>>().len() != positions.len() {
                 return Err(QueryError::new("42701", "duplicate column"));
@@ -351,8 +379,16 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
                     return Err(QueryError::value());
                 }
                 let mut row = vec![Value::Null; schema.columns.len()];
+                let mut text_bytes = 0;
                 for (literal, &index) in literals.into_iter().zip(&positions) {
-                    row[index] = literal.value(schema.columns[index].definition.ty)?;
+                    let value = literal.value(schema.columns[index].definition.ty, params)?;
+                    if let Value::Text(text) = &value {
+                        text_bytes += text.len();
+                        if text_bytes > MAX_ROW {
+                            return Err(QueryError::value());
+                        }
+                    }
+                    row[index] = value;
                 }
                 mutations.push(if upsert {
                     Mutation::Upsert(row)
@@ -360,13 +396,17 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
                     Mutation::Insert(row)
                 });
             }
-            let changed = mutate(root, table, mutations)?;
+            let changed = mutate(service, table, mutations)?;
             Ok(Output::Command(format!("INSERT 0 {changed}")))
         }
         Statement::Delete { table, filter } => {
-            let schema = describe(root, &table)?;
+            let schema = describe(service, &table)?;
             check_key(&schema, &filter.column)?;
-            let changed = mutate(root, table, vec![Mutation::Delete(filter.key)])?;
+            let changed = mutate(
+                service,
+                table,
+                vec![Mutation::Delete(filter.key.key(params)?)],
+            )?;
             Ok(Output::Command(format!("DELETE {changed}")))
         }
         Statement::Select {
@@ -376,7 +416,7 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
             order,
             limit,
         } => {
-            let schema = describe(root, &table)?;
+            let schema = describe(service, &table)?;
             let indexes = column_indexes(&schema, columns)?;
             if let Some(order) = order {
                 check_key(&schema, &order)?;
@@ -385,7 +425,24 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
                 .iter()
                 .map(|&index| schema.columns[index].clone())
                 .collect();
-            let rows = select(root, &schema, table, filters, limit)?;
+            let rows = select(service, &schema, table, filters, limit, params)?;
+            let text_bytes: usize = rows
+                .iter()
+                .flat_map(|row| indexes.iter().map(|&i| &row[i]))
+                .filter_map(|value| {
+                    if let Value::Text(text) = value {
+                        Some(text.len())
+                    } else {
+                        None
+                    }
+                })
+                .sum();
+            if text_bytes > MAX_PAGE * MAX_ROW {
+                return Err(QueryError::new(
+                    "54000",
+                    "projected result is too large, use a narrower projection or LIMIT",
+                ));
+            }
             let rows = rows
                 .into_iter()
                 .map(|row| indexes.iter().map(|&i| row[i].clone()).collect())
@@ -395,9 +452,9 @@ fn execute(root: &Path, statement: Statement) -> Result<Output, QueryError> {
     }
 }
 
-fn mutate(root: &Path, table: String, mutations: Vec<Mutation>) -> Result<usize, QueryError> {
+fn mutate(service: &Service, table: String, mutations: Vec<Mutation>) -> Result<usize, QueryError> {
     match request(
-        root,
+        service,
         Request::Transact {
             request_id: request_id()?,
             table,
@@ -424,17 +481,19 @@ fn check_key(schema: &Table, name: &str) -> Result<(), QueryError> {
 }
 
 fn select(
-    root: &Path,
+    service: &Service,
     schema: &Table,
     table: String,
     filters: Vec<Filter>,
     limit: Option<usize>,
+    params: &[Literal],
 ) -> Result<Vec<Row>, QueryError> {
     let mut lower = 0;
     let mut upper = u64::MAX;
     let mut empty = false;
     for Filter { column, op, key } in filters {
         check_key(schema, &column)?;
+        let key = key.key(params)?;
         match op {
             Operator::Eq => {
                 lower = lower.max(key);
@@ -452,13 +511,13 @@ fn select(
         return Ok(Vec::new());
     }
     if lower == upper {
-        return match request(root, Request::Get { table, key: lower })? {
+        return match request(service, Request::Get { table, key: lower })? {
             Reply::Row(row) => Ok(row.into_iter().collect()),
             _ => Err(QueryError::new("XX000", "unexpected row reply")),
         };
     }
     let Reply::Range { rows, next } = request(
-        root,
+        service,
         Request::Range {
             table,
             start: lower,

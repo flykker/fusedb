@@ -35,7 +35,7 @@ struct Command {
 }
 
 pub(super) struct Shards {
-    root: PathBuf,
+    storage: rpc::Client,
     owners: Mutex<BTreeMap<u64, mpsc::SyncSender<Command>>>,
     cache: Arc<Mutex<BlockCache>>,
     background: Arc<Mutex<()>>,
@@ -43,9 +43,9 @@ pub(super) struct Shards {
 }
 
 impl Shards {
-    pub(super) fn new(root: PathBuf, options: ServeOptions) -> Self {
+    pub(super) fn new(storage: rpc::Client, options: ServeOptions) -> Self {
         Self {
-            root,
+            storage,
             owners: Mutex::new(BTreeMap::new()),
             cache: Arc::new(Mutex::new(BlockCache::new(options.cache_bytes))),
             background: Arc::new(Mutex::new(())),
@@ -65,7 +65,7 @@ impl Shards {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 let (sender, receiver) = mpsc::sync_channel(SHARD_QUEUE);
                 let owner = Owner {
-                    root: self.root.clone(),
+                    storage: self.storage.clone(),
                     target: target.clone(),
                     cache: Arc::clone(&self.cache),
                     background: Arc::clone(&self.background),
@@ -103,7 +103,7 @@ impl Shards {
 }
 
 struct Owner {
-    root: PathBuf,
+    storage: rpc::Client,
     target: Target,
     cache: Arc<Mutex<BlockCache>>,
     background: Arc<Mutex<()>>,
@@ -111,9 +111,9 @@ struct Owner {
 }
 
 impl Owner {
-    fn open(&self, target: &Target) -> Result<SstTablet<'_>, Error> {
+    fn open(&self, target: &Target) -> Result<SstTablet, Error> {
         let mut tablet = SstTablet::open(
-            &self.root,
+            self.storage.clone(),
             target.id,
             Arc::clone(&self.cache),
             SstOptions {
@@ -149,7 +149,7 @@ impl Owner {
         loop {
             let due = tablet
                 .as_ref()
-                .is_some_and(|shard: &SstTablet<'_>| shard.busy() || shard.due(entries));
+                .is_some_and(|shard: &SstTablet| shard.busy() || shard.due(entries));
             let command = if due {
                 receiver.recv_timeout(next_maintenance.saturating_duration_since(Instant::now()))
             } else {
@@ -215,9 +215,9 @@ impl Owner {
         }
     }
 
-    fn handle<'a>(
-        &'a self,
-        shard: &mut SstTablet<'a>,
+    fn handle(
+        &self,
+        shard: &mut SstTablet,
         operation: Operation,
         timing: RoutingTiming,
     ) -> Result<Reply, Error> {

@@ -1,7 +1,7 @@
 # Local DataShard SST measurements
 
 ```sh
-cargo build --locked --release --bins --example datashard_sst_bench
+cargo build --locked --release --bin fusedb --example datashard_sst_bench
 target/release/examples/datashard_sst_bench 128 4
 ```
 
@@ -12,14 +12,15 @@ The fourth argument selects the number of DataShards (1–4). With multiple
 shards, the same total population is spread across the ranges. Every shard
 starts with three SST runs and shares one automatic maintenance slot. The
 benchmark reports catalog lock wait, catalog `ReadIndex` RPC time, total
-catalog time and shard queue time. The `ReadIndex` timer includes Unix RPC
-transport and BlobStorage scheduling. Requests that share a barrier report
-their own lock wait and count toward `shared barriers`. It retries explicit
-queue or write overloads with the same request and reports their count.
+catalog time and shard queue time. The `ReadIndex` timer covers the full call
+to BlobStorage, including gRPC when the leader is remote. Requests that share
+a barrier report their own lock wait and count toward `shared barriers`. The
+benchmark counts admission overloads and transient BlobStorage failures
+separately. Retried transactions keep their original request ID and payload.
 
 Each mode starts a fresh three-member group, writes 576 rows of 16 KiB, and
-restarts the owner. The benchmark reports the first successful read and
-then runs two idle phases. The first includes lazy opens of the remaining
+restarts the node hosting DataShard. The benchmark reports the first successful
+read and then runs two idle phases. The first includes lazy opens of the remaining
 shards. The second runs on open shards. The clients then send transactions of
 four new rows and one point read per transaction. The first automatic flush
 starts a full merge. Reads cover hot keys, a wider key range, holes within
@@ -29,11 +30,28 @@ probe between operations. `Storage` means a block fetch RPC, irrespective of
 filesystem cache residency. Maintenance state is classified at shard dispatch.
 
 Timings include client queueing and end-to-end RPC. Throughput is for the whole
-phase. `VmHWM` is peak RSS of the restarted owner, excluding the three
-BlobStorage processes and filesystem cache. Small p99 buckets are useful for
-locating cost, not for estimating a production latency distribution.
+phase. `VmHWM` is peak RSS of the restarted node, including its colocated
+BlobStorage member. Small p99 buckets help locate costs within the benchmark.
 
-## Catalog barrier batching
+## Single-process node smoke run
+
+One local release run used `128 4 cache 4` (128 batches per phase, four
+clients, four shards). Times are in milliseconds. The mixed phase
+contains 128 reads and 128 writes. End-to-end times include retries. The
+catalog `ReadIndex` column only covers samples that sent a barrier request.
+
+| Phase | Ops/s | Read p99 | Write p99 | Catalog lock p99 | Catalog `ReadIndex` p99 | Shared barriers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle after restart | 80.4 | 200.83 | — | 74.03 | 46.72 | 32/128 |
+| Warm idle | 73.7 | 130.42 | — | 79.05 | 46.30 | 31/128 |
+| Mixed | 54.7 | 113.20 | 252.41 | 55.05 | 48.03 | 49/256 |
+
+The first successful read after restarting the node that hosts DataShard took
+435.45 ms. The run counted 39 transient storage retries
+across setup and all phases, and zero shard admission overloads. In the mixed
+phase, 22 reads and 22 writes saw a merge in progress at shard dispatch.
+
+## Catalog barrier batching before the single-process node
 
 ```sh
 target/release/examples/datashard_sst_bench 256 4 cache 1

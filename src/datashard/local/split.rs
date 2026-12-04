@@ -31,7 +31,7 @@ pub(super) fn initial_key(id: u64) -> Vec<u8> {
     [b"split/initial/".as_slice(), &id.to_be_bytes()].concat()
 }
 
-impl Catalog<'_> {
+impl Catalog {
     pub(super) fn pending(&self) -> Result<Option<Intent>, Error> {
         self.catalog
             .get_current(PENDING)?
@@ -202,10 +202,10 @@ impl Catalog<'_> {
     }
 }
 
-impl Service<'_> {
+impl Service {
     pub(super) fn coordinate(
         &self,
-        storage: kv::local::Storage<'_>,
+        storage: kv::local::Storage,
         wake: mpsc::Receiver<()>,
         running: mpsc::Receiver<()>,
     ) {
@@ -226,11 +226,7 @@ impl Service<'_> {
         }
     }
 
-    fn coordinate_once(
-        &self,
-        storage: &kv::local::Storage<'_>,
-        refresh: bool,
-    ) -> Result<(), Error> {
+    fn coordinate_once(&self, storage: &kv::local::Storage, refresh: bool) -> Result<(), Error> {
         let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
         if refresh {
             catalog.catalog.read_barrier()?;

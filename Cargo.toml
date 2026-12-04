@@ -14,6 +14,16 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 slog = "2"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen"] }
+tonic-prost = "0.14"
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+tokio-postgres = "0.7"

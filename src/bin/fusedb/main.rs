@@ -1,14 +1,22 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, io};
 
 use fusedb::blobstorage::local::{self, Request, Response};
 use fusedb::blobstorage::{BlobKey, Member};
+use fusedb::node;
 
-const USAGE: &str = "usage: fusedb-local <init|serve|status|raft-checkpoint|head|fence|put|get|repair|gc> ROOT ...\n\
-    init ROOT\n\
-    serve ROOT MEMBER [--no-auto-gc] [--rpc-workers N]\n\
+mod datashard;
+mod kv;
+
+const USAGE: &str = "usage: fusedb COMMAND ROOT ...\n\
+    init ROOT [MEMBER]\n\
+    serve ROOT MEMBER [--pg ADDR:PORT] [--datashard-diagnostics] [--no-auto-gc] [--rpc-workers N]\n\
+        [--snapshot-entries N] [--cache-mib N] [--compaction-mib-per-sec N]\n\
+    datashard split ROOT REQUEST_ID TABLE KEY\n\
+    kv COMMAND ROOT INSTANCE ...\n\
     status|raft-checkpoint ROOT MEMBER\n\
     head ROOT MEMBER TABLET\n\
     fence ROOT MEMBER TABLET EXPECTED_EPOCH REQUEST_ID\n\
@@ -29,12 +37,25 @@ fn main() -> ExitCode {
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [command, rest @ ..] if command == "kv" => return kv::run(rest),
+        [command, rest @ ..] if command == "datashard" => return datashard::run(rest),
+        [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        _ => (),
+    }
     let [command, root, rest @ ..] = &args[..] else {
         return Err(input(USAGE));
     };
     let root = Path::new(root);
-    if command == "init" && rest.is_empty() {
-        return local::init(root);
+    if command == "init" {
+        return match rest {
+            [] => local::init(root),
+            [id] => local::init_member(root, parse_member(id)?),
+            _ => Err(input(USAGE)),
+        };
     }
     let [id, args @ ..] = rest else {
         return Err(input(USAGE));
@@ -42,22 +63,43 @@ fn run() -> io::Result<()> {
     let member = parse_member(id)?;
     let request = match (command.as_str(), args) {
         ("serve", mut options) => {
-            let mut automatic_gc = true;
-            let mut workers = local::DEFAULT_RPC_WORKERS;
+            let mut config = node::Options::default();
             while !options.is_empty() {
                 options = match options {
                     [flag, rest @ ..] if flag == "--no-auto-gc" => {
-                        automatic_gc = false;
+                        config.automatic_gc = false;
                         rest
                     }
                     [flag, count, rest @ ..] if flag == "--rpc-workers" => {
-                        workers = count.parse().map_err(|_| input(USAGE))?;
+                        config.rpc_workers = count.parse().map_err(|_| input(USAGE))?;
+                        rest
+                    }
+                    [flag, addr, rest @ ..] if flag == "--pg" => {
+                        config.postgres = Some(addr.parse().map_err(|_| input(USAGE))?);
+                        rest
+                    }
+                    [flag, rest @ ..] if flag == "--datashard-diagnostics" => {
+                        config.datashard_diagnostics = true;
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--snapshot-entries" => {
+                        config.datashard.snapshot_entries = number(count)?;
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--cache-mib" => {
+                        config.datashard.cache_bytes =
+                            usize::try_from(mib(count)?).map_err(|_| input(USAGE))?;
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--compaction-mib-per-sec" => {
+                        config.datashard.compaction_bytes_per_sec = mib(count)?;
                         rest
                     }
                     _ => return Err(input(USAGE)),
                 };
             }
-            return local::serve_with_workers(root, member, automatic_gc, workers);
+            install_shutdown_handlers()?;
+            return node::serve_until(root, member, config, &SHUTDOWN);
         }
         ("status", []) => Request::Status,
         ("raft-checkpoint", []) => Request::CheckpointRaft,
@@ -114,6 +156,29 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_shutdown(_: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+fn install_shutdown_handlers() -> io::Result<()> {
+    // SAFETY: the handler touches only a lock-free atomic flag. The sigaction
+    // is initialized below before it is passed to libc.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_shutdown as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn blob_key(tablet: &str, key: &str) -> io::Result<BlobKey> {
     Ok(BlobKey {
         tablet: number(tablet)?,
@@ -125,6 +190,12 @@ fn number(value: &str) -> io::Result<u64> {
     value
         .parse()
         .map_err(|_| input(format!("expected an unsigned integer: {value}")))
+}
+
+fn mib(value: &str) -> io::Result<u64> {
+    number(value)?
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| input("size overflow"))
 }
 
 fn parse_member(value: &str) -> io::Result<Member> {

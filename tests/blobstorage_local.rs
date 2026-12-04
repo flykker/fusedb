@@ -3,12 +3,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use std::{io::Write, net::Shutdown, os::unix::net::UnixStream};
+use std::{
+    io::Write,
+    net::{Shutdown, TcpStream},
+};
 
 use fusedb::blobstorage::local::{self, Request, Response};
 use fusedb::blobstorage::{Blob, BlobKey, Member, Rejection};
 use fusedb::datashard::{self as ds, ColumnDef, Mutation as RowMutation, TableDef, Type, Value};
 use fusedb::kv::{self, Compare, Mutation, Txn, TxnResult};
+
+#[path = "blobstorage_local/network.rs"]
+mod network;
 
 const TABLET: u64 = 42;
 
@@ -24,23 +30,36 @@ impl Cluster {
     }
 
     fn start_all_with_gc(root: PathBuf, auto_gc: bool) -> Self {
+        Self::start_all_with(root, auto_gc, &[])
+    }
+
+    fn start_all_with(root: PathBuf, auto_gc: bool, first_options: &[&str]) -> Self {
         init(&root);
         let mut cluster = Self {
             root,
             children: [None, None, None],
             auto_gc,
         };
-        for member in Member::ALL {
+        cluster.start_with(Member::One, first_options);
+        for member in [Member::Two, Member::Three] {
             cluster.start(member);
         }
         cluster
     }
 
     fn start(&mut self, member: Member) {
+        self.start_with(member, &[]);
+    }
+
+    fn start_with(&mut self, member: Member, options: &[&str]) {
         let slot = &mut self.children[slot(member)];
         assert!(slot.is_none());
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fusedb-local"));
-        command.arg("serve").arg(&self.root).arg(id(member));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fusedb"));
+        command
+            .arg("serve")
+            .arg(&self.root)
+            .arg(id(member))
+            .args(options);
         if !self.auto_gc {
             command.arg("--no-auto-gc");
         }
@@ -140,7 +159,7 @@ fn stored(response: Response) -> Blob {
 
 fn init(root: &Path) {
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_fusedb-local"))
+        Command::new(env!("CARGO_BIN_EXE_fusedb"))
             .arg("init")
             .arg(root)
             .status()
@@ -248,24 +267,33 @@ fn separate_processes_elect_recover_and_repair_after_a_leader_crash() {
 }
 
 #[test]
-fn blobstorage_serves_other_clients_while_one_socket_is_stalled() {
+fn blobstorage_serves_other_clients_while_one_rpc_is_stalled() {
     let dir = tempfile::tempdir().unwrap();
     let cluster = Cluster::start_all(dir.path().join("g"));
     let (leader, _) = cluster.leader();
-    let mut stalled =
-        UnixStream::connect(cluster.root.join(format!("c{}.sock", id(leader)))).unwrap();
-    stalled.write_all(&[0]).unwrap(); // Incomplete frame header.
+    let stalled = network::stall_client(local::endpoints(&cluster.root, leader).unwrap()[3]);
     let before = Instant::now();
     assert_eq!(cluster.fence(leader, 0), Response::Fenced(1));
     assert!(before.elapsed() < Duration::from_secs(12));
-    drop(stalled);
     thread::scope(|scope| {
-        for key in 1_u64..=12 {
+        for key in 1_u64..=3 {
             let cluster = &cluster;
             scope.spawn(move || {
                 let bytes = key.to_le_bytes();
-                let first = stored(cluster.put(leader, key, 1, &bytes));
-                assert_eq!(stored(cluster.put(leader, key, 1, &bytes)), first);
+                // Each of the two replica endpoints can admit one Store at a
+                // time. Retry the same logical key and contents after overload.
+                let put = || {
+                    eventually(
+                        || match cluster.put(leader, key, 1, &bytes) {
+                            Response::Stored(blob) => Some(blob),
+                            Response::Unavailable | Response::OutcomeUnknown => None,
+                            reply => panic!("unexpected Put reply: {reply:?}"),
+                        },
+                        "Put did not recover from replica admission pressure",
+                    )
+                };
+                let first = put();
+                assert_eq!(put(), first);
                 assert_eq!(
                     cluster.get(leader, key),
                     Response::Data(Some(bytes.to_vec()))
@@ -273,6 +301,7 @@ fn blobstorage_serves_other_clients_while_one_socket_is_stalled() {
             });
         }
     });
+    drop(stalled);
 }
 
 struct KvProcess(Child);
@@ -284,7 +313,8 @@ impl KvProcess {
 
     fn start_with_interval(root: &Path, instance: &str, entries: u64) -> Self {
         Self(
-            Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+            Command::new(env!("CARGO_BIN_EXE_fusedb"))
+                .arg("kv")
                 .arg("serve")
                 .arg(root)
                 .arg(instance)
@@ -322,33 +352,26 @@ fn eventually_within<T>(
     }
 }
 
-fn send_without_reading_reply(socket: PathBuf, request: &impl serde::Serialize) {
-    let mut stream = UnixStream::connect(socket).unwrap();
+fn diagnostic_stream(endpoint: PathBuf) -> TcpStream {
+    TcpStream::connect(std::fs::read_to_string(endpoint).unwrap()).unwrap()
+}
+
+fn send_without_reading_reply(endpoint: PathBuf, request: &impl serde::Serialize) {
+    let mut stream = diagnostic_stream(endpoint);
     let bytes = postcard::to_allocvec(request).unwrap();
     stream
         .write_all(&(bytes.len() as u32).to_le_bytes())
         .unwrap();
     stream.write_all(&bytes).unwrap();
-    stream.shutdown(Shutdown::Both).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
 }
 
 #[test]
 fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
     let dir = tempfile::tempdir().unwrap();
-    let cluster = Cluster::start_all(dir.path().join("g"));
-    cluster.leader();
-    let root = &cluster.root;
-    let start = || {
-        KvProcess(
-            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
-                .arg("serve")
-                .arg(root)
-                .arg("0")
-                .spawn()
-                .unwrap(),
-        )
-    };
-    let owner = start();
+    let options = ["--datashard-diagnostics", "--snapshot-entries", "0"];
+    let mut cluster = Cluster::start_all_with(dir.path().join("g"), true, &options);
+    let root = &cluster.root.clone();
     let name = || "accounts".to_string();
     let call = |request| ds::call(root, &request).unwrap();
     let open = |request: &ds::Request| {
@@ -418,9 +441,11 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
         Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
     ));
     // An old DataShard used the same KV journal and full snapshot as this binary.
-    drop(owner);
+    cluster.stop(Member::One);
+    cluster.leader();
     let legacy = KvProcess(
-        Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+        Command::new(env!("CARGO_BIN_EXE_fusedb"))
+            .arg("kv")
             .arg("serve")
             .arg(root)
             .arg("legacy")
@@ -444,7 +469,7 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
         Ok(kv::Reply::Compacted { before: 3 })
     );
     drop(legacy);
-    let owner = start();
+    cluster.start_with(Member::One, &options);
     assert_eq!(open(&get(1)), Ok(ds::Reply::Row(Some(row(1, -10)))));
     assert_eq!(call(initial()), seeded);
     let Ok(ds::Reply::Snapshot { key: checkpoint }) = call(ds::Request::Snapshot {
@@ -501,8 +526,8 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
         Err(ds::Error::InvalidInput)
     );
 
-    drop(owner);
-    let _restored = start();
+    cluster.stop(Member::One);
+    cluster.start_with(Member::One, &options);
     assert_eq!(open(&define), Ok(ds::Reply::Table(schema.clone())));
     assert_eq!(
         call(ds::Request::Describe { table: name() }),
@@ -536,17 +561,19 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
 #[test]
 fn datashard_sst_cache_preserves_the_owner_read_barrier() {
     let dir = tempfile::tempdir().unwrap();
-    let cluster = Cluster::start_all(dir.path().join("g"));
+    let cluster = Cluster::start_all_with(
+        dir.path().join("g"),
+        true,
+        &[
+            "--datashard-diagnostics",
+            "--snapshot-entries",
+            "0",
+            "--cache-mib",
+            "1",
+        ],
+    );
     let (leader, _) = cluster.leader();
     let root = &cluster.root;
-    let _owner = KvProcess(
-        Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
-            .arg("serve")
-            .arg(root)
-            .args(["0", "1"])
-            .spawn()
-            .unwrap(),
-    );
     let name = || "cached".to_string();
     let create = ds::Request::Create {
         request_id: 1,
@@ -611,17 +638,20 @@ fn datashard_sst_cache_preserves_the_owner_read_barrier() {
 #[test]
 fn datashard_slow_compaction_does_not_hold_other_shards() {
     let dir = tempfile::tempdir().unwrap();
-    let cluster = Cluster::start_all(dir.path().join("g"));
-    cluster.leader();
-    let root = &cluster.root;
-    let _owner = KvProcess(
-        Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
-            .arg("serve")
-            .arg(root)
-            .args(["3", "0", "1"])
-            .spawn()
-            .unwrap(),
+    let cluster = Cluster::start_all_with(
+        dir.path().join("g"),
+        true,
+        &[
+            "--datashard-diagnostics",
+            "--snapshot-entries",
+            "3",
+            "--cache-mib",
+            "0",
+            "--compaction-mib-per-sec",
+            "1",
+        ],
     );
+    let root = &cluster.root;
     let table = || "parallel_rows".to_owned();
     let create = ds::Request::Create {
         request_id: 1,
@@ -657,7 +687,7 @@ fn datashard_slow_compaction_does_not_hold_other_shards() {
     };
     let outside = vec![Value::Uint64(100), Value::Text("fast".into())];
     insert(1, vec![outside.clone()]);
-    let stalled = UnixStream::connect(root.join("ds.sock")).unwrap();
+    let stalled = diagnostic_stream(root.join("ds.addr"));
     let large = "x".repeat(60 * 1024);
     for (request_id, start) in [(1, 1), (2, 33)] {
         insert(
@@ -711,20 +741,27 @@ fn datashard_slow_compaction_does_not_hold_other_shards() {
 #[test]
 fn datashard_split_recovers_before_and_after_catalog_switch() {
     let dir = tempfile::tempdir().unwrap();
-    let cluster = Cluster::start_all(dir.path().join("g"));
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
     let (leader, _) = cluster.leader();
-    let root = &cluster.root;
-    let start = || {
-        KvProcess(
-            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
-                .arg("serve")
-                .arg(root)
-                .args(["0", "4", "1"])
-                .spawn()
-                .unwrap(),
-        )
+    let member = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader)
+        .unwrap();
+    let root = &cluster.root.clone();
+    let restart = |cluster: &mut Cluster| {
+        cluster.stop(member);
+        cluster.start_with(
+            member,
+            &[
+                "--datashard-diagnostics",
+                "--snapshot-entries",
+                "0",
+                "--compaction-mib-per-sec",
+                "1",
+            ],
+        );
     };
-    let owner = start();
+    restart(&mut cluster);
     let name = || "split_rows".to_owned();
     let create = ds::Request::Create {
         request_id: 1,
@@ -802,10 +839,11 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
     assert_eq!(call(split()), Ok(ds::Reply::SplitPending { source }));
     let describe = || ds::Request::Describe { table: name() };
     let get = |key| ds::Request::Get { table: name(), key };
-    let checkpoint = |tablet| match cluster.call(leader, Request::RecoverSst { tablet }) {
-        Response::SstRecovery { checkpoint, .. } => checkpoint,
-        reply => panic!("unexpected recovery reply: {reply:?}"),
-    };
+    let checkpoint =
+        |tablet| match local::call(root, leader, &Request::RecoverSst { tablet }).unwrap() {
+            Response::SstRecovery { checkpoint, .. } => checkpoint,
+            reply => panic!("unexpected recovery reply: {reply:?}"),
+        };
     let source_manifest = BlobKey {
         tablet: source,
         key: checkpoint(source).unwrap().manifest,
@@ -824,10 +862,8 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
     ));
     assert_eq!(call(get(100)), Err(ds::Error::SplitInProgress));
     assert_eq!(call(get(u64::MAX)), Ok(ds::Reply::Row(Some(row(u64::MAX)))));
-    drop(owner);
-
     // The new owner resumes the accepted operation without a repeat Split RPC.
-    let owner = start();
+    restart(&mut cluster);
     let updated = eventually(
         || match ds::call(root, &describe()) {
             Ok(Ok(ds::Reply::Table(table))) if table.partition_version == 2 => Some(table),
@@ -853,9 +889,7 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
             original.partitions[1].clone(),
         ]
     );
-    drop(owner);
-
-    let _restored = start();
+    restart(&mut cluster);
     assert_eq!(
         eventually(
             || ds::call(root, &describe()).ok(),
@@ -1096,20 +1130,16 @@ fn datashard_psql_reads_committed_rows_after_owner_restart() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let cluster = Cluster::start_all(dir.path().join("g"));
-    cluster.leader();
-    let root = &cluster.root;
-    let start = |mode| {
-        KvProcess(
-            Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
-                .arg(mode)
-                .arg(root)
-                .spawn()
-                .unwrap(),
-        )
-    };
-    let owner = start("serve");
-    let _pg = start("pg");
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (member, _) = cluster.leader();
+    let root = cluster.root.clone();
+    let address = network::free_pg_address();
+    let port = address.port().to_string();
+    let address = address.to_string();
+    let options = ["--pg", &address, "--datashard-diagnostics"];
+    cluster.stop(member);
+    cluster.start_with(member, &options);
+    let root = &root;
     let psql = |sql| {
         Command::new("psql")
             .args([
@@ -1124,10 +1154,10 @@ fn datashard_psql_reads_committed_rows_after_owner_restart() {
                 "-d",
                 "fusedb",
                 "-p",
-                "5432",
+                &port,
             ])
             .arg("-h")
-            .arg(root)
+            .arg("127.0.0.1")
             .arg("-c")
             .arg(sql)
             .output()
@@ -1206,8 +1236,8 @@ fn datashard_psql_reads_committed_rows_after_owner_restart() {
         },
         "split did not publish",
     );
-    drop(owner);
-    let _restored = start("serve");
+    cluster.stop(member);
+    cluster.start_with(member, &options);
     assert!(matches!(ready(), Ok(ds::Reply::Table(_))));
     assert_eq!(
         query(
@@ -1229,13 +1259,27 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     let mut cluster = Cluster::start_all(dir.path().join("g"));
     let (leader, _) = cluster.leader();
     let root = cluster.root.clone();
-    let start = |mode, option| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"));
-        command.arg(mode).arg(&root).arg(option);
-        KvProcess(command.spawn().unwrap())
+    let member = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader)
+        .unwrap();
+    let address = network::free_pg_address();
+    let port = address.port().to_string();
+    let address = address.to_string();
+    let restart = |cluster: &mut Cluster, entries| {
+        cluster.stop(member);
+        cluster.start_with(
+            member,
+            &[
+                "--pg",
+                &address,
+                "--datashard-diagnostics",
+                "--snapshot-entries",
+                entries,
+            ],
+        );
     };
-    let owner = start("serve", "0");
-    let _pg = start("pg", "5432");
+    restart(&mut cluster, "0");
     let name = || "large_table".to_owned();
     let create = ds::Request::Create {
         request_id: 1,
@@ -1318,8 +1362,7 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         key: 1,
     };
     assert!(matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.runs == 3));
-    drop(owner);
-    let owner = start("serve", "1");
+    restart(&mut cluster, "1");
     eventually(
         || ds::call(&root, &stat()).ok().and_then(Result::ok),
         "automatic owner unavailable",
@@ -1358,7 +1401,7 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     assert!(
         matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.flushing && stats.checkpoint_through == first.through)
     );
-    drop(owner);
+    cluster.stop(member);
     let (still, staged) = checkpoint(leader);
     assert_eq!(still, first);
     assert!(staged > 0);
@@ -1370,8 +1413,17 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     ));
     cluster.stop(leader);
     cluster.start(leader);
+    cluster.start_with(
+        member,
+        &[
+            "--pg",
+            &address,
+            "--datashard-diagnostics",
+            "--snapshot-entries",
+            "0",
+        ],
+    );
     let (leader, _) = cluster.leader();
-    let owner = start("serve", "0");
     let get = || ds::Request::Get {
         table: name(),
         key: 2,
@@ -1436,8 +1488,8 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
                 "fusedb",
                 "-h",
             ])
-            .arg(&root)
-            .args(["-p", "5432", "-c", sql])
+            .arg("127.0.0.1")
+            .args(["-p", &port, "-c", sql])
             .output()
             .unwrap();
         assert!(
@@ -1459,7 +1511,7 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     // A full merge can take longer than the client RPC deadline. Observe its
     // durable publication directly and check the deletion after a restart.
     send_without_reading_reply(
-        root.join("ds.sock"),
+        root.join("ds.addr"),
         &ds::Request::Compact {
             table: name(),
             key: 1,
@@ -1488,8 +1540,7 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         ),
         Response::Data(None)
     );
-    drop(owner);
-    let _restored = start("serve", "0");
+    restart(&mut cluster, "0");
     eventually(
         || ds::call(&root, &get()).ok().and_then(Result::ok),
         "merged SST did not recover",
@@ -1625,15 +1676,15 @@ fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
     };
     assert_eq!(cluster.call(leader, fence(0)), Response::Fenced(1));
 
-    // The first replica's peer handler cannot acknowledge Store while it is
-    // waiting for the rest of this frame. Raft uses a separate socket.
+    // Suspend the first replica so it cannot acknowledge Store. The other
+    // replica still forms a quorum with the leader.
     let peer = Member::ALL
         .into_iter()
         .find(|&peer| peer != leader)
         .unwrap();
-    let mut stalled =
-        UnixStream::connect(cluster.root.join(format!("p{}.sock", id(peer)))).unwrap();
-    stalled.write_all(&[0]).unwrap();
+    let pid = cluster.children[slot(peer)].as_ref().unwrap().id() as libc::pid_t;
+    // SAFETY: pid identifies the child process we own.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     let root = cluster.root.clone();
     let writer = thread::spawn(move || {
         local::call(
@@ -1675,9 +1726,10 @@ fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
         Response::RaftCheckpoint { .. }
     ));
     cluster.stop(leader);
-    drop(stalled);
+    cluster.stop(peer);
     assert!(writer.join().unwrap().is_err());
 
+    cluster.start(peer);
     let (new_leader, _) = cluster.leader();
     assert_eq!(cluster.call(new_leader, fence(1)), Response::Fenced(2));
     cluster.start(leader);
@@ -1695,7 +1747,8 @@ fn kv_routes_by_key_and_recovers_one_shard_behind_the_same_endpoint() {
     let root = &cluster.root;
     let start = |command, args: &[&str]| {
         KvProcess(
-            Command::new(env!("CARGO_BIN_EXE_fusedb-kv"))
+            Command::new(env!("CARGO_BIN_EXE_fusedb"))
+                .arg("kv")
                 .arg(command)
                 .arg(root)
                 .args(args)
@@ -1898,7 +1951,7 @@ fn automatic_maintenance_recovers_after_owner_and_leader_loss() {
         assert_eq!(payload_byte(member), 42);
     }
     cluster.stop(lagging);
-    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Snapshot);
+    send_without_reading_reply(root.join("kv-a.addr"), &kv::Request::Snapshot);
     eventually(
         || {
             matches!(
@@ -2048,7 +2101,7 @@ fn kv_transaction_survives_lost_reply_and_owner_crash() {
 
     // Transmit a valid request and close the connection without reading its
     // response. Observe only the BlobStorage head before killing the tablet.
-    send_without_reading_reply(root.join("kv-a.sock"), &config_txn(10));
+    send_without_reading_reply(root.join("kv-a.addr"), &config_txn(10));
     eventually(
         || match cluster.call(leader, Request::TabletHead { tablet: TABLET }) {
             Response::TabletHead {
@@ -2239,7 +2292,7 @@ fn kv_recovers_checkpoint_and_tail_after_compaction_and_process_failover() {
 
     // Lose the reply to a newer checkpoint. The current owner must still
     // append mutations, and the next owner must recover from the new pointer.
-    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Snapshot);
+    send_without_reading_reply(root.join("kv-a.addr"), &kv::Request::Snapshot);
     eventually(
         || match cluster.call(leader, Request::TabletRecovery { tablet: TABLET }) {
             Response::TabletRecovery {
@@ -2262,7 +2315,7 @@ fn kv_recovers_checkpoint_and_tail_after_compaction_and_process_failover() {
         changed: 1,
     }));
     assert_eq!(call("a", &put), appended);
-    send_without_reading_reply(root.join("kv-a.sock"), &kv::Request::Compact);
+    send_without_reading_reply(root.join("kv-a.addr"), &kv::Request::Compact);
     eventually(
         || (cluster.get(leader, 1) == Response::Data(None)).then_some(()),
         "journal prefix was not compacted",

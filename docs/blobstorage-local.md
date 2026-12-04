@@ -1,28 +1,28 @@
 # Local BlobStorage cluster
 
-`fusedb-local` runs one fixed group of three members on a Linux machine. Each
-process opens its own `raft.redb` and VDisk. The processes exchange Raft messages
-and blob data over Unix sockets inside the cluster directory. `init` creates
-that directory with mode `0700`. There is no TCP listener or RPC authentication;
-all processes with access to the directory are trusted.
+Run three instances of `fusedb serve` to develop on one Linux host. Each
+process opens its own `raft.redb` and VDisk and replicates over gRPC. `init`
+creates a private data directory with mode `0700` and saves distinct loopback
+addresses for all members in `members.conf`.
+[Three-host TCP setup](networking.md#2-blobstorage-on-three-hosts)
 
 ## Run
 
 From the repository root:
 
 ```sh
-cargo build --locked --bin fusedb-local
-bin=target/debug/fusedb-local
+cargo build --locked --bin fusedb
+bin=target/debug/fusedb
 parent="$(mktemp -d)"
 root="$parent/group"
 "$bin" init "$root"
-"$bin" serve "$root" 1 & p1=$!
+"$bin" serve "$root" 1 --pg 127.0.0.1:5432 & p1=$!
 "$bin" serve "$root" 2 & p2=$!
 "$bin" serve "$root" 3 & p3=$!
 ```
 
-The parent directory must already exist and the full socket path must fit the
-Linux Unix-socket limit (107 bytes). Members elect a leader automatically. Run
+The parent directory must already exist. `--pg` also starts DataShard on
+member 1. Members elect a leader automatically. Run
 `status` until the group reports `Some(One)`, `Some(Two)`, or `Some(Three)`, and
 use the corresponding ID in the following commands:
 
@@ -34,7 +34,7 @@ leader=2  # replace with the reported leader
 "$bin" get "$root" "$leader" 42 1
 ```
 
-`fusedb-local get` writes raw bytes without a trailing newline. The Rust
+`fusedb get` writes raw bytes without a trailing newline. The Rust
 `blobstorage::local::call` API accepts binary payloads for both reads and writes.
 `status` and `NotLeader` provide routing hints only. A successful read (including
 a confirmed miss) requires `ReadIndex`; a new write requires two synced copies
@@ -64,10 +64,10 @@ missing records; a corrupt immutable record is reported as unavailable.
 
 New writes in this driver stage from the leader. Each member serves client
 RPCs with a bounded pool (four workers by default; `serve ROOT MEMBER
---rpc-workers N` accepts 1 to 16). A slow socket or replica write can occupy
+--rpc-workers N` accepts 1 to 16). A slow request or replica write can occupy
 one worker without blocking the others. Raft runs in one thread and tracks
 outstanding proposals and read barriers separately. Disk operations still
-serialize per VDisk, and the peer socket has a separate single handler.
+serialize per VDisk, and the peer endpoint has separate admission.
 The three processes share a host and its filesystem. This setup tests process
 failover.
 
@@ -81,7 +81,7 @@ To force a checkpoint at the current applied index on any member, run:
 ```
 
 The reply `RaftCheckpoint { index }` gives the local durable checkpoint index.
-The operation can be repeated after a lost reply. Use `fusedb-kv snapshot` for
+The operation can be repeated after a lost reply. Use `fusedb kv snapshot` for
 a checkpoint of KV contents. [Raft snapshot contract](blobstorage-v1.md#raft-metadata-snapshots)
 
 ## Collect retired blobs

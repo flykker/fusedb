@@ -1,10 +1,9 @@
+use std::io;
 use std::path::Path;
-use std::process::ExitCode;
-use std::{env, io};
 
 use fusedb::kv::{Compare, MAX_RANGE, Mutation, Reply, Request, Txn, local};
 
-const USAGE: &str = "usage: fusedb-kv COMMAND ROOT INSTANCE ...\n\
+const USAGE: &str = "usage: fusedb kv COMMAND ROOT INSTANCE ...\n\
     serve ROOT INSTANCE TABLET [SNAPSHOT_ENTRIES]\n\
     serve-shard ROOT TABLET [SNAPSHOT_ENTRIES]\n\
     serve-router ROOT INSTANCE FIRST_TABLET [SPLIT_KEY TABLET]...\n\
@@ -17,19 +16,8 @@ const USAGE: &str = "usage: fusedb-kv COMMAND ROOT INSTANCE ...\n\
     txn ROOT INSTANCE REQUEST_ID [cmp KEY MOD_REVISION]... [put KEY VALUE | del KEY]...\n\
         [else [put KEY VALUE | del KEY]...]";
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let [command, root, instance, args @ ..] = &args[..] else {
+pub(super) fn run(args: &[String]) -> io::Result<()> {
+    let [command, root, instance, args @ ..] = args else {
         return Err(input(USAGE));
     };
     let root = Path::new(root);
