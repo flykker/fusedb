@@ -1,5 +1,6 @@
 mod client;
 mod gc;
+mod replica;
 
 use std::io;
 use std::path::Path;
@@ -25,6 +26,7 @@ const TICK: Duration = Duration::from_millis(50);
 const RAFT_TIMEOUT: Duration = Duration::from_millis(250);
 const OP_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_QUEUE: usize = 32;
+const PEER_RPC_WORKERS: usize = 16;
 const WRITE_LOCKS: usize = 64;
 type WriteLocks = [Mutex<()>; WRITE_LOCKS];
 
@@ -119,13 +121,18 @@ pub(super) fn serve(
     root: &Path,
     addresses: Arc<Addresses>,
     member: Member,
-    automatic_gc: bool,
-    workers: usize,
+    options: super::ServeOptions,
     shutdown: &AtomicBool,
     companion: Option<impl FnOnce(super::Client, &AtomicBool) -> io::Result<()> + Send>,
 ) -> io::Result<()> {
+    let super::ServeOptions {
+        automatic_gc,
+        workers,
+        replica_batch,
+    } = options;
     let (node, disk) = Node::open_local(&member_path(root, member), member)?;
     let disk = Arc::new(Mutex::new(disk));
+    let (writer, run_writer) = replica::open();
     let write_locks = Arc::new(std::array::from_fn(|_| Mutex::new(())));
     let (events, inbox) = mpsc::sync_channel(PEER_QUEUE);
     let (snapshots, snapshot_inbox) = mpsc::sync_channel(1);
@@ -133,6 +140,7 @@ pub(super) fn serve(
         addresses: addresses.clone(),
         member,
         disk: disk.clone(),
+        writer: writer.clone(),
         events: events.clone(),
         write_locks,
         slots: Arc::new(tokio::sync::Semaphore::new(workers)),
@@ -164,9 +172,9 @@ pub(super) fn serve(
         listeners.push(network::listen(
             addresses.get(member, Lane::Peer),
             Lane::Peer,
-            1,
+            PEER_RPC_WORKERS,
             network::BULK_TIMEOUT,
-            client::peer_handler(disk.clone()),
+            client::peer_handler(disk.clone(), writer),
         )?);
         let client = client.clone();
         listeners.push(network::listen_with_slots(
@@ -180,6 +188,8 @@ pub(super) fn serve(
 
     thread::scope(|scope| {
         let addresses = &addresses;
+        let replica_disk = &disk;
+        scope.spawn(move || run_writer(replica_disk, replica_batch, shutdown));
         if automatic_gc {
             let rpc = super::Client {
                 addresses: addresses.clone(),

@@ -55,17 +55,16 @@ reports successful syncs without making them durable.
 - [x] Stage and propose batches of independent writes in the in-process group.
   [Benchmark](blobstorage-bench.md) their throughput and latency with concurrent
   clients.
-- [ ] Collect independent requests into bounded batches in the replica writer.
-  Measure throughput and tail latency under concurrent group load on separate
-  hosts.
+- [x] Group independent local and gRPC replica writes in a bounded writer.
+  [Measure throughput, tail latency and syncs per write on loopback](blobstorage-grpc-bench.md).
 - [x] Run a [local group](blobstorage-local.md) as three processes. Verify
   automatic elections, failover, and paginated repair after a process crash.
 - [x] Run three BlobStorage processes over gRPC/Protobuf with static addresses
   and separate Raft and bulk connections. On loopback, verify leader failure
   during snapshot transfer, snapshot catch-up, repair, and minority behavior.
   [Transport setup](networking.md#2-blobstorage-on-three-hosts)
-- [ ] Repeat the network fault tests and measure latency under load on three
-  separate hosts on an isolated network.
+- [ ] Repeat the [replica batching A/B and network fault tests](networking.md#run-on-an-isolated-three-host-test-group)
+  on three separate hosts on an isolated network.
 - [ ] Add mTLS peer authentication before exposing member RPC to untrusted
   networks.
 - [x] Collect retired journal payloads on each local VDisk with persistent

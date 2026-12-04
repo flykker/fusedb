@@ -325,6 +325,73 @@ fn power_loss(persist_bytes: usize, keep_new_entry: bool) -> Restart {
 }
 
 #[test]
+fn replica_batch_isolates_conflicts_and_syncs_duplicate_writes_once() {
+    let storage = SimStorage::default();
+    let mut disk = open(&storage);
+    disk.put(1, b"old").unwrap();
+    disk.collect(&[4]).unwrap();
+    let mut syncs = 0;
+    let writes: &[(u64, &[u8])] = &[
+        (1, b"wrong"),
+        (2, b"same"),
+        (2, b"wrong"),
+        (2, b"same"),
+        (3, b"new"),
+        (4, b"retired"),
+        (5, &[0; SEGMENT_BYTES as usize]),
+    ];
+    assert_eq!(
+        disk.put_replicas(writes, |_| syncs += 1),
+        [false, true, false, true, true, false, false],
+    );
+    assert_eq!(syncs, 1);
+    drop(disk);
+    storage.restart(power_loss(0, false));
+    let mut disk = open(&storage);
+    assert_eq!(disk.get(2).unwrap().as_deref(), Some(b"same".as_slice()));
+    assert_eq!(disk.get(3).unwrap().as_deref(), Some(b"new".as_slice()));
+    assert_eq!(
+        disk.put_replicas(&writes[1..2], |_| panic!("already durable")),
+        [true]
+    );
+}
+
+#[test]
+fn replica_batch_does_not_acknowledge_new_records_when_sync_fails_after_rotation() {
+    let (writes, last_sync) = {
+        let bytes = &[7; 25];
+        let writes: [(u64, &[u8]); 3] = [(1, b"existing"), (2, bytes), (3, bytes)];
+        let storage = SimStorage::default();
+        let mut disk = open(&storage);
+        disk.put(1, b"existing").unwrap();
+        // Detect the second sync checkpoint on a successful run before
+        // injecting an error immediately before it on an equivalent disk.
+        let mut checkpoints = Vec::new();
+        storage.arm(None);
+        assert_eq!(
+            disk.put_replicas(&writes, |_| {
+                checkpoints.push(storage.0.borrow().checkpoints);
+            }),
+            [true; 3]
+        );
+        assert_eq!(checkpoints.len(), 2);
+        (writes, checkpoints[1] - 2)
+    };
+    let storage = SimStorage::default();
+    let mut disk = open(&storage);
+    disk.put(1, b"existing").unwrap();
+    storage.arm(Some(last_sync));
+    assert_eq!(disk.put_replicas(&writes, |_| {}), [true, false, false]);
+    assert_eq!(disk.put_replicas(&writes[1..2], |_| {}), [false]);
+    drop(disk);
+    storage.restart(power_loss(0, false));
+    let mut disk = open(&storage);
+    assert_eq!(disk.get(2).unwrap().as_deref(), Some(writes[1].1));
+    assert_eq!(disk.get(3).unwrap(), None);
+    assert_eq!(disk.put_replicas(&writes, |_| {}), [true; 3]);
+}
+
+#[test]
 fn garbage_collection_persists_retirement_before_punching() {
     for stop in 0..=6 {
         for restart in [Restart::Process, power_loss(0, false)] {

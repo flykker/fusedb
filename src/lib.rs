@@ -79,21 +79,20 @@ impl VDisk {
         self.disk.put(id, bytes)
     }
 
-    pub(crate) fn put_measured(
-        &mut self,
-        id: u64,
-        bytes: &[u8],
-        synced: impl FnOnce(std::time::Instant),
-    ) -> io::Result<()> {
-        self.disk.put_measured(id, bytes, synced)
-    }
-
     /// Append a batch and sync once per segment touched. An identical retry
     /// succeeds; conflicting IDs and invalid sizes are rejected before writing.
     /// An I/O error can leave a durable prefix: reopen before retrying. A batch
     /// is a durability optimization, not a transaction.
     pub fn put_batch(&mut self, blobs: &[(u64, &[u8])]) -> io::Result<()> {
         self.disk.put_batch(blobs)
+    }
+
+    pub(crate) fn put_replicas(
+        &mut self,
+        blobs: &[(u64, &[u8])],
+        synced: impl FnMut(std::time::Instant),
+    ) -> Vec<bool> {
+        self.disk.put_replicas(blobs, synced)
     }
 
     /// Read a blob and verify its checksum; return `None` for an unknown ID.
@@ -269,18 +268,69 @@ impl<S: Storage> Disk<S> {
                 appends.push((id, bytes, self.record_len(bytes)?));
             }
         }
+        self.append_batch(appends, |_| {})
+    }
 
+    // RPCs in a group commit are independent. A conflict or retired ID in one
+    // request must not reject the other requests sharing the sync.
+    fn put_replicas(
+        &mut self,
+        blobs: &[(u64, &[u8])],
+        mut synced: impl FnMut(std::time::Instant),
+    ) -> Vec<bool> {
+        if self.write_failed {
+            return vec![false; blobs.len()];
+        }
+        if let [(id, bytes)] = blobs {
+            return vec![self.put_measured(*id, bytes, synced).is_ok()];
+        }
+        let mut appends = Vec::with_capacity(blobs.len());
+        let mut pending = HashMap::with_capacity(blobs.len());
+        let mut results = vec![false; blobs.len()];
+        let mut need_sync = Vec::with_capacity(blobs.len());
+        for (index, &(id, bytes)) in blobs.iter().enumerate() {
+            if let Some(previous) = pending.get(&id) {
+                if *previous == bytes {
+                    need_sync.push(index);
+                }
+                continue;
+            }
+            match self.check_existing(id, bytes) {
+                Ok(true) => results[index] = true,
+                Ok(false) => {
+                    if let Ok(len) = self.record_len(bytes) {
+                        pending.insert(id, bytes);
+                        appends.push((id, bytes, len));
+                        need_sync.push(index);
+                    }
+                }
+                Err(_) => (),
+            }
+        }
+        if self.append_batch(appends, &mut synced).is_ok() {
+            for index in need_sync {
+                results[index] = true;
+            }
+        }
+        results
+    }
+
+    fn append_batch(
+        &mut self,
+        appends: Vec<(u64, &[u8], u64)>,
+        mut synced: impl FnMut(std::time::Instant),
+    ) -> io::Result<()> {
         let mut pending = Vec::new();
         let result = (|| {
             for (id, bytes, record_len) in appends {
                 if self.active_len > self.segment_bytes - record_len {
-                    self.sync_pending(&mut pending)?;
+                    self.sync_pending(&mut pending, &mut synced)?;
                     self.rotate()?;
                 }
                 let location = self.append_blob(id, record_len, bytes)?;
                 pending.push((id, location));
             }
-            self.sync_pending(&mut pending)
+            self.sync_pending(&mut pending, &mut synced)
         })();
         self.write_failed = result.is_err();
         result
@@ -390,9 +440,16 @@ impl<S: Storage> Disk<S> {
         Ok(bytes)
     }
 
-    fn sync_pending(&mut self, pending: &mut Vec<(u64, Location)>) -> io::Result<()> {
+    fn sync_pending(
+        &mut self,
+        pending: &mut Vec<(u64, Location)>,
+        synced: &mut impl FnMut(std::time::Instant),
+    ) -> io::Result<()> {
         if !pending.is_empty() {
-            self.active.sync_data()?;
+            let started = std::time::Instant::now();
+            let sync = self.active.sync_data();
+            synced(started);
+            sync?;
             self.active_index.extend(pending.drain(..));
         }
         Ok(())

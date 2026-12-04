@@ -66,8 +66,10 @@ New writes in this driver stage from the leader. Each member serves client
 RPCs with a bounded pool (four workers by default; `serve ROOT MEMBER
 --rpc-workers N` accepts 1 to 16). A slow request or replica write can occupy
 one worker without blocking the others. Raft runs in one thread and tracks
-outstanding proposals and read barriers separately. Disk operations still
-serialize per VDisk, and the peer endpoint has separate admission.
+outstanding proposals and read barriers separately. Each VDisk groups local
+and peer appends behind a shared sync. Use `--no-replica-batch` to compare
+single writes under the same transport limits. The peer endpoint has
+separate admission. [Batch limits and measurements](blobstorage-grpc-bench.md)
 The three processes share a host and its filesystem. This setup tests process
 failover.
 

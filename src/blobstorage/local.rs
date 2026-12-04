@@ -85,6 +85,12 @@ pub fn serve_with_gc(root: impl AsRef<Path>, member: Member, automatic_gc: bool)
 
 pub const DEFAULT_RPC_WORKERS: usize = 4;
 
+pub(crate) struct ServeOptions {
+    pub automatic_gc: bool,
+    pub workers: usize,
+    pub replica_batch: bool,
+}
+
 /// Bound the number of simultaneous client RPCs per member (1 to 16).
 pub fn serve_with_workers(
     root: impl AsRef<Path>,
@@ -95,8 +101,11 @@ pub fn serve_with_workers(
     serve_with_local(
         root.as_ref(),
         member,
-        automatic_gc,
-        workers,
+        ServeOptions {
+            automatic_gc,
+            workers,
+            replica_batch: true,
+        },
         &AtomicBool::new(false),
         None::<fn(Client, &AtomicBool) -> io::Result<()>>,
     )
@@ -105,27 +114,18 @@ pub fn serve_with_workers(
 pub(crate) fn serve_with_local(
     root: &Path,
     member: Member,
-    automatic_gc: bool,
-    workers: usize,
+    options: ServeOptions,
     shutdown: &AtomicBool,
     companion: Option<impl FnOnce(Client, &AtomicBool) -> io::Result<()> + Send>,
 ) -> io::Result<()> {
-    if !(1..=16).contains(&workers) {
+    if !(1..=16).contains(&options.workers) {
         return Err(crate::invalid_input(
             "RPC worker count must be between 1 and 16",
         ));
     }
     let root = private_root(root)?;
     let addresses = Arc::new(Addresses::read(&root)?);
-    server::serve(
-        &root,
-        addresses,
-        member,
-        automatic_gc,
-        workers,
-        shutdown,
-        companion,
-    )
+    server::serve(&root, addresses, member, options, shutdown, companion)
 }
 
 /// Route typed requests to the colocated member and use gRPC for remote members.

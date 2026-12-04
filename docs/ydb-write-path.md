@@ -24,6 +24,23 @@ coordinates each write by sending requests directly to the group's VDisks.
    [`dsproxy_block.cpp`][block], [`blobstorage_skeleton.cpp`][block-log], and
    [`blobstorage_hull.cpp`][block-check].
 
+## Write concurrency on one YDB disk
+
+VDisk sends small `VPut` payloads to the recovery log. PDisk drains queued
+records into a batch, appends them in log order, and associates one flush
+completion with the batch. A batch can span several device writes. The
+buffered writer submits writes asynchronously, and the device completion
+loop releases the flush callback after the preceding operations have
+completed. [VDisk dispatch][vdisk-put] · [Log batching][flush] ·
+[Buffered writes][buffered-write] · [Flush completion][flush-completion]
+
+For a huge blob, VDisk writes the payload to an allocated chunk offset first.
+After the chunk write completes, VDisk logs a record pointing to that location.
+PDisk supports multiple device operations in flight. The default device-wide
+limit is 128 for NVMe, 4 for SSD, and 4 for HDD (32 with the high-in-flight HDD
+flag). The limit covers reads and writes. [Huge blob writer][huge-write] ·
+[Recovery record][huge-log] · [I/O submission][io-submit] · [Device defaults][io-depth]
+
 ## FuseDB decision
 
 Keep Raft for tablet fencing and authoritative publication. Send immutable blob
@@ -33,11 +50,14 @@ needs one metadata commit. Keep confirmed absence behind a linearizable read
 barrier and leave unpublished copies invisible. The details are in the
 [BlobStorage contract](blobstorage-v1.md).
 
-Keep a single append writer per local VDisk segment. `VDisk::put_batch` now
-shares one `sync_data()` between all new records written to the same segment
-in that call. The in-process group accepts bounded batches of independent
-writes and shares replication of their metadata entries. Measure throughput
-and tail latency under concurrent load on separate hosts before deciding
+Keep a single append writer per VDisk and adopt PDisk's pattern of grouping
+ordered appends behind one durable completion. The network replica writer
+uses the same append and sync code as `VDisk::put_batch` with separate
+results for independent RPCs. Large blobs use the same file format and can
+go through the queue on their own. The in-process group also batches Raft
+metadata entries. The network experiment changes replica batching with the
+same Raft publication path in both modes. See the [gRPC benchmark](blobstorage-grpc-bench.md).
+Measure throughput and tail latency on separate hosts before deciding
 whether to shard metadata across more Raft groups. Multiple groups can
 distribute leader work only if placement also balances the underlying disks
 and network links.
@@ -112,6 +132,13 @@ blob payloads separately. [Raft snapshot contract](blobstorage-v1.md#raft-metada
 [put]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_put.cpp#L121-L169
 [strategy]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_put_impl.cpp#L16-L49
 [flush]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_impl_log.cpp#L901-L975
+[vdisk-put]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_skeleton.cpp#L1159-L1172
+[buffered-write]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_writer.cpp#L13-L31
+[flush-completion]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_blockdevice_async.cpp#L576-L608
+[huge-write]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/huge/blobstorage_hullhuge.cpp#L225-L260
+[huge-log]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_skeleton.cpp#L1264-L1280
+[io-submit]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_blockdevice_async.cpp#L311-L348
+[io-depth]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h#L236-L259
 [block-start]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tablet/tablet_sys.cpp#L98-L112
 [block]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/dsproxy/dsproxy_block.cpp#L64-L92
 [block-log]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/blobstorage/vdisk/skeleton/blobstorage_skeleton.cpp#L1563-L1585

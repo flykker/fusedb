@@ -53,7 +53,8 @@ Rows are stored in replicated SST blocks with selective reads and background
 compaction. [YDB tablet parts](docs/ydb-sst.md) · [SST measurements](docs/datashard-sst-bench.md)
 
 BlobStorage supports a three-member gRPC group with static addresses and
-separate connections for Raft and bulk transfers. [Network setup](docs/networking.md)
+separate connections for Raft and bulk transfers. Each VDisk groups replica
+appends behind a shared sync. [Network setup](docs/networking.md) · [gRPC measurements](docs/blobstorage-grpc-bench.md)
 
 Run `cargo test --locked` from the repository root. See the [KV guide](docs/kv-tablet.md),
 the [VDisk benchmark](docs/vdisk-bench.md), the [BlobStorage contract](docs/blobstorage-v1.md)

@@ -10,6 +10,7 @@ use super::super::metrics::{Failure, Metrics, Timer};
 use super::super::network::Addresses;
 use super::super::network::{self, Lane};
 use super::super::{Request, Response};
+use super::replica::Writer;
 use super::{Answer, Event, Operation, Query, WRITE_LOCKS, WriteLocks};
 use crate::blobstorage::{
     Blob, BlobKey, Command, Content, JournalAppend, MAX_ATOMIC_APPENDS, MAX_SST_BLOCKS, Member,
@@ -41,18 +42,28 @@ pub(in crate::blobstorage::local) struct Client {
     pub(super) addresses: Arc<Addresses>,
     pub member: Member,
     pub(super) disk: Arc<Mutex<VDisk>>,
+    pub(super) writer: Writer,
     pub(super) events: SyncSender<Event>,
     pub(super) write_locks: Arc<WriteLocks>,
     pub(super) slots: Arc<tokio::sync::Semaphore>,
 }
 
-pub(super) fn peer_handler(disk: Arc<Mutex<VDisk>>) -> impl Fn(Vec<u8>) -> io::Result<Vec<u8>> {
-    network::handler(move |request| handle_peer(&disk, request))
+pub(super) fn peer_handler(
+    disk: Arc<Mutex<VDisk>>,
+    writer: Writer,
+) -> impl Fn(Vec<u8>) -> io::Result<Vec<u8>> {
+    network::handler(move |request| handle_peer(&disk, &writer, request))
 }
 
-fn handle_peer(disk: &Mutex<VDisk>, request: PeerRequest) -> PeerResponse {
+fn handle_peer(disk: &Mutex<VDisk>, writer: &Writer, request: PeerRequest) -> PeerResponse {
     match request {
-        PeerRequest::Store { blob, bytes } => store(disk, blob, &bytes),
+        PeerRequest::Store { blob, bytes } => {
+            if writer.store(blob, Arc::new(bytes)) {
+                PeerResponse::Present
+            } else {
+                PeerResponse::Unavailable
+            }
+        }
         PeerRequest::Fetch(blob) => fetch(disk, blob),
         PeerRequest::Has(blob) => match fetch(disk, blob) {
             PeerResponse::Data(_) => PeerResponse::Present,
@@ -66,25 +77,6 @@ fn collect(disk: &Mutex<VDisk>, ids: &[u64]) -> PeerResponse {
     if ids.len() <= GC_PAGE && disk.lock().unwrap().collect(ids).is_ok() {
         PeerResponse::Present
     } else {
-        PeerResponse::Unavailable
-    }
-}
-
-fn store(disk: &Mutex<VDisk>, blob: Blob, bytes: &[u8]) -> PeerResponse {
-    if Content::of(bytes) != blob.content {
-        Failure::ReplicaWrite.increment();
-        return PeerResponse::Unavailable;
-    }
-    let started = Instant::now();
-    let mut disk = disk.lock().unwrap();
-    Timer::ReplicaLock.record(started);
-    let started = Instant::now();
-    let result = disk.put_measured(blob.physical_id, bytes, |at| Timer::ReplicaSync.record(at));
-    Timer::ReplicaPut.record(started);
-    if result.is_ok() {
-        PeerResponse::Present
-    } else {
-        Failure::ReplicaWrite.increment();
         PeerResponse::Unavailable
     }
 }
@@ -175,7 +167,7 @@ impl Client {
                     }
                     _ => return Err(Response::OutcomeUnknown),
                 }
-                let (write, receipts) = self.replicate(key, epoch, &bytes, blob)?;
+                let (write, receipts) = self.replicate(key, epoch, bytes, blob)?;
                 self.propose(Command::StageReservedSst {
                     base,
                     write,
@@ -345,7 +337,7 @@ impl Client {
         let (write, receipts) = self.replicate(
             key,
             epoch,
-            &bytes,
+            bytes,
             Blob {
                 physical_id,
                 content,
@@ -384,7 +376,7 @@ impl Client {
                 physical_id,
                 content: Content::of(&bytes),
             };
-            writes.push(self.replicate(key, epoch, &bytes, blob)?);
+            writes.push(self.replicate(key, epoch, bytes, blob)?);
         }
         self.propose(Command::PublishAppends { writes })
     }
@@ -393,21 +385,22 @@ impl Client {
         &self,
         key: BlobKey,
         epoch: u64,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         blob: Blob,
     ) -> Result<(StagedPut, [StageReceipt; 2]), Response> {
         let mut peers = Member::ALL.into_iter().filter(|&peer| peer != self.member);
         let first = peers.next().unwrap();
         let second = peers.next().unwrap();
+        let bytes = Arc::new(bytes);
         let (local, remote) = thread::scope(|scope| {
-            let remote = scope.spawn(|| self.store_on(first, blob, bytes));
-            let local = self.store_on(self.member, blob, bytes);
+            let remote = scope.spawn(|| self.store_on(first, blob, &bytes));
+            let local = self.store_on(self.member, blob, &bytes);
             (local, remote.join().unwrap())
         });
         let members = match (local, remote) {
             (true, true) => [self.member, first],
-            (true, false) if self.store_on(second, blob, bytes) => [self.member, second],
-            (false, true) if self.store_on(second, blob, bytes) => [first, second],
+            (true, false) if self.store_on(second, blob, &bytes) => [self.member, second],
+            (false, true) if self.store_on(second, blob, &bytes) => [first, second],
             _ => {
                 Failure::ReplicaQuorum.increment();
                 return Err(Response::Unavailable);
@@ -441,7 +434,7 @@ impl Client {
                 PeerResponse::Unavailable => return Err(Response::Unavailable),
             }
             let bytes = self.fetch_any(blob)?;
-            if !self.store_on(target, blob, &bytes) {
+            if !self.store_on(target, blob, &Arc::new(bytes)) {
                 return Err(Response::Unavailable);
             }
             copied += 1;
@@ -487,9 +480,9 @@ impl Client {
         Err(Response::Unavailable)
     }
 
-    fn store_on(&self, member: Member, blob: Blob, bytes: &[u8]) -> bool {
+    fn store_on(&self, member: Member, blob: Blob, bytes: &Arc<Vec<u8>>) -> bool {
         let reply = if member == self.member {
-            store(&self.disk, blob, bytes)
+            return self.writer.store(blob, bytes.clone());
         } else {
             let started = Instant::now();
             let result = network::exchange(

@@ -249,8 +249,16 @@ fn frames(bytes: Vec<u8>) -> tokio_stream::Iter<Chunks> {
     tokio_stream::iter(Chunks { bytes, offset: 0 })
 }
 
-async fn assemble(mut stream: Streaming<Frame>) -> Result<Vec<u8>, Status> {
+async fn assemble(stream: Streaming<Frame>) -> Result<Vec<u8>, Status> {
+    read_stream(stream, None).await.map(|(bytes, _)| bytes)
+}
+
+async fn read_stream(
+    mut stream: Streaming<Frame>,
+    budget: Option<&Arc<Semaphore>>,
+) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), Status> {
     let mut bytes = Vec::new();
+    let mut reserved: Option<OwnedSemaphorePermit> = None;
     while let Some(frame) = stream.message().await? {
         if frame.payload.is_empty()
             || frame.payload.len() > CHUNK
@@ -260,9 +268,23 @@ async fn assemble(mut stream: Streaming<Frame>) -> Result<Vec<u8>, Status> {
                 "invalid BlobStorage chunk or total size",
             ));
         }
+        if let Some(budget) = budget {
+            let permit = budget
+                .clone()
+                .try_acquire_many_owned(frame.payload.len() as u32)
+                .map_err(|_| {
+                    Failure::PeerBusy.increment();
+                    Status::resource_exhausted("BlobStorage peer payload budget exhausted")
+                })?;
+            if let Some(reserved) = &mut reserved {
+                reserved.merge(permit);
+            } else {
+                reserved = Some(permit);
+            }
+        }
         bytes.extend_from_slice(&frame.payload);
     }
-    Ok(bytes)
+    Ok((bytes, reserved))
 }
 
 struct ReplyStream {
@@ -300,6 +322,7 @@ struct Service {
     slots: Arc<Semaphore>,
     handle: Arc<Handler>,
     timeout: Duration,
+    peer_budget: Option<Arc<Semaphore>>,
 }
 
 impl Service {
@@ -324,13 +347,15 @@ impl Service {
     ) -> Result<Response<ReplyStream>, Status> {
         let permit = self.admit(lane)?;
         let deadline = Instant::now() + self.timeout;
-        let bytes = assemble(stream).await?;
+        let (bytes, payload) = read_stream(stream, self.peer_budget.as_ref()).await?;
         let handle = self.handle.clone();
-        let (bytes, permit) =
-            tokio::task::spawn_blocking(move || handle(bytes).map(|bytes| (bytes, permit)))
-                .await
-                .map_err(|_| Status::internal("BlobStorage worker failed"))?
-                .map_err(status)?;
+        let (bytes, permit) = tokio::task::spawn_blocking(move || {
+            let _payload = payload;
+            handle(bytes).map(|bytes| (bytes, permit))
+        })
+        .await
+        .map_err(|_| Status::internal("BlobStorage worker failed"))?
+        .map_err(status)?;
         // Tonic's service timeout ends at response headers. Keep checking the
         // deadline while streaming the reply and hold admission until it ends.
         Ok(Response::new(ReplyStream {
@@ -439,6 +464,8 @@ pub(super) fn listen_with_slots(
         slots,
         handle: Arc::new(handle),
         timeout,
+        peer_budget: (lane == Lane::Peer)
+            .then(|| Arc::new(Semaphore::new(MAX_FRAME + 4 * 1024 * 1024))),
     };
     Ok(Listener(runtime.spawn(async move {
         Server::builder()

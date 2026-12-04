@@ -91,8 +91,9 @@ up to 32 control messages per destination, with a 2 MiB cap per message and a
 250 ms RPC deadline. Each destination has a separate snapshot sender queue
 with one waiting message. Snapshot, peer and client payloads travel in chunks
 of at most 64 KiB and are reassembled in memory, with a per-message cap of
-128 MiB plus 64 KiB. The receiver admits one snapshot transfer, one peer RPC,
-and up to the configured client worker count at a time per member. Snapshot
+128 MiB plus 64 KiB. The receiver admits one snapshot transfer, up to 16 peer
+RPCs, and up to the configured client worker count at a time per member. It
+bounds aggregate peer request bytes to the message cap plus 4 MiB. Snapshot
 and peer RPCs have 10-second deadlines and client RPCs have 15-second deadlines.
 Snapshot installation still runs on the Raft thread after admission and
 includes writing the checkpoint to disk.
@@ -128,7 +129,10 @@ result.
 
 For the KV application path, see the [KV gRPC load and failover drill](kv-grpc-load.md#run-on-three-isolated-hosts).
 
-Use fresh data directories, one build, and a separate tablet for the test.
+Use the [BlobStorage gRPC load driver](blobstorage-grpc-bench.md#three-isolated-hosts)
+for the paired write benchmark and leader-loss verification. Use fresh data
+directories, one build, and a separate tablet for the following catch-up and
+repair checks.
 Capture `fusedb metrics ROOT MEMBER` for each member before and after each
 phase. The counters and histograms reset when that member restarts. RPC
 admission uses `try_acquire`, so saturation appears as a rejection count.

@@ -16,7 +16,7 @@ const USAGE: &str = "usage: fusedb COMMAND ROOT ...\n\
     init ROOT [MEMBER]\n\
     serve ROOT MEMBER [--pg ADDR:PORT] [--datashard-diagnostics] [--no-auto-gc] [--rpc-workers N]\n\
         [--snapshot-entries N] [--cache-mib N] [--compaction-mib-per-sec N]\n\
-        [--no-read-batch] [--auto-split-mib N] [--cross-shard-writes]\n\
+        [--no-replica-batch] [--no-read-batch] [--auto-split-mib N] [--cross-shard-writes]\n\
         [--kv ADDR:PORT FIRST_TABLET [--kv-split KEY TABLET]... [--kv-snapshot-entries N]]\n\
     datashard split ROOT REQUEST_ID TABLE KEY\n\
     kv COMMAND ROOT INSTANCE ...\n\
@@ -77,6 +77,10 @@ fn run() -> io::Result<()> {
                     }
                     [flag, count, rest @ ..] if flag == "--rpc-workers" => {
                         config.rpc_workers = count.parse().map_err(|_| input(USAGE))?;
+                        rest
+                    }
+                    [flag, rest @ ..] if flag == "--no-replica-batch" => {
+                        config.replica_batch = false;
                         rest
                     }
                     [flag, addr, rest @ ..] if flag == "--pg" => {

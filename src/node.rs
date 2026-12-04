@@ -13,6 +13,7 @@ use crate::kv::grpc;
 pub struct Options {
     pub automatic_gc: bool,
     pub rpc_workers: usize,
+    pub replica_batch: bool,
     pub postgres: Option<SocketAddr>,
     pub datashard: ServeOptions,
     pub datashard_diagnostics: bool,
@@ -24,6 +25,7 @@ impl Default for Options {
         Self {
             automatic_gc: true,
             rpc_workers: local::DEFAULT_RPC_WORKERS,
+            replica_batch: true,
             postgres: None,
             datashard: ServeOptions::default(),
             datashard_diagnostics: false,
@@ -77,8 +79,11 @@ pub fn serve_until(
     local::serve_with_local(
         &root,
         member,
-        options.automatic_gc,
-        options.rpc_workers,
+        local::ServeOptions {
+            automatic_gc: options.automatic_gc,
+            workers: options.rpc_workers,
+            replica_batch: options.replica_batch,
+        },
         shutdown,
         companion,
     )
