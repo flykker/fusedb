@@ -95,6 +95,39 @@ completed.
 The separate release integration test
 `network::grpc_snapshot_interruption_repair_and_minority` passed as well.
 
+## Yandex Cloud results
+
+The driver ran on member 1 of the same [three-zone group used for the
+BlobStorage benchmark](blobstorage-grpc-bench.md#yandex-cloud-configuration).
+Each fresh group used the default replica batching and 16 concurrent KV
+clients. The controller allowed 15 seconds of load after collecting the initial
+metrics. The measured phases also include the time taken by the controller's
+RPCs before it told the driver to stop. The journal retirement probe ran
+before verification traffic.
+
+| Pair order | KV maintenance | Successful ops/s | Get p99 (ms) | Range p99 (ms) | Txn p99 (ms) | Overloaded |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Off → on | Off | 81.1 | 310.25 | 315.17 | 334.19 | 58/1,757 |
+| Off → on | On | 73.6 | 406.98 | 396.51 | 377.12 | 40/1,673 |
+| On → off | On | 77.4 | 368.09 | 435.38 | 411.30 | 73/1,686 |
+| On → off | Off | 88.4 | 291.94 | 337.09 | 317.93 | 79/2,099 |
+
+The first journal record was retired during both enabled runs and retained
+during both disabled runs. Enabling maintenance reduced throughput by 9–12%
+and raised p99 for each operation in these pairs.
+
+In the separate fault drill, Raft leadership moved from member 1 to member 3
+while the KV owner stayed on member 2. KV ownership then moved from member 2
+to member 1. The driver verified 1,428 acknowledged transactions and retried
+333 with their original request IDs and payloads, including 251 with ambiguous
+outcomes. Times below are from the driver's phase change to the first
+successful call. The owner-loss phase includes restarting the replacement.
+
+| Fault phase | First successful Get | First successful Range | First successful Txn |
+| --- | ---: | ---: | ---: |
+| Raft leader loss | 1.22 s | 1.23 s | 1.37 s |
+| KV owner loss and endpoint switch | 3.23 s | 3.30 s | 3.24 s |
+
 ## Run on three isolated hosts
 
 Use the [three-host group setup](networking.md#configure-the-cluster) with one

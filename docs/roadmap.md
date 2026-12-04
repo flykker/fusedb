@@ -63,8 +63,8 @@ reports successful syncs without making them durable.
   and separate Raft and bulk connections. On loopback, verify leader failure
   during snapshot transfer, snapshot catch-up, repair, and minority behavior.
   [Transport setup](networking.md#2-blobstorage-on-three-hosts)
-- [ ] Repeat the [replica batching A/B and network fault tests](networking.md#run-on-an-isolated-three-host-test-group)
-  on three separate hosts on an isolated network.
+- [x] Repeat the [replica batching A/B, leader loss, snapshot catch-up, and repair tests](blobstorage-grpc-bench.md#yandex-cloud-configuration)
+  on three spread VMs using an isolated network across three zones.
 - [ ] Add mTLS peer authentication before exposing member RPC to untrusted
   networks.
 - [x] Collect retired journal payloads on each local VDisk with persistent
@@ -97,8 +97,8 @@ reports successful syncs without making them durable.
   Verify routing, owner fencing, and duplicate request recovery across endpoints.
 - [x] Exercise [KV over gRPC under mixed load](kv-grpc-load.md) with snapshots,
   journal compaction, Raft leader loss, and owner transfer across local processes.
-- [ ] Repeat the [KV gRPC load and failover drill](kv-grpc-load.md#run-on-three-isolated-hosts)
-  on three separate hosts.
+- [x] Repeat the [KV gRPC load and failover drill](kv-grpc-load.md#yandex-cloud-results)
+  on three spread VMs using an isolated network across three zones.
 - [x] Add [revision history and resumable `Watch`](kv-tablet.md#historical-reads-and-watch)
   for one KV tablet. Preserve the window across snapshots and owner transfer.
 - [x] Add [durable KV leases](kv-tablet.md#leases) with renewal, revocation,

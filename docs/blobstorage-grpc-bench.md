@@ -99,7 +99,7 @@ unavailable. These runs exercise process loss on a shared host. The VDisk
 simulator separately injects sync failure after segment rotation and checks
 which records are recoverable after simulated power loss.
 The local runs used three processes on one Linux aarch64 host with one F2FS
-volume. The three-host runs are pending access to the isolated test group.
+volume.
 
 ## Three isolated hosts
 
@@ -120,3 +120,55 @@ volume. The three-host runs are pending access to the isolated test group.
    SIGKILL to that member's FuseDB PID only. Keep it stopped until the driver
    reports a higher term and completes verification. Then restart the
    member for the separate catch-up and repair drill. [Catch-up and repair](networking.md#run-on-an-isolated-three-host-test-group)
+
+### Yandex Cloud configuration
+
+The cloud group used three regular Ubuntu 24.04 x86-64 VMs on Intel Ice Lake
+(`standard-v3`). Each had two 100% vCPUs, 2 GiB RAM, and a 10 GiB `network-ssd`
+boot disk on which it stored VDisk and Raft data. The account's zonal CPU
+quota allowed one VM per zone, so members 1, 2, and 3 ran in `ru-central1-a`,
+`ru-central1-e`, and `ru-central1-d`, respectively, in a spread placement
+group. All measured traffic used private addresses. The loader ran on
+member 1 with the same release build (`476136e`) used by all servers.
+
+With 16 clients and 4 KiB blobs, each run used 15 seconds of warmup and 60
+seconds of measured writes. A preliminary single-mode run changed leader and
+was rejected by the driver. The completed runs retained their respective
+leaders. An on-VM build overlapped the first measured run. The reverse pair
+ran after that build and had the same leader in both modes.
+
+| Order | Mode | Leader | Put/s | p99 (ms) | VDisk syncs per Put |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Single | 2 | 63.4 | 341.6 | 2.003 |
+| 2 | Batch | 1 | 69.5 | 383.9 | 1.414 |
+| 3 | Batch | 1 | 69.3 | 384.8 | 1.376 |
+| 4 | Single | 1 | 63.7 | 293.2 | 2.008 |
+
+In the same-leader pair, batching reduced VDisk syncs per write by 31%,
+raised throughput by 8.8%, and raised client p99 by 31%. The following values
+are per-stage p99 histogram upper bounds in milliseconds for that pair.
+
+| Stage | Member | Single | Batch |
+| --- | --- | ---: | ---: |
+| VDisk queue | 1, leader | 131.071 | 16.383 |
+| VDisk queue | 2, replica | 8.191 | 16.383 |
+| VDisk `sync_data()` | 1, leader | 32.767 | 32.767 |
+| VDisk `sync_data()` | 2, replica | 16.383 | 32.767 |
+| Peer `Store` RPC | 1, leader | 65.535 | 65.535 |
+| Raft publication | 1, leader | 262.143 | 262.143 |
+
+In separate runs with four seconds of warmup and twelve seconds of measured
+writes, the operator sent `SIGKILL` to the leader. The driver verified the
+payload and physical ID of every acknowledged blob while that leader was
+still down.
+
+| Mode | Leader change | Acknowledged blobs read and replayed | Writes with an ambiguous attempt |
+| --- | --- | ---: | ---: |
+| Single | 1 → 2 | 1,020 | 16 |
+| Batch | 1 → 3 | 1,171 | 16 |
+
+In a separate snapshot and repair drill, the first two members checkpointed
+with 80 published blobs while member 3 was offline. Member 3 reached the
+checkpoint after joining with a fresh disk. Paginated repair copied all 80
+blobs in 20 pages. With the original leader then stopped, all 80 payloads
+matched through the new leader.
