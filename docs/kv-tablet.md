@@ -71,7 +71,8 @@ the namespace has one tablet. A page from a sharded namespace has one read
 barrier per visited tablet and no shared revision. `Txn` requires all keys in
 its comparisons and both branches to route to the same tablet. The limits
 below apply to gRPC too, with a 5 MiB cap per encoded request or response.
-`--kv-snapshot-entries` sets the checkpoint threshold, defaulting to 256.
+`--kv-snapshot-entries` sets the journal-entry threshold for disk
+checkpoints, defaulting to 256. Set it to `0` to disable automatic checkpoints.
 
 The [gRPC load driver](kv-grpc-load.md) measures latency under maintenance and
 checks acknowledged writes across Raft leader loss and owner transfer.
@@ -91,9 +92,10 @@ reports the earliest usable revision and `FutureRevision { current }`
 reports the head. A snapshot preserves the history window and journal
 compaction preserves the window stored in the checkpoint. On upgrade from a
 V1 snapshot, that snapshot's revision is the earliest recoverable revision.
-The upgraded KV owner writes V2 snapshots even for ordinary writes. Upgrade
-every node that may take ownership before moving a tablet with V2 snapshots
-or lease records. Those formats require the upgraded binary.
+The gRPC owner can restore V1 and V2 snapshots. Its first disk checkpoint
+converts the restored state to the disk format. Upgrade all BlobStorage members
+before starting a gRPC owner that can publish this format. After publication,
+every owner of that tablet needs a binary that supports disk checkpoints.
 
 Open `Watch` with a prefix and an exclusive `after_revision` cursor. Omit the
 cursor to start at the current head. Each reply covers all matching changes
@@ -306,18 +308,46 @@ this process. Direct BlobStorage writes to its keys can break the journal.
   current owner.
 
 At startup, the owner advances the tablet epoch through `Fence`, reads the
-committed journal head and snapshot pointer at a single read barrier, then
-loads the snapshot and replays the contiguous tail into an in-memory index.
-Without a snapshot, replay starts at the first record. The journal sequence
-counts requests and snapshots, while the revision counts
-transactions that changed state. Before each operation the owner validates
+committed journal head and checkpoint pointer at a single read barrier, then
+loads the checkpoint and replays the contiguous tail into an in-memory index.
+Without a checkpoint, replay starts at the first record. The journal sequence
+counts requests and legacy inline snapshots. The revision counts transactions
+that changed state. Before each operation the owner validates
 its epoch and catches up to the journal head, which can include a write whose
 reply was lost. The BlobStorage publication itself checks the epoch for new
 records, so a takeover between the read barrier and the write cannot let an
 old owner publish. Confirmed writes have two synced copies and a committed
 publication.
 
-## Snapshots
+## Disk checkpoints for gRPC
+
+The gRPC owner keeps ordered keys, value locations, request fingerprints and
+results, leases, and a bounded history index in memory. Fresh values resolve
+to the replicated journal record that wrote them. A checkpoint packs values
+from the journal and legacy inline snapshots into immutable blocks of up to
+1 MiB. Previously published blocks are reused while the index or history
+references them. Partly live blocks keep their original size, so overwrites
+and deletes can leave reclaimable space pinned by another value in a block.
+
+The owner stages two synced copies of each new block and of the manifest.
+It then uses a single Raft command to switch the manifest and retire the
+covered journal and unreferenced blocks. Recovery loads the manifest and
+replays the journal tail. `Get`, `Range`, and historical reads fetch value
+bytes as needed. Checkpoints run on the tablet worker and can delay queued
+requests. A manifest fits in one VDisk record, up to 128 MiB minus the header.
+Its size depends on metadata, including request IDs, rather than live value
+bytes. The publication lists fewer than 100,000 value blocks. A point read
+fetches the full backing blob. A range page can reuse a fetched blob for
+successive values in that blob.
+
+This follows YDB KeyValue's separation of the key index from value blobs.
+YDB writes value blobs before updating individual index records through its
+flat executor. FuseDB uses the existing Raft-backed SST publication protocol
+to move values out of the journal at checkpoint time.
+[YDB value references](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/keyvalue/keyvalue_state.cpp#L1216-L1255) ·
+[YDB index recovery](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/keyvalue/keyvalue_flat_impl.h#L97-L120)
+
+## Legacy diagnostic snapshots
 
 By default the owner creates a snapshot after 256 new journal records since
 the previous snapshot, including records for no-op mutations. Set another
@@ -345,7 +375,7 @@ Larger states return `SnapshotTooLarge` and can continue serving KV requests.
 Snapshots bound the journal replay to the tail after the latest checkpoint.
 [YDB snapshot comparison](ydb-write-path.md#tablet-recovery-snapshots-in-ydb)
 
-## Compact the journal
+## Compact the legacy journal
 
 Automatic maintenance compacts only after the snapshot is confirmed. A new
 owner resumes compaction from the latest durable pointer after it fences the

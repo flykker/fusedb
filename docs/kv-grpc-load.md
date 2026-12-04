@@ -54,7 +54,7 @@ tablets, with one outstanding request per tablet. Retry classification and
 bounded backoff follow
 [YDB's SDK retry guidance](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/en/core/recipes/ydb-sdk/retry.md).
 
-## Local results
+## Local load results with legacy inline snapshots
 
 Release build on one Linux aarch64 host with F2FS. The driver used 16 workers,
 two tablets, and about 12 s of mixed load per maintenance mode. VDisk GC and
@@ -95,7 +95,129 @@ completed.
 The separate release integration test
 `network::grpc_snapshot_interruption_repair_and_minority` passed as well.
 
-## Yandex Cloud results
+## Local disk-backed KV capacity check
+
+```sh
+cargo build --locked --release --bin fusedb --example kv_capacity
+python3 -B scripts/kv_capacity.py ./kv-capacity-disk --tablets 1 \
+  --mib-per-tablet 1024 --checkpoints-mib 160 512
+python3 -B scripts/kv_capacity.py ./kv-capacity-disk-2112 --tablets 1 \
+  --mib-per-tablet 2112 --checkpoints-mib 1024 2048
+```
+
+The driver writes distinct 64 KiB values in transactions of 16 keys. At each
+size it checks that the disk manifest is published, the journal record at the
+checkpoint is no longer addressable, and the remaining tail is shorter than
+the configured checkpoint interval. It records the owner process RSS and peak
+RSS, plus allocated file blocks across all three members. Those disk figures
+include replica data, journal and Raft files, and any space still awaiting GC.
+After `SIGKILL` and restart it checks every value and `mod_revision` and retries
+the first transaction on each tablet with the original ID and payload.
+
+The single-tablet runs used three local Linux aarch64 processes on F2FS and
+a checkpoint interval of 16 journal entries. Each measured checkpoint
+covered the entire observed journal head.
+
+| Live values | Head / checkpoint | Owner RSS / peak | Cluster disk allocation |
+| ---: | ---: | ---: | ---: |
+| 160 MiB | 160 / 160 | 6.7 / 12.6 MiB | 355 MiB |
+| 512 MiB | 512 / 512 | 8.8 / 18.3 MiB | 1,072 MiB |
+| 1,024 MiB | 1,024 / 1,024 | 11.5 / 21.4 MiB | 2,198 MiB |
+| 2,048 MiB | 2,048 / 2,048 | 15.9 / 27.5 MiB | 4,353 MiB |
+| 2,112 MiB | 2,112 / 2,112 | 16.1 / 27.5 MiB | 4,431 MiB |
+
+After the 1 GiB restart, the first successful `Get` took 0.27 s. The full
+verification of 16,384 keys and the original transaction retry finished in
+38.43 s, with 2,065 MiB allocated across the group at the end. A separate
+160 MiB run recovered its first value in 0.25 s and verified all 2,560
+keys and the original transaction in 7.59 s. Restart timings are single
+observations and include client retries.
+
+At 2,112 MiB, the first successful `Get` after the owner restart took 1.51 s.
+The test runner restarted during the scan. Starting all three processes on
+the existing data directories gave a first successful `Get` in 2.01 s. The
+driver then verified 33,792 keys and revisions and retried the original
+transaction in 83.55 s total. The checkpoint still covered all 2,112 journal
+records and the group had 4,260 MiB allocated after verification.
+
+In a separate mixed `Get`/`Range`/`Txn` run with 16 clients, turning on disk
+checkpoints advanced the journal cutoff past the anchor record. The two
+12-second phases each acknowledged 97 transactions. Transaction p99 was
+932 ms with maintenance off and 1,438 ms with maintenance on. These are
+single local measurements. During a separate workload that killed the Raft
+leader and later the KV owner, the first successful transaction took 1.36 s
+and 3.48 s respectively. The driver checked 1,865 acknowledged transactions
+and retried 302 failed attempts with their original IDs and payloads. Of 76
+ambiguous attempts, five had already committed.
+
+The release integration test
+`network::kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc`
+drops the successful `PublishSst` response and verifies that GC punched the
+covered journal payload on all three VDisks. The original owner still serves
+the current value. After that process is killed, the replacement owner
+returns both current and historical values with their original revisions
+and the original results for both retried request IDs.
+
+## Local KV capacity check with legacy inline snapshots
+
+Run the legacy server binary with the current verification driver to reproduce
+these measurements.
+
+```sh
+cargo build --locked --release --example kv_capacity
+python3 -B scripts/kv_capacity.py ./kv-capacity-local --legacy --server /path/to/legacy/fusedb
+python3 -B scripts/kv_capacity.py ./kv-capacity-more-tablets --legacy --server /path/to/legacy/fusedb --tablets 5 6
+```
+
+Run on one Linux aarch64 host with F2FS, using three FuseDB processes per
+configuration. The client wrote distinct 64 KiB values in transactions of 16
+keys. The one- and two-tablet runs used the same 2,560 keys and payloads.
+The one-tablet run paused at 112 MiB to observe maintenance. The sharded runs
+used static key ranges with 80 MiB of live values per tablet and kept all
+owners in one process. The explicit snapshot interval was 16 journal entries.
+The probe checked both the published snapshot pointer and that the journal
+record immediately before it was no longer addressable in BlobStorage.
+
+| Configuration | Live values | Tablet journal head / snapshot | Journal entry before snapshot retired |
+| --- | ---: | --- | --- |
+| One tablet | 112 MiB | 119 / 119 | Yes |
+| One tablet | 160 MiB | 167 / 119 | Yes, at the previous snapshot |
+| Two tablets | 160 MiB total | 85 / 85 on each tablet | Yes, on both tablets |
+| Five tablets | 400 MiB total | 85 / 85 on each tablet | Yes, on all five tablets |
+| Six tablets | 480 MiB total | 85 / 85 on each tablet | Yes, on all six tablets |
+
+The one-tablet run acknowledged 48 more journal entries after the last
+snapshot. After 30 seconds of observation, maintenance had not advanced
+the snapshot. A KV snapshot stores live values and additional state and
+must fit in one VDisk record of just under 128 MiB. In the sharded runs,
+each 80 MiB tablet independently checkpointed and retired the preceding
+journal entries.
+
+After `SIGKILL` and restart of the KV owner on the same member, the driver
+verified all payloads and per-key revisions through a paged range scan. It
+also replayed the first transaction on each tablet with its original request
+ID and payload. The first successful `Get` times are single observations
+that include client retries and any Raft startup effects.
+
+| Tablets | Keys verified | Time to first successful `Get` |
+| ---: | ---: | ---: |
+| 1 | 2,560 | 6.57 s |
+| 2 | 2,560 | 2.46 s |
+| 5 | 6,400 | 6.02 s |
+| 6 | 7,680 | 3.75 s |
+
+For a baseline, three local etcd 3.6.7 members with the default 2 GiB backend
+quota accepted the same keys and values in 16-key transactions. After
+logical compaction through revision 161, a read at revision 2 returned the
+compacted-revision error. The backend reported 193,875,968 bytes allocated
+and 173,355,008 bytes in use. After restarting one member, its first
+successful read took 3.03 s and a full scan verified all 2,560 values and
+revisions. A preliminary run timed out waiting for physical compaction with
+a 10 s client deadline. The completed run used logical compaction. The etcd
+driver used the HTTP/JSON gateway, and both engines' restart times are
+single observations. The etcd baseline used 160 MiB of live values.
+
+## Yandex Cloud results with legacy inline snapshots
 
 The driver ran on member 1 of the same [three-zone group used for the
 BlobStorage benchmark](blobstorage-grpc-bench.md#yandex-cloud-configuration).

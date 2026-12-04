@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{BaseState, Content, Error, MAX_OPS, MAX_VALUE, Mutation, State, valid_key};
+use super::{BaseState, Content, Error, MAX_OPS, MAX_VALUE, Mutation, Payload, State, valid_key};
 
 const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_LEASES: usize = 1024;
@@ -38,14 +38,14 @@ pub struct LeaseResult {
     pub changed: usize,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Lease {
     ttl_ms: u64,
     deadline_ms: u64,
     keys: BTreeSet<Vec<u8>>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Leases {
     active: BTreeMap<u64, Lease>,
     pub requests: BTreeMap<u64, (Content, LeaseResult)>,
@@ -76,7 +76,7 @@ impl LeaseCommand {
 }
 
 impl Leases {
-    pub(super) fn restore(&mut self, base: &BaseState) -> Result<(), Error> {
+    pub(super) fn restore(&mut self, base: &BaseState<Payload>) -> Result<(), Error> {
         if self.active.len() > MAX_LEASES
             || self.requests.len() as u64 > base.last_key - base.requests.len() as u64
             || self.requests.iter().any(|(id, (_, result))| {
@@ -226,7 +226,7 @@ impl State {
                         Mutation::Delete { key }
                     })
                     .collect();
-                self.apply_mutations(mutations, result.revision);
+                self.apply_mutations(mutations, result.revision, sequence);
             }
             LeaseCommand::Put { key, value, .. } => {
                 self.apply_mutations(
@@ -235,6 +235,7 @@ impl State {
                         value,
                     }],
                     result.revision,
+                    sequence,
                 );
                 self.leases
                     .active
@@ -327,11 +328,11 @@ mod tests {
         append(&mut owner, None, 190, expire);
         assert_eq!(owner.leases.next(), None);
         assert!(
-            matches!(owner.watch_page(b"", Some(2)), Ok(Reply::Watch(batch)) if batch.revision == 3
+            matches!(owner.watch_page(b"", Some(2), Payload::inline), Ok(Reply::Watch(batch)) if batch.revision == 3
             && batch.events == [Event::Delete { key: b"a".to_vec() }, Event::Delete { key: b"b".to_vec() }])
         );
         assert!(
-            matches!(owner.get_at(b"b", 2), Ok(Reply::Get { entry: Some(entry), .. }) if entry.value == [7])
+            matches!(owner.get_at(b"b", 2, Payload::inline), Ok(Reply::Get { entry: Some(entry), .. }) if entry.value == [7])
         );
     }
 }

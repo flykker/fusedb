@@ -196,24 +196,51 @@ enum Snapshot<T, H, L> {
     },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
-    base: BaseState,
-    history: Option<history::History>,
+    base: BaseState<Payload>,
+    history: Option<history::History<Payload>>,
     leases: lease::Leases,
+    journal_values: bool,
 }
 
 // Field order is part of Snapshot::V1's encoding.
-#[derive(Default, Serialize, Deserialize)]
-struct BaseState {
+#[derive(Clone, Serialize, Deserialize)]
+struct BaseState<P> {
     revision: u64,
     last_key: u64,
-    keys: BTreeMap<Vec<u8>, Value>,
+    keys: BTreeMap<Vec<u8>, Value<P>>,
     requests: BTreeMap<u64, (Content, TxnResult)>,
 }
 
+impl<P> Default for BaseState<P> {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            last_key: 0,
+            keys: BTreeMap::new(),
+            requests: BTreeMap::new(),
+        }
+    }
+}
+
+impl<P> BaseState<P> {
+    fn map<T>(self, mut convert: impl FnMut(P) -> T) -> BaseState<T> {
+        BaseState {
+            revision: self.revision,
+            last_key: self.last_key,
+            keys: self
+                .keys
+                .into_iter()
+                .map(|(key, value)| (key, value.map(&mut convert)))
+                .collect(),
+            requests: self.requests,
+        }
+    }
+}
+
 impl std::ops::Deref for State {
-    type Target = BaseState;
+    type Target = BaseState<Payload>;
 
     fn deref(&self) -> &Self::Target {
         &self.base
@@ -227,9 +254,62 @@ impl std::ops::DerefMut for State {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Value {
-    bytes: Vec<u8>,
+struct Value<P = Vec<u8>> {
+    bytes: P,
     mod_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum Payload {
+    Inline(Vec<u8>),
+    Journal { sequence: u64, slot: u8, len: u32 },
+    Block { id: u64, offset: u32, len: u32 },
+}
+
+impl Payload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Journal { len, .. } | Self::Block { len, .. } => *len as usize,
+        }
+    }
+
+    fn into_inline(self) -> Vec<u8> {
+        match self {
+            Self::Inline(bytes) => bytes,
+            _ => unreachable!("legacy checkpoints contain only inline values"),
+        }
+    }
+
+    fn inline(&self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Inline(bytes) => Ok(bytes.clone()),
+            _ => Err(Error::CorruptJournal),
+        }
+    }
+}
+
+impl<P> Value<P> {
+    fn map<T>(self, convert: impl FnOnce(P) -> T) -> Value<T> {
+        Value {
+            bytes: convert(self.bytes),
+            mod_revision: self.mod_revision,
+        }
+    }
+}
+
+impl Value<Payload> {
+    fn resolve(
+        &self,
+        key: &[u8],
+        read: &mut impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
+    ) -> Result<Entry, Error> {
+        Ok(Entry {
+            key: key.to_vec(),
+            value: read(&self.bytes)?,
+            mod_revision: self.mod_revision,
+        })
+    }
 }
 
 impl Value {
@@ -313,14 +393,17 @@ impl State {
     }
 
     fn checkpoint(&self, tablet: u64) -> Result<Vec<u8>, Error> {
-        let snapshot = match &self.history {
+        debug_assert!(!self.journal_values);
+        let base = self.base.clone().map(Payload::into_inline);
+        let history = self.history.clone().map(|h| h.map(Payload::into_inline));
+        let snapshot = match &history {
             None => Snapshot::V1 {
                 tablet,
-                state: &self.base,
+                state: &base,
             },
             Some(history) => Snapshot::V2 {
                 tablet,
-                state: &self.base,
+                state: &base,
                 history,
                 leases: &self.leases,
             },
@@ -334,10 +417,10 @@ impl State {
     }
 
     fn restore(tablet: u64, key: u64, bytes: &[u8]) -> Result<Self, Error> {
-        type Checkpoint = Snapshot<BaseState, history::History, lease::Leases>;
+        type Checkpoint = Snapshot<BaseState<Vec<u8>>, history::History<Vec<u8>>, lease::Leases>;
         let (snapshot, rest): (Checkpoint, _) =
             postcard::take_from_bytes(bytes).map_err(|_| Error::CorruptJournal)?;
-        let (owner, mut base, mut history, mut leases) = match snapshot {
+        let (owner, base, history, leases) = match snapshot {
             Snapshot::V1 { tablet, state } => (tablet, state, None, lease::Leases::default()),
             Snapshot::V2 {
                 tablet,
@@ -346,12 +429,25 @@ impl State {
                 leases,
             } => (tablet, state, Some(history), leases),
         };
-        if !rest.is_empty()
-            || owner != tablet
-            || base.last_key.checked_add(1) != Some(key)
-            || base.requests.len() as u64 > base.last_key
+        if !rest.is_empty() || owner != tablet || base.last_key.checked_add(1) != Some(key) {
+            return Err(Error::CorruptJournal);
+        }
+        let mut state = Self {
+            base: base.map(Payload::Inline),
+            history: history.map(|history| history.map(Payload::Inline)),
+            leases,
+            journal_values: false,
+        };
+        state.validate_checkpoint()?;
+        state.last_key = key;
+        Ok(state)
+    }
+
+    fn validate_checkpoint(&mut self) -> Result<(), Error> {
+        let base = &self.base;
+        if base.requests.len() as u64 > base.last_key
             || base.revision > base.last_key
-            || (history.is_none() && base.revision > base.requests.len() as u64)
+            || (self.history.is_none() && base.revision > base.requests.len() as u64)
             || base.keys.iter().any(|(key, value)| {
                 !valid_key(key)
                     || value.bytes.len() > MAX_VALUE
@@ -365,35 +461,45 @@ impl State {
         {
             return Err(Error::CorruptJournal);
         }
-        if let Some(history) = &mut history {
-            history.restore(&base)?;
-            leases.restore(&base)?;
+        if let Some(history) = &mut self.history {
+            history.restore(base)?;
+            self.leases.restore(base)?;
         }
-        base.last_key = key;
-        Ok(Self {
-            base,
-            history,
-            leases,
-        })
+        Ok(())
     }
 
-    fn get(&self, key: &[u8]) -> Result<Reply, Error> {
+    fn get(
+        &self,
+        key: &[u8],
+        mut read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
+    ) -> Result<Reply, Error> {
         if !valid_key(key) {
             return Err(Error::InvalidInput);
         }
         Ok(Reply::Get {
             revision: self.revision,
-            entry: self.keys.get(key).map(|value| value.entry(key)),
+            entry: self
+                .keys
+                .get(key)
+                .map(|value| value.resolve(key, &mut read))
+                .transpose()?,
         })
     }
 
-    fn range(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Reply, Error> {
+    fn range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
+    ) -> Result<Reply, Error> {
         validate_range(prefix, after, limit)?;
         self.scan(
             after.unwrap_or(prefix),
             after.is_some(),
             prefix_end(prefix).as_deref(),
             limit,
+            read,
         )
     }
 
@@ -403,6 +509,7 @@ impl State {
         exclusive: bool,
         end: Option<&[u8]>,
         limit: usize,
+        mut read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
     ) -> Result<Reply, Error> {
         if start.len() > MAX_KEY
             || !(1..=MAX_RANGE).contains(&limit)
@@ -421,8 +528,8 @@ impl State {
         let entries: Vec<_> = matching
             .by_ref()
             .take(limit)
-            .map(|(key, value)| value.entry(key))
-            .collect();
+            .map(|(key, value)| value.resolve(key, &mut read))
+            .collect::<Result<_, _>>()?;
         let next = if matching.next().is_some() {
             entries.last().map(|entry| entry.key.clone())
         } else {
@@ -454,19 +561,27 @@ impl State {
         } else {
             txn.failure
         };
-        self.apply_mutations(mutations, result.revision);
+        self.apply_mutations(mutations, result.revision, key);
         self.last_key = key;
         self.requests.insert(request_id, (fingerprint, result));
     }
 
-    fn apply_mutations(&mut self, mutations: Vec<Mutation>, revision: u64) {
+    fn apply_mutations(&mut self, mutations: Vec<Mutation>, revision: u64, sequence: u64) {
         let mut changes = Vec::new();
-        for op in mutations {
+        for (slot, op) in mutations.into_iter().enumerate() {
             let (key, after) = match op {
                 Mutation::Put { key, value } => (
                     key,
                     Some(Value {
-                        bytes: value,
+                        bytes: if self.journal_values && !value.is_empty() {
+                            Payload::Journal {
+                                sequence,
+                                slot: slot as u8,
+                                len: value.len() as u32,
+                            }
+                        } else {
+                            Payload::Inline(value)
+                        },
                         mod_revision: revision,
                     }),
                 ),

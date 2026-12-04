@@ -265,7 +265,8 @@ impl SstTablet {
             self.requests = state.base.requests;
             self.active.requests = self.requests.clone();
             for (key, value) in state.base.keys {
-                self.active.set(key, Some(value));
+                self.active
+                    .set(key, Some(value.map(super::super::Payload::into_inline)));
             }
         }
         while self.last_key < recovery.head {

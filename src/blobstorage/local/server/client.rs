@@ -135,7 +135,8 @@ impl Client {
                 bytes,
             } => {
                 let key = BlobKey { tablet, key: 0 };
-                if tablet <= SST_BIT
+                if tablet == 0
+                    || tablet == SST_BIT
                     || bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64
                 {
                     return Err(Response::InvalidInput);

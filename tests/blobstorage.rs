@@ -409,10 +409,15 @@ fn compaction_requires_confirmed_checkpoint_and_replays_the_write_barrier() {
 
 #[test]
 fn sst_publish_switches_blocks_and_retires_only_the_covered_prefix() {
+    for tablet in [42, (1 << 63) + 1] {
+        check_sst_publish(tablet);
+    }
+}
+
+fn check_sst_publish(tablet: u64) {
     use fusedb::blobstorage::SstCheckpoint;
 
     let mut state = Metadata::default();
-    let tablet = (1 << 63) + 1;
     let key = |key| BlobKey { tablet, key };
     let fence = |expected_epoch| Command::Fence {
         tablet,
@@ -514,5 +519,61 @@ fn sst_publish_switches_blocks_and_retires_only_the_covered_prefix() {
     assert_eq!(
         state.publications().map(|(key, _)| key).collect::<Vec<_>>(),
         [key(second.manifest)]
+    );
+}
+
+#[test]
+fn kv_checkpoint_namespace_rejects_legacy_high_keys_and_reservations() {
+    let high_key = BlobKey {
+        tablet: KEY.tablet,
+        key: (1 << 63) | 4,
+    };
+    let raw = Command::Reserve {
+        key: high_key,
+        epoch: 1,
+        content: DATA,
+    };
+    let write = StagedPut {
+        key: BlobKey { key: 0, ..KEY },
+        epoch: 1,
+        blob: Blob {
+            physical_id: (1 << 62) | 1,
+            content: OTHER,
+        },
+    };
+    let stage = Command::ReserveSst { base: None, write };
+
+    for publish_raw in [false, true] {
+        let mut state = Metadata::default();
+        assert_eq!(state.apply(1, fence(0, 1)), Ok(Reply::Fenced(1)));
+        let Ok(Reply::Reserved(blob)) = state.apply(2, raw.clone()) else {
+            panic!("legacy high key was not reserved");
+        };
+        if publish_raw {
+            assert_eq!(
+                state.apply(
+                    3,
+                    Command::Publish {
+                        key: high_key,
+                        epoch: 1,
+                        physical_id: blob.physical_id,
+                        receipts: quorum(blob.physical_id),
+                    },
+                ),
+                Ok(Reply::Stored(blob))
+            );
+        }
+        assert_eq!(
+            state.apply(if publish_raw { 4 } else { 3 }, stage.clone()),
+            Ok(Reply::Rejected(Rejection::InvalidSnapshot))
+        );
+    }
+
+    let mut state = Metadata::default();
+    assert_eq!(state.apply(1, fence(0, 1)), Ok(Reply::Fenced(1)));
+    assert_eq!(state.apply(2, stage), Ok(Reply::Reserved(write.blob)));
+    assert_eq!(
+        state.apply(3, raw),
+        Ok(Reply::Rejected(Rejection::InvalidSnapshot))
     );
 }

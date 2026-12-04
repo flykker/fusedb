@@ -432,7 +432,7 @@ impl Metadata {
             .range(
                 BlobKey { tablet, key: 0 }..=BlobKey {
                     tablet,
-                    key: if tablet > SST_BIT {
+                    key: if self.uses_sst_keys(tablet) {
                         SST_BIT - 1
                     } else {
                         u64::MAX
@@ -452,6 +452,12 @@ impl Metadata {
 
     fn sst_checkpoint(&self, tablet: u64) -> Option<SstCheckpoint> {
         self.sst.get(&tablet).and_then(|state| state.checkpoint)
+    }
+
+    fn uses_sst_keys(&self, tablet: u64) -> bool {
+        tablet > SST_BIT
+            || self.sst.contains_key(&tablet)
+            || self.sst_reservations.contains_key(&tablet)
     }
 
     fn sst_staged_count(&self, tablet: u64) -> usize {
@@ -628,7 +634,8 @@ impl Metadata {
     fn check_sst_write(&self, base: Option<u64>, write: StagedPut) -> Result<(), Rejection> {
         let tablet = write.key.tablet;
         self.check_epoch(tablet, write.epoch)?;
-        if tablet <= SST_BIT
+        if tablet == 0
+            || tablet == SST_BIT
             || write.key.key != 0
             || self
                 .sst_checkpoint(tablet)
@@ -636,6 +643,23 @@ impl Metadata {
                 != base
         {
             return Err(Rejection::InvalidSnapshot);
+        }
+        // KV tablets can adopt SST keys only if their legacy key space did
+        // not use the high half. Reservations also fence concurrent raw Puts.
+        if !self.uses_sst_keys(tablet) {
+            let range = BlobKey {
+                tablet,
+                key: SST_BIT,
+            }..=BlobKey {
+                tablet,
+                key: u64::MAX,
+            };
+            if self.published.range(range.clone()).next().is_some()
+                || self.pending.range(range).next().is_some()
+                || self.tablets[&tablet].compacted_before >= SST_BIT
+            {
+                return Err(Rejection::InvalidSnapshot);
+            }
         }
         self.check_live_id(write.blob.physical_id)
     }
@@ -722,7 +746,7 @@ impl Metadata {
     }
 
     fn reserve(&mut self, index: u64, key: BlobKey, epoch: u64, content: Content) -> Reply {
-        if key.tablet > SST_BIT && key.key >= SST_BIT {
+        if self.uses_sst_keys(key.tablet) && key.key >= SST_BIT {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
         if self.is_compacted(key) {
@@ -769,6 +793,9 @@ impl Metadata {
         if let Some(blob) = self.get(key).filter(|blob| blob.physical_id == physical_id) {
             return Reply::Stored(blob);
         }
+        if self.uses_sst_keys(key.tablet) && key.key >= SST_BIT {
+            return Reply::Rejected(Rejection::InvalidSnapshot);
+        }
         if let Err(rejection) = self.check_epoch(key.tablet, epoch) {
             return Reply::Rejected(rejection);
         }
@@ -795,7 +822,7 @@ impl Metadata {
         if self.is_retired(key.tablet) {
             return self.retire_late_put(write, receipts);
         }
-        if key.tablet > SST_BIT && key.key >= SST_BIT {
+        if self.uses_sst_keys(key.tablet) && key.key >= SST_BIT {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
         if self.is_compacted(key) {
@@ -860,7 +887,9 @@ impl Metadata {
         if self.is_retired(key.tablet) {
             return self.retire_late_put(write, receipts);
         }
-        if key.tablet > SST_BIT && key.key >= SST_BIT || self.sst_checkpoint(key.tablet).is_some() {
+        if self.uses_sst_keys(key.tablet) && key.key >= SST_BIT
+            || self.sst_checkpoint(key.tablet).is_some()
+        {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
         // Even a retry must check ownership before returning snapshot success.

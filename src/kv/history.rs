@@ -3,7 +3,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 
 use serde::{Deserialize, Serialize};
 
-use super::{BaseState, Entry, Error, MAX_KEY, MAX_OPS, MAX_VALUE, Reply, State, Value};
+use super::{BaseState, Entry, Error, MAX_KEY, MAX_OPS, MAX_VALUE, Payload, Reply, State, Value};
 use super::{prefix_end, valid_key, validate_range};
 
 const MAX_REVISIONS: usize = 256;
@@ -22,14 +22,14 @@ pub struct WatchBatch {
     pub events: Vec<Event>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct Change {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Change<P> {
     pub key: Vec<u8>,
-    pub before: Option<Value>,
-    pub after: Option<Value>,
+    pub before: Option<Value<P>>,
+    pub after: Option<Value<P>>,
 }
 
-impl Change {
+impl Change<Payload> {
     fn size(&self) -> usize {
         // Allow for metadata and count both values on overwrites.
         64 + self.key.len()
@@ -38,16 +38,53 @@ impl Change {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct History {
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct History<P> {
     oldest: u64,
     // The first batch is oldest + 1. Its before images cover oldest itself.
-    batches: VecDeque<Vec<Change>>,
+    batches: VecDeque<Vec<Change<P>>>,
     #[serde(skip)]
     bytes: usize,
 }
 
-impl History {
+impl<P> History<P> {
+    pub(super) fn map<T>(self, mut convert: impl FnMut(P) -> T) -> History<T> {
+        History {
+            oldest: self.oldest,
+            batches: self
+                .batches
+                .into_iter()
+                .map(|batch| {
+                    batch
+                        .into_iter()
+                        .map(|c| Change {
+                            key: c.key,
+                            before: c.before.map(|v| v.map(&mut convert)),
+                            after: c.after.map(|v| v.map(&mut convert)),
+                        })
+                        .collect()
+                })
+                .collect(),
+            bytes: self.bytes,
+        }
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Value<P>> {
+        self.batches
+            .iter()
+            .flatten()
+            .flat_map(|change| change.before.iter().chain(&change.after))
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Value<P>> {
+        self.batches
+            .iter_mut()
+            .flatten()
+            .flat_map(|change| change.before.iter_mut().chain(&mut change.after))
+    }
+}
+
+impl History<Payload> {
     pub fn new(oldest: u64) -> Self {
         Self {
             oldest,
@@ -56,7 +93,7 @@ impl History {
         }
     }
 
-    pub fn push(&mut self, revision: u64, changes: Vec<Change>) {
+    pub fn push(&mut self, revision: u64, changes: Vec<Change<Payload>>) {
         debug_assert_eq!(self.oldest + self.batches.len() as u64 + 1, revision);
         self.bytes += changes.iter().map(Change::size).sum::<usize>();
         self.batches.push_back(changes);
@@ -67,7 +104,7 @@ impl History {
         }
     }
 
-    pub fn restore(&mut self, base: &BaseState) -> Result<(), Error> {
+    pub fn restore(&mut self, base: &BaseState<Payload>) -> Result<(), Error> {
         if self.batches.len() > MAX_REVISIONS
             || self.oldest.checked_add(self.batches.len() as u64) != Some(base.revision)
         {
@@ -126,7 +163,12 @@ impl History {
 }
 
 impl State {
-    pub(super) fn get_at(&self, key: &[u8], revision: u64) -> Result<Reply, Error> {
+    pub(super) fn get_at(
+        &self,
+        key: &[u8],
+        revision: u64,
+        mut read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
+    ) -> Result<Reply, Error> {
         if !valid_key(key) {
             return Err(Error::InvalidInput);
         }
@@ -141,7 +183,9 @@ impl State {
             .map_or_else(|| self.keys.get(key), |change| change.before.as_ref());
         Ok(Reply::Get {
             revision,
-            entry: value.map(|value| value.entry(key)),
+            entry: value
+                .map(|value| value.resolve(key, &mut read))
+                .transpose()?,
         })
     }
 
@@ -151,12 +195,13 @@ impl State {
         after: Option<&[u8]>,
         limit: usize,
         revision: u64,
+        mut read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
     ) -> Result<Reply, Error> {
         validate_range(prefix, after, limit)?;
         let history = self.history.as_ref().ok_or(Error::InvalidInput)?;
         let offset = history.offset(revision, self.revision)?;
         if revision == self.revision {
-            return self.range(prefix, after, limit);
+            return self.range(prefix, after, limit, read);
         }
 
         // Merge current keys with before images from the first change to each key.
@@ -180,19 +225,21 @@ impl State {
             .filter_map(|(&key, &value)| value.map(|value| (key, value)))
             .peekable();
         let mut entries = Vec::new();
-        while entries.len() <= limit {
+        let mut more = false;
+        loop {
             let next = match (current.peek(), previous.peek()) {
                 (Some((a, _)), Some((b, _))) if a < b => current.next(),
                 (_, Some(_)) => previous.next(),
                 _ => current.next(),
             };
             let Some((key, value)) = next else { break };
-            entries.push(value.entry(key));
+            if entries.len() == limit {
+                more = true;
+                break;
+            }
+            entries.push(value.resolve(key, &mut read)?);
         }
-        let next = (entries.len() > limit).then(|| {
-            entries.pop();
-            entries[limit - 1].key.clone()
-        });
+        let next = more.then(|| entries[limit - 1].key.clone());
         Ok(Reply::Range {
             revision,
             entries,
@@ -200,7 +247,12 @@ impl State {
         })
     }
 
-    pub(super) fn watch_page(&self, prefix: &[u8], after: Option<u64>) -> Result<Reply, Error> {
+    pub(super) fn watch_page(
+        &self,
+        prefix: &[u8],
+        after: Option<u64>,
+        mut read: impl FnMut(&Payload) -> Result<Vec<u8>, Error>,
+    ) -> Result<Reply, Error> {
         if prefix.len() > MAX_KEY {
             return Err(Error::InvalidInput);
         }
@@ -212,17 +264,14 @@ impl State {
         if let Some(after) = after {
             let offset = history.offset(after, self.revision)?;
             for (index, batch) in history.batches.iter().enumerate().skip(offset) {
-                page.events.extend(
-                    batch
-                        .iter()
-                        .filter(|change| change.key.starts_with(prefix))
-                        .map(|change| match &change.after {
-                            Some(value) => Event::Put(value.entry(&change.key)),
-                            None => Event::Delete {
-                                key: change.key.clone(),
-                            },
-                        }),
-                );
+                for change in batch.iter().filter(|change| change.key.starts_with(prefix)) {
+                    page.events.push(match &change.after {
+                        Some(value) => Event::Put(value.resolve(&change.key, &mut read)?),
+                        None => Event::Delete {
+                            key: change.key.clone(),
+                        },
+                    });
+                }
                 if !page.events.is_empty() {
                     page.revision = history.oldest + index as u64 + 1;
                     break;
@@ -264,7 +313,8 @@ mod tests {
             for id in 1..=count {
                 put(&mut state, id, b"key", size);
             }
-            let Err(Error::RevisionCompacted { oldest }) = state.get_at(b"key", 0) else {
+            let Err(Error::RevisionCompacted { oldest }) = state.get_at(b"key", 0, Payload::inline)
+            else {
                 panic!("history did not advance its watermark");
             };
             if size == 1 {
@@ -275,15 +325,15 @@ mod tests {
             let checkpoint = state.checkpoint(100).unwrap();
             let state = State::restore(100, count + 1, &checkpoint).unwrap();
             assert_eq!(
-                state.watch_page(b"k", Some(oldest - 1)),
+                state.watch_page(b"k", Some(oldest - 1), Payload::inline),
                 Err(Error::RevisionCompacted { oldest })
             );
             assert!(
-                matches!(state.get_at(b"key", oldest), Ok(Reply::Get { revision, entry: Some(entry) })
+                matches!(state.get_at(b"key", oldest, Payload::inline), Ok(Reply::Get { revision, entry: Some(entry) })
                 if revision == oldest && entry.value[0] == oldest as u8)
             );
             assert!(
-                matches!(state.watch_page(b"absent", Some(oldest)), Ok(Reply::Watch(batch))
+                matches!(state.watch_page(b"absent", Some(oldest), Payload::inline), Ok(Reply::Watch(batch))
                 if batch.revision == count && batch.events.is_empty())
             );
         }
@@ -299,11 +349,11 @@ mod tests {
         state.enable_history();
         put(&mut state, 2, b"key", 1);
         assert_eq!(
-            state.get_at(b"key", 0),
+            state.get_at(b"key", 0, Payload::inline),
             Err(Error::RevisionCompacted { oldest: 1 })
         );
         assert!(
-            matches!(state.get_at(b"key", 1), Ok(Reply::Get { entry: Some(entry), .. }) if entry.value == [1])
+            matches!(state.get_at(b"key", 1, Payload::inline), Ok(Reply::Get { entry: Some(entry), .. }) if entry.value == [1])
         );
     }
 
@@ -328,15 +378,15 @@ mod tests {
         state.apply(3, 3, txn.fingerprint().unwrap(), txn, result);
         put(&mut state, 4, b"\xffb", 1);
         assert!(
-            matches!(state.range_at(b"\xff", None, 1, 2), Ok(Reply::Range { entries, next: Some(next), .. })
+            matches!(state.range_at(b"\xff", None, 1, 2, Payload::inline), Ok(Reply::Range { entries, next: Some(next), .. })
             if entries[0].key == b"\xffa" && next == b"\xffa")
         );
         assert!(
-            matches!(state.range_at(b"\xff", Some(b"\xffa"), 1, 2), Ok(Reply::Range { entries, next: None, .. })
+            matches!(state.range_at(b"\xff", Some(b"\xffa"), 1, 2, Payload::inline), Ok(Reply::Range { entries, next: None, .. })
             if entries[0].key == b"\xffc")
         );
         assert!(
-            matches!(state.watch_page(b"", Some(2)), Ok(Reply::Watch(batch)) if batch.revision == 3
+            matches!(state.watch_page(b"", Some(2), Payload::inline), Ok(Reply::Watch(batch)) if batch.revision == 3
             && batch.events == [Event::Delete { key: b"\xffa".to_vec() }])
         );
     }

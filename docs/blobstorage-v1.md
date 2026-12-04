@@ -48,9 +48,14 @@ with a fresh journal is outside this failure model.
   epoch, retrying the latest snapshot with the same key and content returns
   its original publication. Older snapshots are ordinary blobs until compacted.
 
-### DataShard SST checkpoints
+### Block checkpoints for DataShard and KV
 
 DataShard reserves the high bit of its row-table blob keys for SST blocks.
+KV adopts the same key split on its existing tablet ID when staging its
+first checkpoint. BlobStorage rejects adoption if a legacy publication,
+reservation, or compaction boundary already uses the high half of that
+tablet's key space.
+
 The `StageSst` RPC commits `ReserveSst` before writing bytes to VDisk. The
 reservation records the physical ID, content fingerprint, owner epoch, and
 base manifest. After two durable receipts, `StageReservedSst` consumes the

@@ -17,6 +17,265 @@ fn reserve(ip: &str) -> TcpListener {
 }
 
 #[test]
+fn kv_grpc_migrates_legacy_snapshot_and_replays_disk_checkpoint_tail() {
+    use fusedb::kv::grpc::Client;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("cluster"));
+    cluster.leader();
+    let legacy = KvProcess::start(&cluster.root, "legacy");
+    let key = b"legacy".to_vec();
+    let old = kv::Request::Put {
+        request_id: 1,
+        key: key.clone(),
+        value: vec![17; 64 * 1024],
+    };
+    let result = eventually(
+        || {
+            kv::local::call(&cluster.root, "legacy", &old)
+                .ok()
+                .and_then(Result::ok)
+        },
+        "legacy owner did not write the value",
+    );
+    assert!(matches!(
+        kv::local::call(&cluster.root, "legacy", &kv::Request::Snapshot).unwrap(),
+        Ok(kv::Reply::Snapshot { key: 2, .. })
+    ));
+    assert_eq!(
+        kv::local::call(&cluster.root, "legacy", &kv::Request::Compact).unwrap(),
+        Ok(kv::Reply::Compacted { before: 2 })
+    );
+    drop(legacy);
+
+    let listener = reserve("127.0.0.1");
+    let address = listener.local_addr().unwrap();
+    let endpoint = address.to_string();
+    let tablet = TABLET.to_string();
+    drop(listener);
+    cluster.stop(Member::One);
+    cluster.start_with(Member::One, &["--kv", &endpoint, &tablet]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let ready = || async {
+        let client = Client::connect_lazy(address).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while client.get(key.clone()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        client
+    };
+    let client = runtime.block_on(ready());
+    eventually(
+        || {
+            let (leader, _) = cluster.leader();
+            match cluster.call(leader, Request::RecoverSst { tablet: TABLET }) {
+                Response::SstRecovery {
+                    checkpoint: Some(checkpoint),
+                    snapshot_key: None,
+                    ..
+                } if checkpoint.through == 2 => Some(()),
+                _ => None,
+            }
+        },
+        "gRPC owner did not convert the legacy snapshot",
+    );
+    let later = runtime
+        .block_on(client.put(2, key.clone(), vec![29; 64 * 1024]))
+        .unwrap();
+    cluster.stop(Member::One);
+    cluster.start_with(
+        Member::One,
+        &["--kv", &endpoint, &tablet, "--kv-snapshot-entries", "0"],
+    );
+    runtime.block_on(async {
+        let client = ready().await;
+        let current = client.get(key.clone()).await.unwrap().entry.unwrap();
+        assert_eq!(current.mod_revision, later.revision);
+        assert_eq!(current.value, vec![29; 64 * 1024]);
+        let historical = client.get_at(key.clone(), 1).await.unwrap().entry.unwrap();
+        assert_eq!(historical.value, vec![17; 64 * 1024]);
+        assert_eq!(
+            kv::Reply::Txn(client.put(1, key.clone(), historical.value).await.unwrap()),
+            result
+        );
+    });
+}
+
+#[test]
+fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
+    use fusedb::kv::grpc::Client;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    for node in &mut cluster.nodes {
+        node.auto_gc = false;
+    }
+    let owner = Member::Three;
+    cluster.start(Member::One);
+    cluster.start(Member::Two);
+    let (leader, _) = cluster.leader();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (committed, published) = mpsc::channel();
+    let mut routes = cluster.addresses;
+    routes[slot(leader)][3] = publish_proxy(
+        &runtime,
+        routes[slot(leader)][3],
+        PublishFault::DropCheckpointReply(committed),
+    );
+    TcpCluster::write_routes(&cluster.node(owner).root, &routes);
+
+    let key = b"checkpoint".to_vec();
+    let ready = |address| {
+        let key = &key;
+        async move {
+            let client = Client::connect_lazy(address).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while client.get(key.clone()).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            client
+        }
+    };
+    let listener = reserve("127.0.0.3");
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let tablet = TABLET.to_string();
+    cluster.nodes[slot(owner)].start_with(
+        owner,
+        &[
+            "--kv",
+            &address.to_string(),
+            &tablet,
+            "--kv-snapshot-entries",
+            "2",
+        ],
+    );
+    let old = runtime.block_on(ready(address));
+    let first = vec![17; 64 * 1024];
+    let last = vec![29; 64 * 1024];
+    let original = runtime
+        .block_on(old.put(1, key.clone(), first.clone()))
+        .unwrap();
+
+    let storage = cluster.node(leader);
+    let Response::Data(Some(journal)) = storage.get(leader, 1) else {
+        panic!("first journal record was not published");
+    };
+    let blob = stored(storage.put(leader, 1, 1, &journal));
+    // The first record starts after its 24-byte segment header. Sample a
+    // complete page inside the payload so the check exercises hole punching.
+    let payload_page = |member| {
+        let path = cluster.node(member).root.join(format!(
+            "member-{}/segment-00000000000000000000.dat",
+            id(member)
+        ));
+        let file = std::fs::File::open(path).unwrap();
+        let mut physical_id = [0; 8];
+        file.read_exact_at(&mut physical_id, 8).unwrap();
+        assert_eq!(u64::from_le_bytes(physical_id), blob.physical_id);
+        let mut page = [0; 4096];
+        file.read_exact_at(&mut page, 4096).unwrap();
+        page
+    };
+    for target in Member::ALL {
+        assert!(matches!(
+            storage.call(
+                leader,
+                Request::Repair {
+                    target,
+                    after: None
+                }
+            ),
+            Response::Repaired { next: None, .. }
+        ));
+        assert_eq!(payload_page(target), journal[4096 - 24..8192 - 24]);
+    }
+    let update = runtime
+        .block_on(old.put(2, key.clone(), last.clone()))
+        .unwrap();
+    let checkpoint = published
+        .recv_timeout(Duration::from_secs(20))
+        .expect("PublishSst did not commit through the proxy");
+    assert_eq!(checkpoint.through, 2);
+    assert_eq!(storage.get(leader, 1), Response::Data(None));
+    assert_eq!(storage.get(leader, 2), Response::Data(None));
+    for target in Member::ALL {
+        assert_eq!(
+            storage.call(
+                leader,
+                Request::CollectGarbage {
+                    target,
+                    after: None
+                }
+            ),
+            Response::GarbageCollected {
+                processed: 2,
+                next: None
+            }
+        );
+        assert_eq!(payload_page(target), [0; 4096]);
+    }
+
+    // The old owner must reconcile after the lost response without reading
+    // the deleted journal. A new owner must then restore the same checkpoint.
+    runtime.block_on(async {
+        let current = old.get(key.clone()).await.unwrap().entry.unwrap();
+        assert_eq!(current.value, last);
+        assert_eq!(current.mod_revision, update.revision);
+    });
+    cluster.stop(owner);
+    let replacement = Member::ALL
+        .into_iter()
+        .find(|&member| member != leader && member != owner)
+        .unwrap();
+    let listener = reserve("127.0.0.2");
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    cluster.stop(replacement);
+    cluster.start(owner);
+    cluster.leader();
+    cluster.nodes[slot(replacement)].start_with(
+        replacement,
+        &[
+            "--kv",
+            &address.to_string(),
+            &tablet,
+            "--kv-snapshot-entries",
+            "0",
+        ],
+    );
+    runtime.block_on(async {
+        let new = ready(address).await;
+        let current = new.get(key.clone()).await.unwrap().entry.unwrap();
+        assert_eq!(current.value, last);
+        assert_eq!(current.mod_revision, update.revision);
+        let historical = new
+            .get_at(key.clone(), original.revision)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(historical.value, first);
+        assert_eq!(historical.mod_revision, original.revision);
+        assert_eq!(new.put(1, key.clone(), first).await.unwrap(), original);
+        assert_eq!(new.put(2, key.clone(), last).await.unwrap(), update);
+    });
+}
+
+#[test]
 fn kv_grpc_history_watch_and_leases_survive_compaction_and_transfer() {
     use fusedb::kv::Event;
     use fusedb::kv::grpc::{CallError, Client};
@@ -29,7 +288,7 @@ fn kv_grpc_history_watch_and_leases_survive_compaction_and_transfer() {
     drop((old, new));
     let mut cluster = Cluster::start_all_with(
         dir.path().join("cluster"),
-        false,
+        true,
         &[
             "--kv",
             &old_addr.to_string(),
@@ -117,19 +376,15 @@ fn kv_grpc_history_watch_and_leases_survive_compaction_and_transfer() {
         eventually(
             || {
                 let (leader, _) = cluster.leader();
-                let Ok(Response::TabletRecovery {
-                    snapshot_key: Some(snapshot),
+                let Ok(Response::SstRecovery {
+                    checkpoint: Some(checkpoint),
                     last_key: Some(head),
                     ..
-                }) = local::call(
-                    &cluster.root,
-                    leader,
-                    &Request::TabletRecovery { tablet: 102 },
-                )
+                }) = local::call(&cluster.root, leader, &Request::RecoverSst { tablet: 102 })
                 else {
                     return None;
                 };
-                if snapshot != head || snapshot < 5 {
+                if checkpoint.through != head || head < 4 {
                     return None;
                 }
                 matches!(
@@ -139,7 +394,7 @@ fn kv_grpc_history_watch_and_leases_survive_compaction_and_transfer() {
                         &Request::Get {
                             key: BlobKey {
                                 tablet: 102,
-                                key: snapshot - 1
+                                key: head
                             },
                         }
                     ),
@@ -430,15 +685,11 @@ fn kv_grpc_routes_and_recovers_across_owner_transfer() {
 
         let (leader, _) = cluster.leader();
         eventually(
-            || match local::call(
-                &cluster.root,
-                leader,
-                &Request::TabletRecovery { tablet: 101 },
-            ) {
-                Ok(Response::TabletRecovery {
-                    snapshot_key: Some(3),
+            || match local::call(&cluster.root, leader, &Request::RecoverSst { tablet: 101 }) {
+                Ok(Response::SstRecovery {
+                    checkpoint: Some(checkpoint),
                     ..
-                }) => Some(()),
+                }) if checkpoint.through == 2 => Some(()),
                 _ => None,
             },
             "KV owner did not publish its snapshot",
@@ -506,23 +757,32 @@ mod wire {
     tonic::include_proto!("fusedb.storage.v1");
 }
 
-// Forward Raft traffic except appends carrying the cross-shard decision.
-// Heartbeats, ReadIndex, and replica Store RPCs keep working during the test.
-struct PublishGate {
+enum PublishFault {
+    BlockAppend {
+        blocked: Arc<AtomicBool>,
+        intercepted: mpsc::Sender<(u64, u64)>,
+    },
+    DropCheckpointReply(mpsc::Sender<fusedb::blobstorage::SstCheckpoint>),
+}
+
+struct PublishProxy {
     target: Channel,
-    blocked: Arc<AtomicBool>,
-    intercepted: mpsc::Sender<(u64, u64)>,
+    fault: PublishFault,
 }
 
 #[tonic::async_trait]
-impl wire::blob_storage_server::BlobStorage for PublishGate {
+impl wire::blob_storage_server::BlobStorage for PublishProxy {
     async fn raft(
         &self,
         request: RpcRequest<wire::Frame>,
     ) -> Result<RpcResponse<wire::Accepted>, Status> {
         let frame = request.into_inner();
         let message = Message::parse_from_bytes(&frame.payload).unwrap();
-        if self.blocked.load(Ordering::Relaxed)
+        if let PublishFault::BlockAppend {
+            blocked,
+            intercepted,
+        } = &self.fault
+            && blocked.load(Ordering::Relaxed)
             && message.get_msg_type() == MessageType::MsgAppend
             && message.get_entries().iter().any(|entry| {
                 // The first byte is FuseDB's Raft command format version.
@@ -534,7 +794,7 @@ impl wire::blob_storage_server::BlobStorage for PublishGate {
                 })
             })
         {
-            let _ = self.intercepted.send((message.from, message.term));
+            let _ = intercepted.send((message.from, message.term));
             return Err(Status::unavailable("test dropped PublishAppends"));
         }
         wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
@@ -558,14 +818,68 @@ impl wire::blob_storage_server::BlobStorage for PublishGate {
         Err(Status::unimplemented("test proxies only the Raft lane"))
     }
 
-    type ClientStream = Self::PeerStream;
+    type ClientStream = Streaming<wire::Frame>;
 
     async fn client(
         &self,
-        _: RpcRequest<Streaming<wire::Frame>>,
+        request: RpcRequest<Streaming<wire::Frame>>,
     ) -> Result<RpcResponse<Self::ClientStream>, Status> {
-        Err(Status::unimplemented("test proxies only the Raft lane"))
+        let PublishFault::DropCheckpointReply(committed) = &self.fault else {
+            return Err(Status::unimplemented("test proxies only the Raft lane"));
+        };
+        let mut request = request.into_inner();
+        let mut frames = Vec::new();
+        let mut bytes = Vec::new();
+        while let Some(frame) = request.message().await? {
+            bytes.extend_from_slice(&frame.payload);
+            frames.push(frame);
+        }
+        let publish = matches!(postcard::from_bytes(&bytes), Ok(Request::PublishSst { .. }));
+        let mut response = wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
+            .client(tokio_stream::iter(frames))
+            .await?;
+        if publish {
+            let mut bytes = Vec::new();
+            while let Some(frame) = response.get_mut().message().await? {
+                bytes.extend_from_slice(&frame.payload);
+            }
+            if let Ok(Response::SstPublished(checkpoint)) = postcard::from_bytes(&bytes) {
+                let _ = committed.send(checkpoint);
+                return Err(Status::unavailable(
+                    "test dropped committed PublishSst reply",
+                ));
+            }
+            return Err(Status::unavailable(
+                "test did not observe a committed PublishSst",
+            ));
+        }
+        Ok(response)
     }
+}
+
+fn publish_proxy(
+    runtime: &tokio::runtime::Runtime,
+    target: SocketAddr,
+    fault: PublishFault,
+) -> SocketAddr {
+    let listener = reserve("127.0.0.1");
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    runtime.spawn(async move {
+        let target = Endpoint::from_shared(format!("http://{target}"))
+            .unwrap()
+            .connect_timeout(Duration::from_millis(250))
+            .connect_lazy();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        Server::builder()
+            .add_service(wire::blob_storage_server::BlobStorageServer::new(
+                PublishProxy { target, fault },
+            ))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    address
 }
 
 pub(super) fn stall_client(
@@ -1025,30 +1339,14 @@ fn cross_shard_write_fences_uncommitted_publication_after_leader_loss() {
     let blocked = Arc::new(AtomicBool::new(true));
     let (intercepted, proposals) = mpsc::channel();
     let proxies = Member::ALL.map(|member| {
-        let listener = reserve("127.0.0.1");
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let blocked = blocked.clone();
-        let intercepted = intercepted.clone();
-        let target = cluster.addresses[slot(member)][0];
-        runtime.spawn(async move {
-            let target = Endpoint::from_shared(format!("http://{target}"))
-                .unwrap()
-                .connect_timeout(Duration::from_millis(250))
-                .connect_lazy();
-            let service = PublishGate {
-                target,
-                blocked,
-                intercepted,
-            };
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            Server::builder()
-                .add_service(wire::blob_storage_server::BlobStorageServer::new(service))
-                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-        address
+        publish_proxy(
+            &runtime,
+            cluster.addresses[slot(member)][0],
+            PublishFault::BlockAppend {
+                blocked: blocked.clone(),
+                intercepted: intercepted.clone(),
+            },
+        )
     });
     for member in Member::ALL {
         let mut routes = cluster.addresses;

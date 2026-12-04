@@ -1,5 +1,6 @@
 //! Local KV owners and their optional diagnostic endpoints.
 
+mod disk;
 mod router;
 mod sst;
 
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
-use crate::blobstorage::{BlobKey, JournalAppend, Member, Rejection};
+use crate::blobstorage::{BlobKey, JournalAppend, Member, Rejection, SST_BIT, SstCheckpoint};
 use crate::local_rpc;
 
 use super::{Error, Journal, LeaseCommand, Mutation, Reply, Request, State, Txn};
@@ -178,6 +179,7 @@ struct Recovery {
     epoch: u64,
     head: u64,
     snapshot: Option<u64>,
+    checkpoint: Option<SstCheckpoint>,
 }
 
 impl Storage {
@@ -274,22 +276,30 @@ impl Storage {
     }
 
     fn recovery(&self, tablet: u64) -> Result<Recovery, Error> {
-        let Response::TabletRecovery {
+        let Response::SstRecovery {
             epoch,
             last_key,
             snapshot_key,
-        } = self.request(&BlobRequest::TabletRecovery { tablet })?
+            checkpoint,
+            ..
+        } = self.request(&BlobRequest::RecoverSst { tablet })?
         else {
             return Err(Error::CorruptJournal);
         };
         let head = last_key.unwrap_or(0);
-        if last_key == Some(0) || snapshot_key.is_some_and(|key| key == 0 || key > head) {
+        if last_key == Some(0)
+            || snapshot_key.is_some_and(|key| key == 0 || key > head)
+            || checkpoint.is_some_and(|c| {
+                c.manifest < SST_BIT || c.through == 0 || c.through > head || snapshot_key.is_some()
+            })
+        {
             return Err(Error::CorruptJournal);
         }
         Ok(Recovery {
             epoch,
             head,
             snapshot: snapshot_key,
+            checkpoint,
         })
     }
 
@@ -317,6 +327,7 @@ pub(crate) struct Tablet {
     compacted_before: u64,
     reconcile: bool,
     kv: bool,
+    disk: Option<disk::Disk>,
 }
 
 impl Tablet {
@@ -325,10 +336,19 @@ impl Tablet {
     }
 
     pub(crate) fn open_kv(client: storage::Client, tablet: u64) -> Result<Self, Error> {
-        Self::open_mode(client, tablet, true)
+        Self::open_storage(client, tablet, true, true)
     }
 
     fn open_mode(client: storage::Client, tablet: u64, kv: bool) -> Result<Self, Error> {
+        Self::open_storage(client, tablet, kv, false)
+    }
+
+    fn open_storage(
+        client: storage::Client,
+        tablet: u64,
+        kv: bool,
+        disk: bool,
+    ) -> Result<Self, Error> {
         let storage = Storage::new(client);
         let expected_epoch = storage.recovery(tablet)?.epoch;
         let epoch = storage.claim(tablet, expected_epoch)?;
@@ -341,9 +361,11 @@ impl Tablet {
             compacted_before: 0,
             reconcile: false,
             kv,
+            disk: disk.then(disk::Disk::default),
         };
         if kv {
             owner.state.enable_history();
+            owner.state.journal_values = disk;
         }
         let recovery = owner.recovery()?;
         owner.sync(&recovery)?;
@@ -382,11 +404,22 @@ impl Tablet {
     }
 
     fn sync(&mut self, recovery: &Recovery) -> Result<(), Error> {
+        if let Some(checkpoint) = recovery.checkpoint {
+            if !self.kv {
+                return Err(Error::CorruptJournal);
+            }
+            if self.disk.as_ref().and_then(|disk| disk.checkpoint) != Some(checkpoint) {
+                let (state, disk) = disk::restore(self, checkpoint)?;
+                self.state = state;
+                self.disk = Some(disk);
+            }
+        }
         if let Some(snapshot) = recovery.snapshot.filter(|&key| key > self.state.last_key) {
             let bytes = self.fetch(snapshot)?;
             self.state = State::restore(self.tablet, snapshot, &bytes)?;
             if self.kv {
                 self.state.enable_history();
+                self.state.journal_values = self.disk.is_some();
             }
         }
         while self.state.last_key < recovery.head {
@@ -404,7 +437,18 @@ impl Tablet {
     }
 
     fn snapshot_due(&self, entries: u64) -> bool {
-        self.state.last_key - self.snapshot_key.unwrap_or(0) >= entries
+        let covered = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.checkpoint)
+            .map(|c| c.through)
+            .or(self.snapshot_key)
+            .unwrap_or(0);
+        self.state.last_key - covered >= entries
+            || self
+                .disk
+                .as_ref()
+                .is_some_and(|disk| disk.checkpoint.is_none() && self.snapshot_key.is_some())
     }
 
     pub(crate) fn maintenance_due(&self, entries: u64) -> bool {
@@ -424,13 +468,15 @@ impl Tablet {
 
     pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
         let recovery = self.refresh()?;
+        let mut reader = disk::Reader::new(self);
+        let read = |payload: &super::Payload| reader.read(payload);
         match request {
-            Request::Get { key } => self.state.get(&key),
+            Request::Get { key } => self.state.get(&key, read),
             Request::Range {
                 prefix,
                 after,
                 limit,
-            } => self.state.range(&prefix, after.as_deref(), limit),
+            } => self.state.range(&prefix, after.as_deref(), limit, read),
             Request::Put {
                 request_id,
                 key,
@@ -450,7 +496,7 @@ impl Tablet {
                 },
             ),
             Request::Txn { request_id, txn } => self.commit(request_id, txn),
-            Request::GetAt { key, revision } => self.state.get_at(&key, revision),
+            Request::GetAt { key, revision } => self.state.get_at(&key, revision, read),
             Request::RangeAt {
                 prefix,
                 after,
@@ -458,11 +504,11 @@ impl Tablet {
                 revision,
             } => self
                 .state
-                .range_at(&prefix, after.as_deref(), limit, revision),
+                .range_at(&prefix, after.as_deref(), limit, revision, read),
             Request::WatchPage {
                 prefix,
                 after_revision,
-            } => self.state.watch_page(&prefix, after_revision),
+            } => self.state.watch_page(&prefix, after_revision, read),
             Request::Lease {
                 route_key,
                 request_id,
@@ -476,13 +522,20 @@ impl Tablet {
                 self.commit_lease(Some(request_id), command, unix_ms()?)
             }
             Request::Snapshot => self.snapshot(),
-            Request::Compact => self.compact(recovery.snapshot.ok_or(Error::SnapshotRequired)?),
+            Request::Compact => match recovery.checkpoint {
+                Some(c) => Ok(Reply::Compacted {
+                    before: c.through + 1,
+                }),
+                None => self.compact(recovery.snapshot.ok_or(Error::SnapshotRequired)?),
+            },
             Request::Scan {
                 start,
                 exclusive,
                 end,
                 limit,
-            } => self.state.scan(&start, exclusive, end.as_deref(), limit),
+            } => self
+                .state
+                .scan(&start, exclusive, end.as_deref(), limit, read),
             Request::SnapshotShard { .. } | Request::CompactShard { .. } => {
                 Err(Error::InvalidInput)
             }
@@ -522,14 +575,14 @@ impl Tablet {
 
     /// Read from the state observed by the last successful barrier or commit.
     pub(crate) fn get_current(&self, key: &[u8]) -> Result<Option<super::Entry>, Error> {
-        match self.state.get(key)? {
+        match self.state.get(key, super::Payload::inline)? {
             Reply::Get { entry, .. } => Ok(entry),
             _ => unreachable!("state get returned a different reply"),
         }
     }
 
     pub(crate) fn first_current(&self, prefix: &[u8]) -> Result<Option<super::Entry>, Error> {
-        match self.state.range(prefix, None, 1)? {
+        match self.state.range(prefix, None, 1, super::Payload::inline)? {
             Reply::Range { entries, .. } => Ok(entries.into_iter().next()),
             _ => unreachable!("state range returned a different reply"),
         }
@@ -600,6 +653,9 @@ impl Tablet {
     }
 
     fn snapshot(&mut self) -> ResponseBody {
+        if self.disk.is_some() {
+            return disk::snapshot(self);
+        }
         let sequence = self.state.last_key.checked_add(1).ok_or(Error::Exhausted)?;
         let key = BlobKey {
             tablet: self.tablet,
