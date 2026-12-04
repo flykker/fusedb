@@ -166,7 +166,9 @@ stage commit whenever their reservation is retired.
 `Range`, `Transact`, `Snapshot`, `Compact`, and `StorageStats`. The last three
 select a shard by key. `Snapshot` flushes synchronously; `Compact` also merges
 the runs. Both return the first journal position after the checkpoint, not
-an SST blob ID. `StorageStats` returns the checkpoint position, run and row
+an SST blob ID. Large flushes or merges can outlast the 30-second client
+timeout. The shard may still publish the checkpoint after a timeout.
+`StorageStats` returns the checkpoint position, run and row
 block counts, estimated row and cache memory, and whether a flush or full
 merge is in flight. `ProfiledGet` reports the row and the lookup path
 (memtable, cache, storage, or index-only); `ProfiledTransact` reports the
