@@ -5,7 +5,7 @@ pub mod pg;
 
 use serde::{Deserialize, Serialize};
 
-pub use local::{call, serve};
+pub use local::{ServeOptions, call, serve, serve_with_options};
 
 pub const MAX_PAGE: usize = crate::kv::MAX_RANGE;
 const MAX_COLUMNS: usize = 32;
@@ -113,17 +113,57 @@ pub enum Request {
         table: String,
         key: u64,
     },
+    ProfiledGet {
+        table: String,
+        key: u64,
+    },
+    ProfiledTransact {
+        request_id: u64,
+        table: String,
+        mutations: Vec<Mutation>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Table(Table),
     Row(Option<Row>),
-    Range { rows: Vec<Row>, next: Option<u64> },
+    Range {
+        rows: Vec<Row>,
+        next: Option<u64>,
+    },
     Transaction(crate::kv::TxnResult),
-    Snapshot { key: u64 },
-    Compacted { before: u64 },
+    Snapshot {
+        key: u64,
+    },
+    Compacted {
+        before: u64,
+    },
     StorageStats(StorageStats),
+    ProfiledRow {
+        row: Option<Row>,
+        path: ReadPath,
+        maintenance: Maintenance,
+    },
+    ProfiledTransaction {
+        result: crate::kv::TxnResult,
+        maintenance: Maintenance,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ReadPath {
+    Memtable,
+    Cache,
+    Storage,
+    Index,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Maintenance {
+    Idle,
+    Flush,
+    Merge,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +174,9 @@ pub struct StorageStats {
     /// Estimated bytes of row keys, values and tombstones in memory tables.
     pub memtable_bytes: usize,
     pub flushing: bool,
+    /// Estimated heap bytes in the process-wide cache.
+    pub cache_bytes: usize,
+    pub maintenance: Maintenance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

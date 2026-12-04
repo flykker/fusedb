@@ -51,18 +51,23 @@ with a fresh journal is outside this failure model.
 ### DataShard SST checkpoints
 
 DataShard reserves the high bit of its row-table blob keys for SST blocks.
-`StageSst` checks the owner epoch and base manifest, then registers a blob
-under the command's Raft index with that bit set. Registered blobs are
-available for repair and reads by ID; they are not yet part of the shard's
-committed view. Stage keys do not advance the journal head.
+The `StageSst` RPC commits `ReserveSst` before writing bytes to VDisk. The
+reservation records the physical ID, content fingerprint, owner epoch, and
+base manifest. After two durable receipts, `StageReservedSst` consumes the
+matching reservation and registers a blob under the command's Raft index
+with the high bit set. Only registered blobs are available for repair and
+reads by ID. Stage keys do not advance the journal head.
 
 `PublishSst` checks the epoch, base manifest, and referenced block IDs. One
 commit installs the new block set and its `through` position, retires the old
 blocks absent from that set and any unused staged blocks, and retires the
 journal through that position inclusive. `RecoverSst` reads the epoch, journal
 head, checkpoint, and staged block count at one read barrier. A successful
-new `Fence` retires the previous owner's registered staged blocks without
-changing the checkpoint or journal. The same VDisk GC handles both paths.
+new `Fence` retires the previous owner's staged blocks and outstanding
+reservation without changing the checkpoint or journal. Successful publication
+also retires an unused reservation, and a new reservation can replace an
+unfinished one for the same tablet. VDisk GC tombstones retired physical IDs
+even when no local copy exists, so a late store cannot resurrect them.
 
 ## Write and recovery
 
@@ -99,8 +104,9 @@ The surviving pair can serve after electing a leader and validating metadata.
 If the only available byte copy is unreachable, there is no valid success
 response for the read. A minority partition cannot publish, fence, or prove
 absence. SST blocks staged in Raft are visible by ID as described above.
-Staged copies without
-a tracked publication or reservation require a separate collection mechanism.
+Copies written by ordinary `Put` and `PutSnapshot` that never get a committed
+publication remain outside this GC, as do SST copies orphaned by older
+binaries before reservation was introduced.
 
 ## Journal compaction and garbage collection
 
@@ -141,7 +147,8 @@ The versioned snapshot stores the applied index and term, the fixed voter
 configuration, tablet epochs and fence results, live publications, pending
 reservations, KV snapshot pointers, compaction cutoffs, and retired IDs.
 Version 2 also stores DataShard checkpoints and active and staged block IDs.
-The reader accepts version 1 snapshots for upgrades.
+Version 3 adds outstanding SST reservations. The reader accepts versions 1
+and 2 for upgrades. Upgrade all local members before enabling the new writer.
 One `raft.redb` transaction saves the snapshot and deletes entries at or below
 its index. The local checkpoint keeps the entire suffix, including any
 uncommitted entries. On restart the member loads the snapshot and replays the

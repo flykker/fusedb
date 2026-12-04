@@ -62,9 +62,14 @@ fixed snapshot. To include concurrent publications that sort before the cursor,
 start a later pass at the beginning. Repair is invoked manually and fills
 missing records; a corrupt immutable record is reported as unavailable.
 
-New writes in this driver stage from the leader, with one client operation at
-a time per member. The three processes share a host and its filesystem. This
-setup tests process failover.
+New writes in this driver stage from the leader. Each member serves client
+RPCs with a bounded pool (four workers by default; `serve ROOT MEMBER
+--rpc-workers N` accepts 1 to 16). A slow socket or replica write can occupy
+one worker without blocking the others. Raft runs in one thread and tracks
+outstanding proposals and read barriers separately. Disk operations still
+serialize per VDisk, and the peer socket has a separate single handler.
+The three processes share a host and its filesystem. This setup tests process
+failover.
 
 ## Checkpoint the Raft log
 

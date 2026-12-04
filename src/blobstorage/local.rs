@@ -39,7 +39,24 @@ pub fn serve(root: impl AsRef<Path>, member: Member) -> io::Result<()> {
 
 /// Run a member with optional automatic collection on its VDisk.
 pub fn serve_with_gc(root: impl AsRef<Path>, member: Member, automatic_gc: bool) -> io::Result<()> {
-    server::serve(private_root(root.as_ref())?, member, automatic_gc)
+    serve_with_workers(root, member, automatic_gc, DEFAULT_RPC_WORKERS)
+}
+
+pub const DEFAULT_RPC_WORKERS: usize = 4;
+
+/// Bound the number of simultaneous client RPCs per member (1 to 16).
+pub fn serve_with_workers(
+    root: impl AsRef<Path>,
+    member: Member,
+    automatic_gc: bool,
+    workers: usize,
+) -> io::Result<()> {
+    if !(1..=16).contains(&workers) {
+        return Err(crate::invalid_input(
+            "RPC worker count must be between 1 and 16",
+        ));
+    }
+    server::serve(private_root(root.as_ref())?, member, automatic_gc, workers)
 }
 
 #[derive(Debug, Serialize, Deserialize)]

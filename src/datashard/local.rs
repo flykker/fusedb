@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -12,7 +14,7 @@ use super::{
 use crate::blobstorage::local as rpc;
 use crate::kv::{
     self,
-    local::{SstTablet, Tablet, bind_locked, wait_for_client},
+    local::{BlockCache, SstOptions, SstTablet, Tablet, bind_locked, wait_for_client},
 };
 
 const CATALOG: u64 = 1 << 63;
@@ -47,6 +49,34 @@ pub fn call(root: impl AsRef<Path>, request: &Request) -> io::Result<Result<Repl
 /// Run the local catalog and row-table owners. The upper half of the tablet ID
 /// space is reserved for this service in the cluster directory.
 pub fn serve(root: impl AsRef<Path>, snapshot_entries: u64) -> io::Result<()> {
+    serve_with_options(
+        root,
+        ServeOptions {
+            snapshot_entries,
+            ..ServeOptions::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct ServeOptions {
+    pub snapshot_entries: u64,
+    pub cache_bytes: usize,
+    pub compaction_bytes_per_sec: u64,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            snapshot_entries: kv::local::DEFAULT_SNAPSHOT_ENTRIES,
+            cache_bytes: 4 * 1024 * 1024,
+            compaction_bytes_per_sec: 16 * 1024 * 1024,
+        }
+    }
+}
+
+pub fn serve_with_options(root: impl AsRef<Path>, options: ServeOptions) -> io::Result<()> {
+    let snapshot_entries = options.snapshot_entries;
     let root = rpc::private_root(root.as_ref())?;
     let (_lock, listener) = bind_locked(&socket(&root))?;
     let mut service = Service {
@@ -54,6 +84,11 @@ pub fn serve(root: impl AsRef<Path>, snapshot_entries: u64) -> io::Result<()> {
         catalog: Tablet::open(&root, CATALOG)
             .map_err(|err| io::Error::other(format!("opening row-table catalog: {err:?}")))?,
         shards: BTreeMap::new(),
+        cache: Rc::new(RefCell::new(BlockCache::new(options.cache_bytes))),
+        sst_options: SstOptions {
+            automatic: snapshot_entries != 0,
+            io_bytes_per_sec: options.compaction_bytes_per_sec,
+        },
     };
     let mut maintenance = Instant::now();
     loop {
@@ -91,6 +126,8 @@ struct Service<'a> {
     root: &'a Path,
     catalog: Tablet<'a>,
     shards: BTreeMap<u64, (ShardSchema, SstTablet<'a>)>,
+    cache: Rc<RefCell<BlockCache>>,
+    sst_options: SstOptions,
 }
 
 impl<'a> Service<'a> {
@@ -113,6 +150,18 @@ impl<'a> Service<'a> {
                 let row = entry.map(|entry| decode_row(&table, &entry)).transpose()?;
                 Ok(Reply::Row(row))
             }
+            Request::ProfiledGet { table, key } => {
+                let table = self.table(&table)?;
+                let shard = self.shard(&table, table.partition(key))?;
+                let maintenance = shard.maintenance_kind();
+                let (entry, path) = shard.profiled_get(&row_key(key))?;
+                let row = entry.map(|entry| decode_row(&table, &entry)).transpose()?;
+                Ok(Reply::ProfiledRow {
+                    row,
+                    path,
+                    maintenance,
+                })
+            }
             Request::Range {
                 table,
                 start,
@@ -128,7 +177,15 @@ impl<'a> Service<'a> {
                 mutations,
             } => {
                 let table = self.table(&table)?;
-                self.transact(request_id, &table, mutations)
+                self.transact(request_id, &table, mutations, false)
+            }
+            Request::ProfiledTransact {
+                request_id,
+                table,
+                mutations,
+            } => {
+                let table = self.table(&table)?;
+                self.transact(request_id, &table, mutations, true)
             }
             Request::Snapshot { table, key } => {
                 let table = self.table(&table)?;
@@ -152,14 +209,18 @@ impl<'a> Service<'a> {
             }
             Request::StorageStats { table, key } => {
                 let table = self.table(&table)?;
+                let shard = self.shard(&table, table.partition(key))?;
                 let (checkpoint_through, runs, row_blocks, memtable_bytes, flushing) =
-                    self.shard(&table, table.partition(key))?.stats();
+                    shard.stats();
+                let maintenance = shard.maintenance_kind();
                 Ok(Reply::StorageStats(StorageStats {
                     checkpoint_through,
                     runs,
                     row_blocks,
                     memtable_bytes,
                     flushing,
+                    maintenance,
+                    cache_bytes: self.cache.borrow().bytes(),
                 }))
             }
         }
@@ -267,7 +328,8 @@ impl<'a> Service<'a> {
         let (schema, tablet) = match self.shards.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut tablet = SstTablet::open(self.root, id)?;
+                let mut tablet =
+                    SstTablet::open(self.root, id, Rc::clone(&self.cache), self.sst_options)?;
                 let (revision, stored) = read(tablet.handle(kv::Request::Get {
                     key: SHARD_SCHEMA.to_vec(),
                 }))?;
@@ -304,6 +366,7 @@ impl<'a> Service<'a> {
         id: u64,
         table: &Table,
         mutations: Vec<Mutation>,
+        profiled: bool,
     ) -> Result<Reply, Error> {
         if id == 0 || !(1..=MAX_MUTATIONS).contains(&mutations.len()) {
             return Err(Error::InvalidInput);
@@ -345,6 +408,7 @@ impl<'a> Service<'a> {
             });
         }
         let tablet = self.shard(table, partition.ok_or(Error::InvalidInput)?)?;
+        let maintenance = tablet.maintenance_kind();
         let result = write(tablet.handle(kv::Request::Txn {
             request_id: id,
             txn,
@@ -352,7 +416,14 @@ impl<'a> Service<'a> {
         if !result.succeeded {
             return Err(Error::DuplicateKey);
         }
-        Ok(Reply::Transaction(result))
+        Ok(if profiled {
+            Reply::ProfiledTransaction {
+                result,
+                maintenance,
+            }
+        } else {
+            Reply::Transaction(result)
+        })
     }
 
     fn range(

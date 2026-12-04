@@ -8,7 +8,7 @@ use fusedb::blobstorage::{BlobKey, Member};
 
 const USAGE: &str = "usage: fusedb-local <init|serve|status|raft-checkpoint|head|fence|put|get|repair|gc> ROOT ...\n\
     init ROOT\n\
-    serve ROOT MEMBER [--no-auto-gc]\n\
+    serve ROOT MEMBER [--no-auto-gc] [--rpc-workers N]\n\
     status|raft-checkpoint ROOT MEMBER\n\
     head ROOT MEMBER TABLET\n\
     fence ROOT MEMBER TABLET EXPECTED_EPOCH REQUEST_ID\n\
@@ -41,9 +41,23 @@ fn run() -> io::Result<()> {
     };
     let member = parse_member(id)?;
     let request = match (command.as_str(), args) {
-        ("serve", []) => return local::serve(root, member),
-        ("serve", [flag]) if flag == "--no-auto-gc" => {
-            return local::serve_with_gc(root, member, false);
+        ("serve", mut options) => {
+            let mut automatic_gc = true;
+            let mut workers = local::DEFAULT_RPC_WORKERS;
+            while !options.is_empty() {
+                options = match options {
+                    [flag, rest @ ..] if flag == "--no-auto-gc" => {
+                        automatic_gc = false;
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--rpc-workers" => {
+                        workers = count.parse().map_err(|_| input(USAGE))?;
+                        rest
+                    }
+                    _ => return Err(input(USAGE)),
+                };
+            }
+            return local::serve_with_workers(root, member, automatic_gc, workers);
         }
         ("status", []) => Request::Status,
         ("raft-checkpoint", []) => Request::CheckpointRaft,

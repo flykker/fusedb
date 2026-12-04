@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -25,6 +26,8 @@ const IDLE: Duration = Duration::from_millis(5);
 const RAFT_TIMEOUT: Duration = Duration::from_millis(250);
 const OP_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_QUEUE: usize = 32;
+const WRITE_LOCKS: usize = 64;
+type WriteLocks = [Mutex<()>; WRITE_LOCKS];
 
 enum Event {
     Raft(Box<Message>),
@@ -98,11 +101,17 @@ enum Wait {
     },
 }
 
-pub(super) fn serve(root: PathBuf, member: Member, automatic_gc: bool) -> io::Result<()> {
+pub(super) fn serve(
+    root: PathBuf,
+    member: Member,
+    automatic_gc: bool,
+    workers: usize,
+) -> io::Result<()> {
     let member_path = root.join(format!("member-{}", member.raft_id()));
     // Take the VDisk lock before replacing stale sockets after a crash.
     let (node, disk) = Node::open_local(&member_path, member)?;
-    let disks = std::sync::Mutex::new(disk);
+    let disks = Mutex::new(disk);
+    let write_locks: WriteLocks = std::array::from_fn(|_| Mutex::new(()));
     let raft_listener = bind(&socket(&root, 'r', member))?;
     let peer_listener = bind(&socket(&root, 'p', member))?;
     let client_listener = bind(&socket(&root, 'c', member))?;
@@ -166,18 +175,24 @@ pub(super) fn serve(root: PathBuf, member: Member, automatic_gc: bool) -> io::Re
                 client::serve_peer(disk, stream)
             });
         });
-        scope.spawn(move || {
-            let client = client::Client {
-                root,
-                member,
-                disk,
-                events,
-            };
-            listen(&client_listener, shutdown, CLIENT_TIMEOUT, |stream| {
-                let request = receive(stream)?;
-                send(stream, &client.handle(request))
+        for _ in 0..workers {
+            let listener = &client_listener;
+            let write_locks = &write_locks;
+            let events = events.clone();
+            scope.spawn(move || {
+                let client = client::Client {
+                    root,
+                    member,
+                    disk,
+                    events,
+                    write_locks,
+                };
+                listen(listener, shutdown, CLIENT_TIMEOUT, |stream| {
+                    let request = receive(stream)?;
+                    send(stream, &client.handle(request))
+                });
             });
-        });
+        }
 
         let mut collection = automatic_gc.then(|| {
             let (jobs, pages) = mpsc::sync_channel(1);
@@ -185,7 +200,7 @@ pub(super) fn serve(root: PathBuf, member: Member, automatic_gc: bool) -> io::Re
             scope.spawn(move || gc::worker(disk, pages, results));
             gc::Scheduler::new(jobs, completed)
         });
-        let result = run_raft(node, inbox, &outbound, collection.as_mut());
+        let result = run_raft(node, inbox, &outbound, collection.as_mut(), workers);
         drop(collection);
         shutdown.store(true, Ordering::Relaxed);
         drop(outbound);
@@ -227,24 +242,28 @@ fn run_raft(
     inbox: Receiver<Event>,
     outbound: &[(Member, SyncSender<Outbound>)],
     mut collection: Option<&mut gc::Scheduler>,
+    workers: usize,
 ) -> io::Result<()> {
     let mut next_tick = Instant::now() + TICK;
     let mut read_id = 0_u64;
-    let mut pending: Option<Pending> = None;
+    let mut pending: Vec<Pending> = Vec::with_capacity(workers);
     loop {
         let now = Instant::now();
         if now >= next_tick {
             node.raft.tick();
             next_tick = now + TICK;
         }
-        if pending.as_ref().is_some_and(|p| now >= p.deadline) {
-            let p = pending.take().unwrap();
+        pending.retain(|p| {
+            if now < p.deadline {
+                return true;
+            }
             let error = match p.wait {
                 Wait::Apply { .. } => Response::OutcomeUnknown,
                 Wait::Read { .. } => Response::Unavailable,
             };
             let _ = p.response.send(Err(error));
-        }
+            false
+        });
         while node.raft.has_ready() {
             let output = node.ready()?;
             for message in output.messages {
@@ -259,87 +278,94 @@ fn run_raft(
                     }
                 }
             }
-            let Some(request) = pending.as_mut() else {
-                continue;
-            };
-            let answer = match &mut request.wait {
-                Wait::Apply { term, index } => {
-                    output.applied.into_iter().find_map(|(t, i, reply)| {
-                        (t == *term && i == *index).then_some(Answer::Applied(reply))
-                    })
-                }
-                Wait::Read {
-                    context,
-                    index,
-                    query,
-                    ..
-                } => {
-                    if let Some(read) = output
-                        .reads
-                        .iter()
-                        .find(|read| read.request_ctx == *context)
-                    {
-                        *index = Some(read.index);
+            pending.retain_mut(|request| {
+                let answer = match &mut request.wait {
+                    Wait::Apply { term, index } => {
+                        output.applied.iter().copied().find_map(|(t, i, reply)| {
+                            (t == *term && i == *index).then_some(Answer::Applied(reply))
+                        })
                     }
-                    index.filter(|&i| node.applied() >= i).map(|_| match query {
-                        Query::Key(key) => Answer::Lookup(node.metadata.get(*key)),
-                        Query::PrepareExisting(key) if node.metadata.is_compacted(*key) => {
-                            Answer::Applied(Reply::Rejected(Rejection::Compacted))
+                    Wait::Read {
+                        context,
+                        index,
+                        query,
+                        ..
+                    } => {
+                        if let Some(read) = output
+                            .reads
+                            .iter()
+                            .find(|read| read.request_ctx == *context)
+                        {
+                            *index = Some(read.index);
                         }
-                        Query::PrepareExisting(key) => Answer::Lookup(node.metadata.get(*key)),
-                        Query::Repair(after) => Answer::Page(
-                            node.metadata
-                                .publications_after(*after)
-                                .take(client::REPAIR_PAGE + 1)
-                                .collect(),
-                        ),
-                        Query::Garbage(after) => Answer::Garbage(
-                            node.metadata
-                                .retired_after(*after)
-                                .take(client::GC_PAGE + 1)
-                                .collect(),
-                        ),
-                        Query::TabletHead(tablet) => {
-                            let (epoch, last_key) = node.metadata.tablet_head(*tablet);
-                            let snapshot_key = node.metadata.snapshot_key(*tablet);
-                            Answer::TabletHead {
-                                epoch,
-                                last_key,
-                                snapshot_key,
-                                checkpoint: node.metadata.sst_checkpoint(*tablet),
-                                staged_blocks: node.metadata.sst_staged_count(*tablet),
+                        index.filter(|&i| node.applied() >= i).map(|_| match query {
+                            Query::Key(key) => Answer::Lookup(node.metadata.get(*key)),
+                            Query::PrepareExisting(key) if node.metadata.is_compacted(*key) => {
+                                Answer::Applied(Reply::Rejected(Rejection::Compacted))
                             }
-                        }
-                    })
+                            Query::PrepareExisting(key) => Answer::Lookup(node.metadata.get(*key)),
+                            Query::Repair(after) => Answer::Page(
+                                node.metadata
+                                    .publications_after(*after)
+                                    .take(client::REPAIR_PAGE + 1)
+                                    .collect(),
+                            ),
+                            Query::Garbage(after) => Answer::Garbage(
+                                node.metadata
+                                    .retired_after(*after)
+                                    .take(client::GC_PAGE + 1)
+                                    .collect(),
+                            ),
+                            Query::TabletHead(tablet) => {
+                                let (epoch, last_key) = node.metadata.tablet_head(*tablet);
+                                let snapshot_key = node.metadata.snapshot_key(*tablet);
+                                Answer::TabletHead {
+                                    epoch,
+                                    last_key,
+                                    snapshot_key,
+                                    checkpoint: node.metadata.sst_checkpoint(*tablet),
+                                    staged_blocks: node.metadata.sst_staged_count(*tablet),
+                                }
+                            }
+                        })
+                    }
+                };
+                if let Some(answer) = answer {
+                    let _ = request.response.send(Ok(answer));
+                    false
+                } else {
+                    true
                 }
-            };
-            if let Some(answer) = answer {
-                let _ = pending.take().unwrap().response.send(Ok(answer));
-            }
+            });
         }
         node.maybe_checkpoint()?;
         if let Some(collection) = &mut collection {
             collection.poll(&node.metadata, Instant::now());
         }
-        if let Some(request) = pending.as_mut()
-            && let Wait::Read {
+        let mut submitted_reads = false;
+        pending.retain_mut(|request| {
+            let Wait::Read {
                 context, submitted, ..
             } = &mut request.wait
-        {
+            else {
+                return true;
+            };
             if node.raft.raft.state != StateRole::Leader {
                 let leader = Member::from_id(node.raft.raft.leader_id);
-                let _ = pending
-                    .take()
-                    .unwrap()
-                    .response
-                    .send(Err(Response::NotLeader { leader }));
-            } else if !*submitted && node.raft.raft.commit_to_current_term() {
+                let _ = request.response.send(Err(Response::NotLeader { leader }));
+                return false;
+            }
+            if !*submitted && node.raft.raft.commit_to_current_term() {
                 // raft-rs drops ReadIndex requests before the leader's first
                 // current-term commit. Keep the request pending until then.
                 node.raft.read_index(context.to_vec());
                 *submitted = true;
-                continue;
+                submitted_reads = true;
             }
+            true
+        });
+        if submitted_reads {
+            continue;
         }
         match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(Event::Raft(message)) => {
@@ -355,8 +381,8 @@ fn run_raft(
             }
             Ok(Event::Client(operation, response)) => {
                 if let Some(wait) = start(&mut node, &mut read_id, operation, &response)? {
-                    debug_assert!(pending.is_none()); // one client request at a time
-                    pending = Some(Pending {
+                    debug_assert!(pending.len() < workers);
+                    pending.push(Pending {
                         deadline: Instant::now() + OP_TIMEOUT,
                         response,
                         wait,

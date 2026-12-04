@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::super::{Request, Response, exchange, receive, send, socket};
-use super::{Answer, Event, Operation, Query};
+use super::{Answer, Event, Operation, Query, WRITE_LOCKS, WriteLocks};
 use crate::blobstorage::{
     Blob, BlobKey, Command, Content, MAX_SST_BLOCKS, Member, Rejection, Reply, SST_BIT,
     StageReceipt, StagedPut,
@@ -41,6 +41,7 @@ pub(super) struct Client<'a> {
     pub member: Member,
     pub disk: &'a Mutex<VDisk>,
     pub events: SyncSender<Event>,
+    pub write_locks: &'a WriteLocks,
 }
 
 pub(super) fn serve_peer(disk: &Mutex<VDisk>, stream: &mut UnixStream) -> io::Result<()> {
@@ -118,14 +119,40 @@ impl Client<'_> {
                 bytes,
             } => {
                 let key = BlobKey { tablet, key: 0 };
-                if tablet <= SST_BIT {
+                if tablet <= SST_BIT
+                    || bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64
+                {
                     return Err(Response::InvalidInput);
                 }
+                // The reservation has one slot per tablet. Keep local stages
+                // for the same tablet from replacing each other's slot.
+                let _stage = self
+                    .write_lock(BlobKey {
+                        tablet,
+                        key: SST_BIT,
+                    })
+                    .lock()
+                    .unwrap();
                 let Answer::Id(id) = self.ask(Operation::AllocateId)? else {
                     unreachable!()
                 };
-                let (write, receipts) = self.stage(key, epoch, bytes, id)?;
-                self.propose(Command::StageSst {
+                let blob = Blob {
+                    physical_id: id,
+                    content: Content::of(&bytes),
+                };
+                let write = StagedPut { key, epoch, blob };
+                match self.ask(Operation::Propose(Box::new(Command::ReserveSst {
+                    base,
+                    write,
+                })))? {
+                    Answer::Applied(Reply::Reserved(reserved)) if reserved == blob => (),
+                    Answer::Applied(Reply::Rejected(rejection)) => {
+                        return Err(Response::Rejected(rejection));
+                    }
+                    _ => return Err(Response::OutcomeUnknown),
+                }
+                let (write, receipts) = self.replicate(key, epoch, &bytes, blob)?;
+                self.propose(Command::StageReservedSst {
                     base,
                     write,
                     receipts,
@@ -242,6 +269,8 @@ impl Client<'_> {
         {
             return Err(Response::InvalidInput);
         }
+        // Avoid allocating two physical IDs for concurrent retries of one key.
+        let _write = self.write_lock(key).lock().unwrap();
         let content = Content::of(&bytes);
         let prepare = Operation::PreparePut { key, snapshot };
         let physical_id = match self.ask(prepare)? {
@@ -272,25 +301,9 @@ impl Client<'_> {
         self.propose(command)
     }
 
-    fn stage(
-        &self,
-        key: BlobKey,
-        epoch: u64,
-        bytes: Vec<u8>,
-        physical_id: u64,
-    ) -> Result<(StagedPut, [StageReceipt; 2]), Response> {
-        if bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64 {
-            return Err(Response::InvalidInput);
-        }
-        self.replicate(
-            key,
-            epoch,
-            &bytes,
-            Blob {
-                physical_id,
-                content: Content::of(&bytes),
-            },
-        )
+    fn write_lock(&self, key: BlobKey) -> &Mutex<()> {
+        let hash = key.tablet ^ key.key ^ (key.key >> 32);
+        &self.write_locks[hash as usize % WRITE_LOCKS]
     }
 
     fn replicate(

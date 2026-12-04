@@ -1,8 +1,11 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -10,6 +13,7 @@ use super::{
     BlobRequest, Error, Journal, Reply, Request, Response, ResponseBody, State, Storage, Txn,
 };
 use crate::blobstorage::{BlobKey, Content, MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
+use crate::datashard::{Maintenance, ReadPath};
 use crate::kv::{
     Entry, MAX_KEY, MAX_OPS, MAX_RANGE, MAX_VALUE, Mutation, TxnResult, Value, evaluate, valid_key,
 };
@@ -19,11 +23,88 @@ const ROWS_PER_BLOCK: usize = 512;
 const REQUESTS_PER_BLOCK: usize = 4096;
 const FLUSH_BYTES: usize = 16 * 1024 * 1024;
 const MERGE_RUNS: usize = 4;
+const WRITE_WATERMARK: usize = 64 * 1024 * 1024;
 
 type Rows = BTreeMap<Vec<u8>, Option<Value>>;
 type RequestRecord = (Content, TxnResult);
 type Requests = BTreeMap<u64, RequestRecord>;
 type RowRecord = (Vec<u8>, Option<Value>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct SstOptions {
+    pub automatic: bool,
+    pub io_bytes_per_sec: u64,
+}
+
+pub(crate) struct BlockCache {
+    limit: usize,
+    bytes: usize,
+    clock: u64,
+    entries: BTreeMap<u64, CachedBlock>,
+    lru: BTreeMap<u64, u64>,
+}
+
+struct CachedBlock {
+    rows: Rc<Vec<RowRecord>>,
+    bytes: usize,
+    last_use: u64,
+}
+
+impl BlockCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: 0,
+            clock: 0,
+            entries: BTreeMap::new(),
+            lru: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    // Block keys contain the group-wide Raft index, so they cannot alias
+    // between tablets or be reused on a later manifest.
+    fn get(&mut self, id: u64) -> Option<Rc<Vec<RowRecord>>> {
+        let entry = self.entries.get_mut(&id)?;
+        self.lru.remove(&entry.last_use);
+        self.clock += 1;
+        entry.last_use = self.clock;
+        self.lru.insert(self.clock, id);
+        Some(Rc::clone(&entry.rows))
+    }
+
+    fn insert(&mut self, id: u64, rows: &Rc<Vec<RowRecord>>) {
+        let bytes = 256
+            + rows.capacity() * std::mem::size_of::<RowRecord>()
+            + rows
+                .iter()
+                .map(|(key, value)| {
+                    key.capacity() + value.as_ref().map_or(0, |v| v.bytes.capacity())
+                })
+                .sum::<usize>();
+        if bytes > self.limit {
+            return;
+        }
+        while self.bytes + bytes > self.limit {
+            let (_, id) = self.lru.pop_first().expect("cache has bytes to evict");
+            self.bytes -= self.entries.remove(&id).expect("indexed block").bytes;
+        }
+        self.clock += 1;
+        self.lru.insert(self.clock, id);
+        self.entries.insert(
+            id,
+            CachedBlock {
+                rows: Rc::clone(rows),
+                bytes,
+                last_use: self.clock,
+            },
+        );
+        self.bytes += bytes;
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Block {
@@ -86,6 +167,7 @@ impl Mem {
 struct Flush {
     frozen: Arc<Mem>,
     work: Work,
+    merge: bool,
 }
 
 enum Work {
@@ -112,10 +194,17 @@ pub(crate) struct SstTablet<'a> {
     active: Mem,
     flush: Option<Flush>,
     requests: Requests,
+    cache: Rc<RefCell<BlockCache>>,
+    options: SstOptions,
 }
 
 impl<'a> SstTablet<'a> {
-    pub(crate) fn open(root: &'a Path, tablet: u64) -> Result<Self, Error> {
+    pub(crate) fn open(
+        root: &'a Path,
+        tablet: u64,
+        cache: Rc<RefCell<BlockCache>>,
+        options: SstOptions,
+    ) -> Result<Self, Error> {
         let storage = Storage::new(root);
         let epoch = storage.claim(tablet, recover(&storage, tablet)?.epoch)?;
         let mut owner = Self {
@@ -130,6 +219,8 @@ impl<'a> SstTablet<'a> {
             active: Mem::default(),
             flush: None,
             requests: Requests::new(),
+            cache,
+            options,
         };
         owner.sync()?;
         Ok(owner)
@@ -227,7 +318,7 @@ impl<'a> SstTablet<'a> {
         match request {
             Request::Get { key } if valid_key(&key) => Ok(Reply::Get {
                 revision: self.revision,
-                entry: self.lookup(&key)?.map(|value| value.entry(&key)),
+                entry: self.lookup(&key, |value| value.map(|v| v.entry(&key)))?.0,
             }),
             Request::Scan {
                 start,
@@ -253,27 +344,62 @@ impl<'a> SstTablet<'a> {
         }
     }
 
-    fn lookup(&self, key: &[u8]) -> Result<Option<Value>, Error> {
+    pub(crate) fn profiled_get(&mut self, key: &[u8]) -> Result<(Option<Entry>, ReadPath), Error> {
+        self.sync()?;
+        self.lookup(key, |value| value.map(|v| v.entry(key)))
+    }
+
+    pub(crate) fn maintenance_kind(&self) -> Maintenance {
+        match &self.flush {
+            None => Maintenance::Idle,
+            Some(flush) if flush.merge => Maintenance::Merge,
+            Some(_) => Maintenance::Flush,
+        }
+    }
+
+    fn lookup<T>(
+        &self,
+        key: &[u8],
+        result: impl FnOnce(Option<&Value>) -> T,
+    ) -> Result<(T, ReadPath), Error> {
         if let Some(value) = self
             .active
             .rows
             .get(key)
             .or_else(|| self.flush.as_ref()?.frozen.rows.get(key))
         {
-            return Ok(value.clone());
+            return Ok((result(value.as_ref()), ReadPath::Memtable));
         }
+        let mut path = ReadPath::Index;
         for run in self.index.runs.iter().rev() {
             let block = run.partition_point(|block| block.last.as_slice() < key);
             if let Some(block) = run.get(block).filter(|block| block.first.as_slice() <= key) {
-                let mut records = read_block(&self.storage, self.tablet, block, self.revision)?;
+                let cached = self.cache.borrow_mut().get(block.id);
+                let records = if let Some(rows) = cached {
+                    if path == ReadPath::Index {
+                        path = ReadPath::Cache;
+                    }
+                    rows
+                } else {
+                    path = ReadPath::Storage;
+                    let rows = Rc::new(read_block(
+                        &self.storage,
+                        self.tablet,
+                        block,
+                        self.revision,
+                        None,
+                    )?);
+                    self.cache.borrow_mut().insert(block.id, &rows);
+                    rows
+                };
                 if let Ok(i) =
                     records.binary_search_by(|(candidate, _)| candidate.as_slice().cmp(key))
                 {
-                    return Ok(records.swap_remove(i).1);
+                    return Ok((result(records[i].1.as_ref()), path));
                 }
             }
         }
-        Ok(None)
+        Ok((result(None), path))
     }
 
     fn scan(
@@ -297,7 +423,7 @@ impl<'a> SstTablet<'a> {
         };
         let mut sources = self
             .index
-            .sources(&self.storage, self.tablet, self.revision, spec);
+            .sources(&self.storage, self.tablet, self.revision, spec, None);
         if let Some(flush) = &self.flush {
             sources.push(Source::mem(&flush.frozen, spec));
         }
@@ -327,7 +453,9 @@ impl<'a> SstTablet<'a> {
 
     fn evaluate(&self, txn: &Txn) -> Result<TxnResult, Error> {
         evaluate(self.revision, txn, |key| {
-            Ok(self.lookup(key)?.map_or(0, |value| value.mod_revision))
+            Ok(self
+                .lookup(key, |value| value.map_or(0, |v| v.mod_revision))?
+                .0)
         })
     }
 
@@ -347,6 +475,13 @@ impl<'a> SstTablet<'a> {
             .filter(|key| *key < SST_BIT)
             .ok_or(Error::Exhausted)?;
         let result = self.evaluate(&txn)?;
+        if self.options.automatic
+            && self.memtable_bytes() >= WRITE_WATERMARK
+            && !txn.branch(result.succeeded).is_empty()
+        {
+            // No journal RPC has been sent; the same request ID can retry.
+            return Err(Error::Overloaded);
+        }
         let journal = Journal::V1 {
             request_id,
             txn,
@@ -421,7 +556,10 @@ impl<'a> SstTablet<'a> {
             self.finish(false)
         } else {
             self.sync()?;
-            self.start(self.index.runs.len() >= MERGE_RUNS - 1)
+            self.start(
+                self.index.runs.len() >= MERGE_RUNS - 1,
+                self.options.io_bytes_per_sec,
+            )
         }
     }
 
@@ -430,21 +568,25 @@ impl<'a> SstTablet<'a> {
             self.covered(),
             self.index.runs.len(),
             self.index.runs.iter().map(Vec::len).sum(),
-            self.active.bytes + self.flush.as_ref().map_or(0, |flush| flush.frozen.bytes),
+            self.memtable_bytes(),
             self.busy(),
         )
+    }
+
+    fn memtable_bytes(&self) -> usize {
+        self.active.bytes + self.flush.as_ref().map_or(0, |flush| flush.frozen.bytes)
     }
 
     fn flush_now(&mut self, merge: bool) -> Result<(), Error> {
         self.finish(true)?;
         if self.last_key > self.covered() || merge && self.index.runs.len() > 1 {
-            self.start(merge || self.index.runs.len() >= MERGE_RUNS - 1)?;
+            self.start(merge || self.index.runs.len() >= MERGE_RUNS - 1, 0)?;
             self.finish(true)?;
         }
         Ok(())
     }
 
-    fn start(&mut self, merge: bool) -> Result<(), Error> {
+    fn start(&mut self, merge: bool, io_bytes_per_sec: u64) -> Result<(), Error> {
         debug_assert!(self.flush.is_none());
         let root = self.root.to_path_buf();
         let (tablet, epoch) = (self.tablet, self.epoch);
@@ -465,6 +607,7 @@ impl<'a> SstTablet<'a> {
                     tablet,
                     epoch,
                     base,
+                    budget: (io_bytes_per_sec != 0).then(|| IoBudget::new(io_bytes_per_sec)),
                 };
                 let result = writer.prepare(index, through, revision, &input, merge);
                 drop(input);
@@ -477,6 +620,7 @@ impl<'a> SstTablet<'a> {
         self.flush = Some(Flush {
             frozen,
             work: Work::Running(receive),
+            merge,
         });
         Ok(())
     }
@@ -638,6 +782,7 @@ impl Index {
         tablet: u64,
         revision: u64,
         scan: Scan<'a>,
+        budget: Option<&'a IoBudget>,
     ) -> Vec<Source<'a>> {
         self.runs
             .iter()
@@ -650,6 +795,7 @@ impl Index {
                     tablet,
                     revision,
                     scan,
+                    budget,
                 }
             })
             .collect()
@@ -661,8 +807,16 @@ fn read_block(
     tablet: u64,
     block: &Block,
     revision: u64,
+    budget: Option<&IoBudget>,
 ) -> Result<Vec<RowRecord>, Error> {
-    let RowBlock::V1(rows) = decode(&fetch(storage, tablet, block.id)?)?;
+    if let Some(budget) = budget {
+        budget.wait();
+    }
+    let bytes = fetch(storage, tablet, block.id)?;
+    if let Some(budget) = budget {
+        budget.consume(bytes.len());
+    }
+    let RowBlock::V1(rows) = decode(&bytes)?;
     if rows.len() > ROWS_PER_BLOCK
         || rows.first().map(|(key, _)| key) != Some(&block.first)
         || rows.last().map(|(key, _)| key) != Some(&block.last)
@@ -701,6 +855,7 @@ enum Source<'a> {
         tablet: u64,
         revision: u64,
         scan: Scan<'a>,
+        budget: Option<&'a IoBudget>,
     },
 }
 
@@ -728,6 +883,7 @@ impl<'a> Source<'a> {
                 tablet,
                 revision,
                 scan,
+                budget,
             } => {
                 while rows.peek().is_none() {
                     let Some(block) = blocks
@@ -736,7 +892,7 @@ impl<'a> Source<'a> {
                     else {
                         return Ok(None);
                     };
-                    *rows = read_block(storage, *tablet, block, *revision)?
+                    *rows = read_block(storage, *tablet, block, *revision, *budget)?
                         .into_iter()
                         .peekable();
                     while rows.peek().is_some_and(|(key, _)| scan.before(key)) {
@@ -788,6 +944,37 @@ struct Writer<'a> {
     tablet: u64,
     epoch: u64,
     base: Option<u64>,
+    budget: Option<IoBudget>,
+}
+
+struct IoBudget {
+    bytes_per_sec: u64,
+    next: std::cell::Cell<Instant>,
+}
+
+impl IoBudget {
+    fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            bytes_per_sec,
+            next: std::cell::Cell::new(Instant::now()),
+        }
+    }
+
+    fn consume(&self, bytes: usize) {
+        let now = Instant::now();
+        let start = self.next.get().max(now);
+        let interval =
+            Duration::from_nanos(((bytes as u64) * 1_000_000_000).div_ceil(self.bytes_per_sec));
+        self.next.set(start + interval);
+        thread::sleep(start - now);
+    }
+
+    fn wait(&self) {
+        let delay = self.next.get().saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
 }
 
 impl Writer<'_> {
@@ -795,6 +982,9 @@ impl Writer<'_> {
         let bytes = postcard::to_allocvec(block).map_err(|_| Error::SnapshotTooLarge)?;
         if bytes.len() as u64 > crate::DEFAULT_SEGMENT_BYTES - crate::HEADER_SIZE as u64 {
             return Err(Error::SnapshotTooLarge);
+        }
+        if let Some(budget) = &self.budget {
+            budget.consume(bytes.len());
         }
         match self.storage.request(&BlobRequest::StageSst {
             tablet: self.tablet,
@@ -821,7 +1011,13 @@ impl Writer<'_> {
             end: None,
         };
         let mut sources = if merge {
-            index.sources(&self.storage, self.tablet, revision, scan)
+            index.sources(
+                &self.storage,
+                self.tablet,
+                revision,
+                scan,
+                self.budget.as_ref(),
+            )
         } else {
             Vec::new()
         };

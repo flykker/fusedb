@@ -17,7 +17,7 @@ use crate::blobstorage::{BlobKey, Member, Rejection};
 use super::{Error, Journal, Mutation, Reply, Request, State, Txn};
 
 pub use router::{Split, serve_router};
-pub(crate) use sst::SstTablet;
+pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
@@ -224,9 +224,11 @@ impl Storage<'_> {
                             Err(Error::StaleEpoch { current })
                         }
                         Response::Rejected(Rejection::EpochExhausted) => Err(Error::Exhausted),
-                        Response::Rejected(Rejection::InvalidSnapshot | Rejection::Compacted) => {
-                            Err(Error::OutcomeUnknown)
-                        }
+                        Response::Rejected(
+                            Rejection::InvalidSnapshot
+                            | Rejection::Compacted
+                            | Rejection::UnknownReservation,
+                        ) => Err(Error::OutcomeUnknown),
                         // A prior attempt at this journal position may have
                         // committed after our barrier. Reconcile on the next call.
                         Response::Rejected(Rejection::Conflict)

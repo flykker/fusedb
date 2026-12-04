@@ -247,6 +247,34 @@ fn separate_processes_elect_recover_and_repair_after_a_leader_crash() {
     );
 }
 
+#[test]
+fn blobstorage_serves_other_clients_while_one_socket_is_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let mut stalled =
+        UnixStream::connect(cluster.root.join(format!("c{}.sock", id(leader)))).unwrap();
+    stalled.write_all(&[0]).unwrap(); // Incomplete frame header.
+    let before = Instant::now();
+    assert_eq!(cluster.fence(leader, 0), Response::Fenced(1));
+    assert!(before.elapsed() < Duration::from_secs(12));
+    drop(stalled);
+    thread::scope(|scope| {
+        for key in 1_u64..=12 {
+            let cluster = &cluster;
+            scope.spawn(move || {
+                let bytes = key.to_le_bytes();
+                let first = stored(cluster.put(leader, key, 1, &bytes));
+                assert_eq!(stored(cluster.put(leader, key, 1, &bytes)), first);
+                assert_eq!(
+                    cluster.get(leader, key),
+                    Response::Data(Some(bytes.to_vec()))
+                );
+            });
+        }
+    });
+}
+
 struct KvProcess(Child);
 
 impl KvProcess {
@@ -495,6 +523,83 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
         Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
     ));
     assert_eq!(call(get(2)), Ok(ds::Reply::Row(None)));
+}
+
+#[test]
+fn datashard_sst_cache_preserves_the_owner_read_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let root = &cluster.root;
+    let _owner = KvProcess(
+        Command::new(env!("CARGO_BIN_EXE_fusedb-datashard"))
+            .arg("serve")
+            .arg(root)
+            .args(["0", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    let name = || "cached".to_string();
+    let create = ds::Request::Create {
+        request_id: 1,
+        table: name(),
+        definition: TableDef {
+            columns: vec![ColumnDef {
+                name: "id".into(),
+                ty: Type::Uint64,
+                nullable: false,
+            }],
+            primary_key: "id".into(),
+            splits: vec![],
+        },
+    };
+    let ds::Reply::Table(table) =
+        eventually(|| ds::call(root, &create).ok(), "owner unavailable").unwrap()
+    else {
+        panic!("table was not created");
+    };
+    let row = || vec![Value::Uint64(1)];
+    let call = |request| ds::call(root, &request).unwrap();
+    call(ds::Request::Transact {
+        request_id: 1,
+        table: name(),
+        mutations: vec![RowMutation::Insert(row())],
+    })
+    .unwrap();
+    let get = || ds::Request::ProfiledGet {
+        table: name(),
+        key: 1,
+    };
+    let expected = |path| {
+        Ok(ds::Reply::ProfiledRow {
+            row: Some(row()),
+            path,
+            maintenance: ds::Maintenance::Idle,
+        })
+    };
+    assert_eq!(call(get()), expected(ds::ReadPath::Memtable));
+    call(ds::Request::Snapshot {
+        table: name(),
+        key: 1,
+    })
+    .unwrap();
+    assert_eq!(call(get()), expected(ds::ReadPath::Storage));
+    assert_eq!(call(get()), expected(ds::ReadPath::Cache));
+    assert_eq!(
+        cluster.call(
+            leader,
+            Request::Fence {
+                tablet: table.partitions[0].tablet,
+                expected_epoch: 1,
+                request_id: 77,
+            }
+        ),
+        Response::Fenced(2)
+    );
+    assert_eq!(
+        call(get()),
+        Err(ds::Error::Storage(kv::Error::StaleEpoch { current: 2 }))
+    );
 }
 
 #[test]
@@ -990,6 +1095,81 @@ fn sst_gc_reclaims_replaced_and_abandoned_blocks() {
             }
         ),
         Response::Data(Some(vec![40; 16 * 1024]))
+    );
+}
+
+#[test]
+fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = Cluster::start_all(dir.path().join("g"));
+    let (leader, _) = cluster.leader();
+    let tablet = (1_u64 << 63) + 1;
+    let fence = |expected_epoch| Request::Fence {
+        tablet,
+        expected_epoch,
+        request_id: expected_epoch,
+    };
+    assert_eq!(cluster.call(leader, fence(0)), Response::Fenced(1));
+
+    // The first replica's peer handler cannot acknowledge Store while it is
+    // waiting for the rest of this frame. Raft uses a separate socket.
+    let peer = Member::ALL
+        .into_iter()
+        .find(|&peer| peer != leader)
+        .unwrap();
+    let mut stalled =
+        UnixStream::connect(cluster.root.join(format!("p{}.sock", id(peer)))).unwrap();
+    stalled.write_all(&[0]).unwrap();
+    let root = cluster.root.clone();
+    let writer = thread::spawn(move || {
+        local::call(
+            root,
+            leader,
+            &Request::StageSst {
+                tablet,
+                epoch: 1,
+                base: None,
+                bytes: vec![0x7a; 16 * 1024],
+            },
+        )
+    });
+    let segment_path = cluster.root.join(format!(
+        "member-{}/segment-00000000000000000000.dat",
+        id(leader)
+    ));
+    let probe = || {
+        let mut byte = [0];
+        std::fs::File::open(&segment_path)
+            .ok()?
+            .read_exact_at(&mut byte, 24 + 4096)
+            .ok()?;
+        Some(byte[0])
+    };
+    eventually(
+        || (probe() == Some(0x7a)).then_some(()),
+        "leader did not write the reserved bytes",
+    );
+    assert!(matches!(
+        cluster.call(leader, Request::RecoverSst { tablet }),
+        Response::SstRecovery {
+            staged_blocks: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        cluster.call(leader, Request::CheckpointRaft),
+        Response::RaftCheckpoint { .. }
+    ));
+    cluster.stop(leader);
+    drop(stalled);
+    assert!(writer.join().unwrap().is_err());
+
+    let (new_leader, _) = cluster.leader();
+    assert_eq!(cluster.call(new_leader, fence(1)), Response::Fenced(2));
+    cluster.start(leader);
+    eventually(
+        || (probe() == Some(0)).then_some(()),
+        "VDisk retained the copy from before the stage commit",
     );
 }
 

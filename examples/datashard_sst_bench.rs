@@ -1,4 +1,5 @@
-//! Compare row-table reads, writes, memory and recovery with automatic SSTs on/off.
+//! Measure point reads and writes by storage path and compaction state.
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use fusedb::blobstorage::{Member, local};
 use fusedb::datashard::{
-    self as ds, ColumnDef, Mutation, Reply, Request, StorageStats, TableDef, Type, Value,
+    self as ds, ColumnDef, Maintenance, Mutation, ReadPath, Reply, Request, StorageStats, TableDef,
+    Type, Value,
 };
 
 struct Process(Child);
@@ -29,19 +31,60 @@ fn main() -> io::Result<()> {
     if batches < 128 {
         return Err(io::Error::other("use at least 128 batches"));
     }
-    let on_first = args.next().as_deref() == Some("on-first");
+    let clients = args
+        .next()
+        .map_or(Ok(4), |arg| arg.parse::<usize>())
+        .map_err(io::Error::other)?;
+    if !(1..=16).contains(&clients) {
+        return Err(io::Error::other("use 1 to 16 clients"));
+    }
+    let mode = args.next();
     let bin = std::env::current_exe()?
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("target/release"));
-    for automatic in [on_first, !on_first] {
-        run(&bin, batches, automatic)?;
+    let configs = [
+        ("serial", 1, 0, 0),
+        ("pool", 4, 0, 0),
+        ("cache", 4, 4, 0),
+        ("paced", 4, 4, 16),
+    ];
+    if mode
+        .as_ref()
+        .is_some_and(|mode| !configs.iter().any(|(name, ..)| name == mode))
+        || args.next().is_some()
+    {
+        return Err(io::Error::other(
+            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced]]]",
+        ));
+    }
+    for (name, workers, cache, rate) in configs {
+        if mode.as_deref().is_none_or(|mode| mode == name) {
+            run(
+                &bin,
+                batches,
+                clients,
+                Config {
+                    name,
+                    workers,
+                    cache,
+                    rate,
+                },
+            )?;
+        }
     }
     Ok(())
 }
 
-fn run(bin: &Path, batches: u64, automatic: bool) -> io::Result<()> {
+struct Config {
+    name: &'static str,
+    workers: usize,
+    cache: usize,
+    rate: u64,
+}
+
+fn run(bin: &Path, batches: u64, clients: usize, config: Config) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("g");
     local::init(&root)?;
@@ -52,6 +95,7 @@ fn run(bin: &Path, batches: u64, automatic: bool) -> io::Result<()> {
                 .arg("serve")
                 .arg(&root)
                 .arg(member)
+                .args(["--rpc-workers", &config.workers.to_string()])
                 .spawn()?,
         ));
     }
@@ -63,15 +107,15 @@ fn run(bin: &Path, batches: u64, automatic: bool) -> io::Result<()> {
             )
         })
     })?;
-    let start = || {
+    let start = |entries: &str| {
         Command::new(bin.join("fusedb-datashard"))
             .arg("serve")
             .arg(&root)
-            .arg(if automatic { "32" } else { "0" })
+            .args([entries, &config.cache.to_string(), &config.rate.to_string()])
             .spawn()
             .map(Process)
     };
-    let owner = start()?;
+    let owner = start("0")?;
     let table = || "bench".to_owned();
     let describe = Request::Describe { table: table() };
     wait(|| {
@@ -84,18 +128,20 @@ fn run(bin: &Path, batches: u64, automatic: bool) -> io::Result<()> {
     let call = |request| {
         ds::call(&root, &request)?.map_err(|error| io::Error::other(format!("{error:?}")))
     };
-    let read = |key| Request::Get {
+    let read = |key| Request::ProfiledGet {
         table: table(),
         key,
     };
-    let stats = || match call(Request::StorageStats {
-        table: table(),
-        key: 1,
-    })? {
-        Reply::StorageStats(stats) => Ok(stats),
-        reply => Err(io::Error::other(format!(
-            "unexpected stats reply: {reply:?}"
-        ))),
+    let stats = || -> io::Result<StorageStats> {
+        match call(Request::StorageStats {
+            table: table(),
+            key: 1,
+        })? {
+            Reply::StorageStats(stats) => Ok(stats),
+            reply => Err(io::Error::other(format!(
+                "unexpected stats reply: {reply:?}"
+            ))),
+        }
     };
     call(Request::Create {
         request_id: 1,
@@ -118,77 +164,222 @@ fn run(bin: &Path, batches: u64, automatic: bool) -> io::Result<()> {
         },
     })?;
     let payload = "x".repeat(16 * 1024);
-    let mut reads = Vec::new();
-    let mut writes = Vec::new();
-    let mut flushing_reads = Vec::new();
-    let mut flushing_writes = Vec::new();
-    for batch in 0..batches {
-        let StorageStats { flushing, .. } = stats()?;
-        let key = batch * 4 + 1;
-        let txn = Request::Transact {
+    let transaction = |batch| {
+        let key = batch * 8 + 1;
+        Request::ProfiledTransact {
             request_id: batch + 1,
             table: table(),
             mutations: (key..key + 4)
                 .map(|id| Mutation::Upsert(vec![Value::Uint64(id), Value::Text(payload.clone())]))
                 .collect(),
-        };
-        let before = Instant::now();
-        if !matches!(call(txn)?, Reply::Transaction(result) if result.changed == 4) {
-            return Err(io::Error::other("four rows did not commit"));
         }
-        let write_ms = millis(before.elapsed());
-        // Read from across the growing table, including already flushed keys.
-        let key = batch.wrapping_mul(1307) % (key + 3) + 1;
+    };
+    let write_one = |batch| {
+        let txn = transaction(batch);
         let before = Instant::now();
-        if !matches!(call(read(key))?, Reply::Row(Some(row)) if row[0] == Value::Uint64(key)) {
-            return Err(io::Error::other("point read did not return its row"));
+        match call(txn)? {
+            Reply::ProfiledTransaction {
+                result,
+                maintenance,
+            } if result.changed == 4 => Ok((maintenance, millis(before.elapsed()))),
+            reply => Err(io::Error::other(format!(
+                "unexpected write reply: {reply:?}"
+            ))),
         }
-        let read_ms = millis(before.elapsed());
-        writes.push(write_ms);
-        reads.push(read_ms);
-        if flushing {
-            flushing_reads.push(read_ms);
-            flushing_writes.push(write_ms);
+    };
+    let read_one = |key, exists| {
+        let request = read(key);
+        let before = Instant::now();
+        let reply = call(request)?;
+        let ms = millis(before.elapsed());
+        match reply {
+            Reply::ProfiledRow {
+                row,
+                path,
+                maintenance,
+            } if if exists {
+                row.as_ref().is_some_and(|row| row[0] == Value::Uint64(key))
+            } else {
+                row.is_none()
+            } =>
+            {
+                Ok((
+                    ReadClass {
+                        path,
+                        maintenance,
+                        exists,
+                    },
+                    ms,
+                ))
+            }
+            reply => Err(io::Error::other(format!(
+                "unexpected point reply at {key}: {reply:?}"
+            ))),
+        }
+    };
+    const SEED_BATCHES: u64 = 144;
+    for batch in 0..SEED_BATCHES {
+        write_one(batch)?;
+        if (batch + 1) % (SEED_BATCHES / 3) == 0 {
+            call(Request::Snapshot {
+                table: table(),
+                key: 1,
+            })?;
         }
     }
-    let storage = if automatic {
-        wait(|| {
-            stats()
-                .ok()
-                .filter(|s| s.checkpoint_through != 0 && !s.flushing)
-        })?
-    } else {
-        stats()?
-    };
-    let rss = fs::read_to_string(format!("/proc/{}/status", owner.0.id()))?;
-    let rss = rss
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .map(str::trim)
-        .unwrap_or("n/a");
     drop(owner);
     let before = Instant::now();
-    let _owner = start()?;
+    let owner = start("1")?;
     wait(|| match ds::call(&root, &read(1)) {
-        Ok(Ok(Reply::Row(Some(row)))) if row[0] == Value::Uint64(1) => Some(()),
+        Ok(Ok(Reply::ProfiledRow { row: Some(row), .. })) if row[0] == Value::Uint64(1) => Some(()),
         _ => None,
     })?;
     let recovery_ms = millis(before.elapsed());
+    let idle = |i: u64, samples: &mut Samples| -> io::Result<()> {
+        let (key, exists) = sample_seed(i, SEED_BATCHES);
+        samples.record_read(read_one(key, exists)?);
+        Ok(())
+    };
+    let mixed = |i: u64, samples: &mut Samples| -> io::Result<()> {
+        let batch = SEED_BATCHES + i;
+        let (state, ms) = write_one(batch)?;
+        samples.writes.entry(state).or_default().push(ms);
+        let (key, exists) = if i.is_multiple_of(4) {
+            (batch * 8 + 1, true)
+        } else {
+            sample_seed(i, SEED_BATCHES)
+        };
+        samples.record_read(read_one(key, exists)?);
+        Ok(())
+    };
+    let idle = measure(clients, batches, idle)?;
+    let mixed = measure(clients, batches, mixed)?;
+    let storage = stats()?;
+    let status = fs::read_to_string(format!("/proc/{}/status", owner.0.id()))?;
+    let memory = |field| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .map(str::trim)
+            .unwrap_or("n/a")
+    };
     println!(
-        "auto={automatic} batches={batches} read_p99={:.2}ms write_p99={:.2}ms memtable={}B rss={rss} restart_first_read={recovery_ms:.2}ms {storage:?}",
-        p99(&mut reads),
-        p99(&mut writes),
-        storage.memtable_bytes
+        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms {storage:?}",
+        config.name,
+        config.workers,
+        config.cache,
+        config.rate,
+        memory("VmRSS:"),
+        memory("VmHWM:"),
     );
-    if !flushing_reads.is_empty() {
-        println!(
-            "  flush-observed samples={} read_p99={:.2}ms write_p99={:.2}ms",
-            flushing_reads.len(),
-            p99(&mut flushing_reads),
-            p99(&mut flushing_writes)
-        );
-    }
+    idle.print("idle reads");
+    mixed.print("mixed reads/writes");
     Ok(())
+}
+
+// Mix hot and wide keys, including intentional holes inside block ranges.
+fn sample_seed(i: u64, seed_batches: u64) -> (u64, bool) {
+    match i % 8 {
+        0..=2 => (1, true),
+        3 => (seed_batches * 8 + 8, false),
+        4 | 5 => ((i * 79 % (seed_batches - 1)) * 8 + 5, false),
+        _ => ((i * 79 % seed_batches) * 8 + 1, true),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ReadClass {
+    maintenance: Maintenance,
+    path: ReadPath,
+    exists: bool,
+}
+
+#[derive(Default)]
+struct Samples {
+    reads: BTreeMap<ReadClass, Vec<f64>>,
+    writes: BTreeMap<Maintenance, Vec<f64>>,
+    elapsed: Duration,
+}
+
+impl Samples {
+    fn record_read(&mut self, (class, ms): (ReadClass, f64)) {
+        self.reads.entry(class).or_default().push(ms);
+    }
+
+    fn print(mut self, phase: &str) {
+        let mut reads: Vec<_> = self.reads.values().flatten().copied().collect();
+        let mut writes: Vec<_> = self.writes.values().flatten().copied().collect();
+        println!(
+            "  {phase}: {:.1} ops/s",
+            (reads.len() + writes.len()) as f64 / self.elapsed.as_secs_f64()
+        );
+        println!(
+            "    all reads n={} p99={:.2}ms",
+            reads.len(),
+            p99(&mut reads)
+        );
+        if !writes.is_empty() {
+            println!(
+                "    all writes n={} p99={:.2}ms",
+                writes.len(),
+                p99(&mut writes)
+            );
+        }
+        for (class, times) in &mut self.reads {
+            println!(
+                "    read {:?}/{:?}/present={} n={} p99={:.2}ms",
+                class.maintenance,
+                class.path,
+                class.exists,
+                times.len(),
+                p99(times)
+            );
+        }
+        for (maintenance, times) in &mut self.writes {
+            println!(
+                "    write {maintenance:?} n={} p99={:.2}ms",
+                times.len(),
+                p99(times)
+            );
+        }
+    }
+}
+
+fn measure(
+    clients: usize,
+    batches: u64,
+    operation: impl Fn(u64, &mut Samples) -> io::Result<()> + Sync,
+) -> io::Result<Samples> {
+    let before = Instant::now();
+    let mut all = thread::scope(|scope| {
+        let operation = &operation;
+        let workers: Vec<_> = (0..clients)
+            .map(|client| {
+                scope.spawn(move || {
+                    let mut samples = Samples::default();
+                    for i in (client as u64..batches).step_by(clients) {
+                        operation(i, &mut samples)?;
+                    }
+                    Ok::<_, io::Error>(samples)
+                })
+            })
+            .collect();
+        let mut all = Samples::default();
+        for worker in workers {
+            let samples = worker
+                .join()
+                .map_err(|_| io::Error::other("benchmark client panicked"))??;
+            for (key, times) in samples.reads {
+                all.reads.entry(key).or_default().extend(times);
+            }
+            for (key, times) in samples.writes {
+                all.writes.entry(key).or_default().extend(times);
+            }
+        }
+        Ok::<_, io::Error>(all)
+    })?;
+    all.elapsed = before.elapsed();
+    Ok(all)
 }
 
 fn millis(duration: Duration) -> f64 {

@@ -96,6 +96,7 @@ pub enum Error {
     SnapshotTooLarge,
     SnapshotRequired,
     CrossShardTransaction,
+    Overloaded,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -45,6 +45,31 @@ rows carry the schema version and use big-endian primary keys for order. One
 shard transaction commits a batch with its request ID and result. The
 PostgreSQL frontend uses the same table API as local RPC clients.
 
+## Shard concurrency and split
+
+YDB resolves key ranges through SchemeCache, then sends work to individual
+DataShard tablet actors. Each actor runs its own execution pipeline. A slow
+tablet can delay the operations that need it without serializing unrelated
+tablet actors. [Key resolution][resolve] · [DataShard actor startup][actor]
+
+SchemeShard coordinates split as a durable multi-step operation. It configures
+destination tablets, asks the source to split, and waits for its transfer
+acknowledgment. The source persists a split state, drains in-flight work, and
+borrows snapshot parts for each destination's key range. A destination persists
+receipt so duplicate transfers can be ignored and waits for `LoanTable` before
+activating its new state. The source acknowledges SchemeShard after all
+destinations have acknowledged. SchemeShard then commits the new partition map
+and publishes it through SchemeBoard before notifying the source to retire.
+[Split coordinator][split] · [Source drain][drain] · [Part transfer][borrow]
+· [Destination install][loan] · [Source acknowledgment and retirement][ack]
+
+FuseDB can use the same ordering with a bounded queue per local shard, a
+replicated split intent, and an atomic catalog update after both children have
+durable checkpoints. It can freeze just the source range, stream live rows
+into new SST blocks, and reopen the persisted intent after a restart. YDB's
+borrowed-part ownership, distributed execution pipeline, and SchemeBoard
+publication are outside this local implementation.
+
 [create]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard__operation_create_table.cpp#L77-L169
 [partitions]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/ru/core/concepts/datamodel/_includes/table.md#L39-L58
 [resolve]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/kqp/executer_actor/kqp_table_resolver.cpp#L276-L327
@@ -57,3 +82,9 @@ PostgreSQL frontend uses the same table API as local RPC clients.
 [schema-install]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/create_table_unit.cpp#L55-L95
 [schema-load]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard__init.cpp#L434-L450
 [schema-history]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_schema_snapshots.cpp#L23-L45
+[actor]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard.cpp#L407-L470
+[split]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard__operation_split_merge.cpp#L173-L382
+[drain]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_split_src.cpp#L45-L137
+[borrow]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_split_src.cpp#L451-L529
+[loan]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_split_dst.cpp#L531-L660
+[ack]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_split_src.cpp#L681-L781

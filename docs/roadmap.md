@@ -68,7 +68,10 @@ reports successful syncs without making them durable.
 - [x] [Checkpoint Raft metadata](blobstorage-v1.md#raft-metadata-snapshots),
   truncate covered log entries, and let lagging members install the snapshot.
 - [x] Run local VDisk GC automatically, including after Raft catch-up.
-- [ ] Reclaim untracked staged copies, segment metadata, and retired IDs.
+- [x] Run concurrent client RPCs with a bounded local worker pool.
+- [x] Reclaim SST copies that reached disk before the stage commit once the
+  reservation is retired.
+- [ ] Reclaim untracked ordinary writes, segment metadata, and retired IDs.
 
 ## 2. Tablets and OLTP
 
@@ -92,6 +95,9 @@ reports successful syncs without making them durable.
 - [x] Store DataShard rows in [replicated SST blocks](datashard.md#sst-storage-and-recovery)
   with selective reads, fenced manifest publication, and background
   compaction and GC. [Measure memory, recovery, and tail latency](datashard-sst-bench.md).
+- [x] Bound the point-read block cache, pace background I/O, and cap write
+  admission by shard memtable size. Profile latency by lookup path and
+  maintenance state under concurrent client load.
 - Compare Blocked Bloom and Binary Fuse on the target workload.
 - Add shard splits and cross-shard transactions with explicitly documented
   isolation and recovery semantics.

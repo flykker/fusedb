@@ -1,6 +1,6 @@
 use std::{env, io};
 
-use fusedb::{datashard, kv};
+use fusedb::datashard::{self, ServeOptions};
 
 fn main() -> std::process::ExitCode {
     if let Err(error) = run() {
@@ -15,15 +15,30 @@ fn run() -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: fusedb-datashard serve ROOT [SNAPSHOT_ENTRIES] | pg ROOT [PORT]",
+            "usage: fusedb-datashard serve ROOT [SNAPSHOT_ENTRIES [CACHE_MIB [COMPACTION_MIB_PER_SEC]]] | pg ROOT [PORT]",
         )
     };
     match args.as_slice() {
-        [command, root] if command == "serve" => {
-            datashard::serve(root, kv::local::DEFAULT_SNAPSHOT_ENTRIES)
-        }
-        [command, root, entries] if command == "serve" => {
-            datashard::serve(root, entries.parse().map_err(|_| invalid())?)
+        [command, root, options @ ..] if command == "serve" && options.len() <= 3 => {
+            let mut config = ServeOptions::default();
+            if let Some(entries) = options.first() {
+                config.snapshot_entries = entries.parse().map_err(|_| invalid())?;
+            }
+            if let Some(cache) = options.get(1) {
+                config.cache_bytes = cache
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1024 * 1024))
+                    .ok_or_else(invalid)?;
+            }
+            if let Some(rate) = options.get(2) {
+                config.compaction_bytes_per_sec = rate
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1024 * 1024))
+                    .ok_or_else(invalid)?;
+            }
+            datashard::serve_with_options(root, config)
         }
         [command, root] if command == "pg" => datashard::pg::serve(root, 5432),
         [command, root, port] if command == "pg" => {

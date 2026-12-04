@@ -140,6 +140,15 @@ pub enum Command {
         checkpoint: SstCheckpoint,
         blocks: Vec<u64>,
     },
+    ReserveSst {
+        base: Option<u64>,
+        write: StagedPut,
+    },
+    StageReservedSst {
+        base: Option<u64>,
+        write: StagedPut,
+        receipts: [StageReceipt; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +200,7 @@ struct Reservation {
     blob: Blob,
 }
 
-// Field and variant order are part of the V2 Raft snapshot format.
+// Field and variant order are part of the Raft snapshot format.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Metadata {
     last_applied: u64,
@@ -200,6 +209,13 @@ pub struct Metadata {
     published: BTreeMap<BlobKey, Blob>,
     retired: BTreeSet<u64>,
     sst: BTreeMap<u64, SstTablet>,
+    sst_reservations: BTreeMap<u64, SstReservation>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct SstReservation {
+    base: Option<u64>,
+    write: StagedPut,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -219,6 +235,21 @@ pub(super) struct MetadataV1 {
     retired: BTreeSet<u64>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct MetadataV2 {
+    common: MetadataV1,
+    sst: BTreeMap<u64, SstTablet>,
+}
+
+impl From<MetadataV2> for Metadata {
+    fn from(old: MetadataV2) -> Self {
+        Self {
+            sst: old.sst,
+            ..old.common.into()
+        }
+    }
+}
+
 impl From<MetadataV1> for Metadata {
     fn from(old: MetadataV1) -> Self {
         Self {
@@ -228,6 +259,7 @@ impl From<MetadataV1> for Metadata {
             published: old.published,
             retired: old.retired,
             sst: BTreeMap::new(),
+            sst_reservations: BTreeMap::new(),
         }
     }
 }
@@ -280,6 +312,24 @@ impl Metadata {
                 checkpoint,
                 blocks,
             } => self.publish_sst(tablet, epoch, base, checkpoint, blocks),
+            Command::ReserveSst { base, write } => self.reserve_sst(base, write),
+            Command::StageReservedSst {
+                base,
+                write,
+                receipts,
+            } => {
+                if self.sst_reservations.get(&write.key.tablet)
+                    != Some(&SstReservation { base, write })
+                {
+                    Reply::Rejected(Rejection::UnknownReservation)
+                } else {
+                    let reply = self.stage_sst(index, base, write, receipts);
+                    if matches!(reply, Reply::SstStaged(_)) {
+                        self.sst_reservations.remove(&write.key.tablet);
+                    }
+                    reply
+                }
+            }
         })
     }
 
@@ -425,13 +475,49 @@ impl Metadata {
             Reply::Rejected(Rejection::EpochExhausted)
         };
         state.fences.insert(request_id, (expected_epoch, reply));
-        if matches!(reply, Reply::Fenced(_))
-            && let Some(sst) = self.sst.get_mut(&tablet)
-        {
-            let abandoned = std::mem::take(&mut sst.staged);
-            self.retire_sst_blocks(tablet, abandoned);
+        if matches!(reply, Reply::Fenced(_)) {
+            self.retire_sst_reservation(tablet);
+            if let Some(sst) = self.sst.get_mut(&tablet) {
+                let abandoned = std::mem::take(&mut sst.staged);
+                self.retire_sst_blocks(tablet, abandoned);
+            }
         }
         reply
+    }
+
+    fn retire_sst_reservation(&mut self, tablet: u64) {
+        if let Some(reservation) = self.sst_reservations.remove(&tablet) {
+            self.retired.insert(reservation.write.blob.physical_id);
+        }
+    }
+
+    fn reserve_sst(&mut self, base: Option<u64>, write: StagedPut) -> Reply {
+        let tablet = write.key.tablet;
+        if let Err(rejection) = self.check_sst_write(base, write) {
+            return Reply::Rejected(rejection);
+        }
+        let reservation = SstReservation { base, write };
+        if self.sst_reservations.get(&tablet) == Some(&reservation) {
+            return Reply::Reserved(write.blob);
+        }
+        self.retire_sst_reservation(tablet);
+        self.sst_reservations.insert(tablet, reservation);
+        Reply::Reserved(write.blob)
+    }
+
+    fn check_sst_write(&self, base: Option<u64>, write: StagedPut) -> Result<(), Rejection> {
+        let tablet = write.key.tablet;
+        self.check_epoch(tablet, write.epoch)?;
+        if tablet <= SST_BIT
+            || write.key.key != 0
+            || self
+                .sst_checkpoint(tablet)
+                .map(|checkpoint| checkpoint.manifest)
+                != base
+        {
+            return Err(Rejection::InvalidSnapshot);
+        }
+        Self::check_staged_id(write.blob.physical_id)
     }
 
     fn retire_sst_blocks(&mut self, tablet: u64, blocks: impl IntoIterator<Item = u64>) {
@@ -452,17 +538,10 @@ impl Metadata {
         receipts: [StageReceipt; 2],
     ) -> Reply {
         let tablet = write.key.tablet;
-        if let Err(rejection) = self.check_epoch(tablet, write.epoch) {
+        if let Err(rejection) = self.check_sst_write(base, write) {
             return Reply::Rejected(rejection);
         }
-        if tablet <= SST_BIT
-            || index >= SST_BIT
-            || write.key.key != 0
-            || self
-                .sst_checkpoint(tablet)
-                .map(|checkpoint| checkpoint.manifest)
-                != base
-        {
+        if index >= SST_BIT {
             return Reply::Rejected(Rejection::InvalidSnapshot);
         }
         if let Err(rejection) = Self::check_staged(write, receipts) {
@@ -520,6 +599,7 @@ impl Metadata {
             .filter(|key| !state.active.contains(key))
             .collect();
         self.retire_sst_blocks(tablet, retired);
+        self.retire_sst_reservation(tablet);
         self.retire_prefix(tablet, checkpoint.through + 1);
         self.tablets.get_mut(&tablet).unwrap().snapshot_key = None;
         Reply::SstPublished(checkpoint)
@@ -651,14 +731,18 @@ impl Metadata {
     }
 
     fn check_staged(write: StagedPut, receipts: [StageReceipt; 2]) -> Result<(), Rejection> {
-        let blob = write.blob;
-        if blob.physical_id >> SEQUENCE_BITS == 0 || blob.physical_id & SEQUENCE_MAX == 0 {
-            return Err(Rejection::InvalidPhysicalId);
-        }
+        Self::check_staged_id(write.blob.physical_id)?;
         if receipts[0].member == receipts[1].member
             || receipts.iter().any(|receipt| receipt.write != write)
         {
             return Err(Rejection::InvalidReceipts);
+        }
+        Ok(())
+    }
+
+    fn check_staged_id(id: u64) -> Result<(), Rejection> {
+        if id >> SEQUENCE_BITS == 0 || id & SEQUENCE_MAX == 0 {
+            return Err(Rejection::InvalidPhysicalId);
         }
         Ok(())
     }

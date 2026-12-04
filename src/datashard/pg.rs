@@ -185,6 +185,9 @@ impl QueryError {
             Error::Storage(kv::Error::Unavailable | kv::Error::StaleEpoch { .. }) => {
                 Self::new("57P03", "tablet is unavailable")
             }
+            Error::Storage(kv::Error::Overloaded) => {
+                Self::new("53300", "tablet memtable is full; retry later")
+            }
             error => Self::new("XX000", format!("row-table service error: {error:?}")),
         }
     }

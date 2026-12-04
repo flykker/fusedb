@@ -71,17 +71,24 @@ Row shards store sorted, immutable runs. Each run has a sparse index of the
 first and last key in each block. Point reads look up at most one candidate
 block per run; range scans merge intersecting blocks with the memory tables,
 with newer entries and deletions taking precedence. Blocks target 512 KiB and
-hold at most 512 entries. No row block cache is used in v1.
+hold at most 512 entries. Point lookups share an owner-wide LRU of decoded
+blocks (4 MiB by default). Each request still checks the tablet epoch and
+journal at a Raft `ReadIndex` before using cached bytes. Range scans and
+compaction do not populate the cache.
 
 Each successful journal append updates the active memory table. The worker
 flushes a frozen memory table while the owner can keep journaling changes into
-a new one. Run `serve ROOT [SNAPSHOT_ENTRIES]` to set the journal-entry trigger
-(default 256); with maintenance enabled, 16 MiB of active row changes also
-triggers a flush. An automatic flush merges all runs when there are already
-three; a full merge can discard row tombstones. `0` disables automatic
-maintenance, but manual requests still work.
+a new one. Run `serve ROOT [SNAPSHOT_ENTRIES [CACHE_MIB [COMPACTION_MIB_PER_SEC]]]`
+to tune the journal-entry trigger (256 by default), cache, and background
+worker. With maintenance enabled, 16 MiB of active row changes also triggers
+a flush. An automatic flush merges all runs when there are already three;
+a full merge can discard row tombstones. The background worker paces logical
+block read and write bytes at 16 MiB/s by default, excluding replica and
+filesystem overhead. `0` disables the corresponding feature or limit. Manual
+maintenance still works and new manual jobs are unpaced.
 
-BlobStorage synchronizes each staged block to two VDisks. A single Raft commit
+BlobStorage records a reservation before synchronizing a staged block to two
+VDisks. A single Raft commit
 publishes the new manifest and journal position `through`, retains the tail
 after `through`, and retires replaced blocks and the covered journal prefix.
 The next owner fences off unfinished staged blocks and restores the committed
@@ -91,10 +98,13 @@ See [YDB's flat executor and its influence on the design](ydb-sst.md).
 
 The sparsely indexed row data is loaded on demand. Request IDs and results
 remain in memory for exact retry semantics; they have no expiry in v1. The
-16 MiB trigger is not a hard memory limit: the active memory table can grow
-while a flush is running or storage is unavailable. GC processes retired
-physical IDs on each VDisk. Copies written before their stage command commits
-are not tracked by this GC.
+16 MiB trigger starts maintenance. At 64 MiB of estimated row bytes in the
+active and frozen buffers of one shard, new row mutations are rejected before
+journaling (`Overloaded`, SQLSTATE `53300`). Already committed request IDs
+can still be retried. The watermark applies with automatic maintenance on;
+one batch can cross it, and it does not bound the full process RSS or the
+deduplication index. VDisk GC covers SST copies that reached disk before the
+stage commit whenever their reservation is retired.
 
 ## Rust RPC
 
@@ -103,7 +113,12 @@ are not tracked by this GC.
 select a shard by key. `Snapshot` flushes synchronously; `Compact` also merges
 the runs. Both return the first journal position after the checkpoint, not
 an SST blob ID. `StorageStats` returns the checkpoint position, run and row
-block counts, estimated row memory, and whether a flush is in flight.
+block counts, estimated row and cache memory, and whether a flush or full
+merge is in flight. `ProfiledGet` reports the row and the lookup path
+(memtable, cache, storage, or index-only); `ProfiledTransact` reports the
+transaction result and maintenance state at dispatch.
+Use matching client and server builds for the local Rust RPC: the
+`StorageStats` response has new fields.
 `Transact` commits up to 32 `Insert`, `Upsert`, or `Delete` mutations in a
 single shard. Rows follow schema column order. A request crossing shard
 boundaries is rejected before any row is modified. Duplicate primary keys in
