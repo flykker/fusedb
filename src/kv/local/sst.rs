@@ -257,11 +257,14 @@ impl SstTablet {
         }
         if let Some(key) = recovery.legacy.filter(|&key| key > self.last_key) {
             let state = State::restore(self.tablet, key, &fetch(&self.storage, self.tablet, key)?)?;
+            if state.history.is_some() {
+                return Err(Error::CorruptJournal);
+            }
             self.last_key = key;
             self.revision = state.revision;
-            self.requests = state.requests;
+            self.requests = state.base.requests;
             self.active.requests = self.requests.clone();
-            for (key, value) in state.keys {
+            for (key, value) in state.base.keys {
                 self.active.set(key, Some(value));
             }
         }
@@ -271,7 +274,10 @@ impl SstTablet {
                 request_id,
                 txn,
                 result,
-            } = decode(&fetch(&self.storage, self.tablet, sequence)?)?;
+            } = decode(&fetch(&self.storage, self.tablet, sequence)?)?
+            else {
+                return Err(Error::CorruptJournal);
+            };
             if self.requests.contains_key(&request_id) || txn.validate().is_err() {
                 return Err(Error::CorruptJournal);
             }
@@ -675,7 +681,9 @@ impl SstTablet {
             bytes,
         })? {
             Response::Stored(_) => {
-                let Journal::V1 { txn, .. } = journal;
+                let Journal::V1 { txn, .. } = journal else {
+                    unreachable!("SST writes use the transaction journal format");
+                };
                 self.apply(sequence, request_id, fingerprint, txn, result);
                 Ok(Reply::Txn(result))
             }

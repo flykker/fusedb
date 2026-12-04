@@ -104,6 +104,21 @@ impl Routes {
         Ok(index)
     }
 
+    fn prefix_index(&self, prefix: &[u8]) -> Result<usize, Error> {
+        if prefix.len() > super::super::MAX_KEY {
+            return Err(Error::InvalidInput);
+        }
+        let index = self.index(prefix);
+        if self
+            .splits
+            .get(index)
+            .is_some_and(|split| split.start.starts_with(prefix))
+        {
+            return Err(Error::CrossShardRange);
+        }
+        Ok(index)
+    }
+
     pub(crate) async fn handle<F: Future<Output = ResponseBody>>(
         &self,
         request: Request,
@@ -111,8 +126,10 @@ impl Routes {
     ) -> ResponseBody {
         let index = match &request {
             Request::Get { key }
+            | Request::GetAt { key, .. }
             | Request::Put { key, .. }
             | Request::Delete { key, .. }
+            | Request::Lease { route_key: key, .. }
             | Request::SnapshotShard { key }
             | Request::CompactShard { key } => {
                 if !valid_key(key) {
@@ -121,6 +138,9 @@ impl Routes {
                 self.index(key)
             }
             Request::Txn { txn, .. } => self.txn_index(txn)?,
+            Request::RangeAt { prefix, .. } | Request::WatchPage { prefix, .. } => {
+                self.prefix_index(prefix)?
+            }
             Request::Range {
                 prefix,
                 after,
@@ -209,6 +229,7 @@ fn forward(root: &Path, tablet: u64, request: &Request) -> ResponseBody {
         Request::Put { .. }
         | Request::Delete { .. }
         | Request::Txn { .. }
+        | Request::Lease { .. }
         | Request::Snapshot
         | Request::Compact => Error::OutcomeUnknown,
         _ => Error::Unavailable,

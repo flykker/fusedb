@@ -9,19 +9,20 @@ use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
 use crate::blobstorage::{BlobKey, JournalAppend, Member, Rejection};
 use crate::local_rpc;
 
-use super::{Error, Journal, Mutation, Reply, Request, State, Txn};
+use super::{Error, Journal, LeaseCommand, Mutation, Reply, Request, State, Txn};
 
 pub(crate) use router::Routes;
 pub use router::{Split, serve_router};
 pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
 
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const OVERSIZED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_SNAPSHOT_ENTRIES: u64 = 256;
@@ -59,10 +60,18 @@ fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) ->
     // Check the socket path before claiming ownership. Clients may queue while
     // we replay, but no requests are processed until recovery has completed.
     let listener = local_rpc::Listener::bind(path)?;
-    let mut owner = Tablet::open(storage::Client::connect(root)?, tablet)
-        .map_err(|err| io::Error::other(format!("opening KV tablet {tablet}: {err:?}")))?;
+    // The diagnostic owner also opens legacy DataShard logs for SST migration.
+    // Keep those reserved IDs on the legacy snapshot format.
+    let mut owner = Tablet::open_mode(
+        storage::Client::connect(root)?,
+        tablet,
+        tablet < crate::datashard::CATALOG,
+    )
+    .map_err(|err| io::Error::other(format!("opening KV tablet {tablet}: {err:?}")))?;
     let mut next_maintenance = Instant::now();
     let mut automatic = snapshot_entries != 0;
+    let mut next_expiration = Instant::now();
+    let mut expire = true;
     loop {
         match listener.socket.accept() {
             Ok((mut stream, _)) => {
@@ -76,6 +85,19 @@ fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) ->
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => (),
             Err(err) => return Err(err),
         }
+        if expire && owner.leases_need_attention() && Instant::now() >= next_expiration {
+            next_expiration = Instant::now()
+                + match owner.maintain_leases() {
+                    Ok(()) => LEASE_POLL_INTERVAL,
+                    Err(Error::StaleEpoch { .. }) => {
+                        expire = false;
+                        automatic = false;
+                        continue;
+                    }
+                    Err(_) => RETRY_INTERVAL,
+                };
+        }
+        let lease_wake = (expire && owner.leases_need_attention()).then_some(next_expiration);
         // Give queued client work a turn even when maintenance is due. A busy
         // tablet still runs at most one maintenance step between client calls.
         if automatic && owner.maintenance_due(snapshot_entries) {
@@ -92,9 +114,12 @@ fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) ->
                 next_maintenance = Instant::now() + delay;
                 continue;
             }
-            wait_for_client(&listener.socket, Some(next_maintenance))?;
+            wait_for_client(
+                &listener.socket,
+                Some(lease_wake.map_or(next_maintenance, |lease| lease.min(next_maintenance))),
+            )?;
         } else {
-            wait_for_client(&listener.socket, None)?;
+            wait_for_client(&listener.socket, lease_wake)?;
         }
     }
 }
@@ -291,10 +316,19 @@ pub(crate) struct Tablet {
     snapshot_key: Option<u64>,
     compacted_before: u64,
     reconcile: bool,
+    kv: bool,
 }
 
 impl Tablet {
     pub(crate) fn open(client: storage::Client, tablet: u64) -> Result<Self, Error> {
+        Self::open_mode(client, tablet, false)
+    }
+
+    pub(crate) fn open_kv(client: storage::Client, tablet: u64) -> Result<Self, Error> {
+        Self::open_mode(client, tablet, true)
+    }
+
+    fn open_mode(client: storage::Client, tablet: u64, kv: bool) -> Result<Self, Error> {
         let storage = Storage::new(client);
         let expected_epoch = storage.recovery(tablet)?.epoch;
         let epoch = storage.claim(tablet, expected_epoch)?;
@@ -306,7 +340,11 @@ impl Tablet {
             snapshot_key: None,
             compacted_before: 0,
             reconcile: false,
+            kv,
         };
+        if kv {
+            owner.state.enable_history();
+        }
         let recovery = owner.recovery()?;
         owner.sync(&recovery)?;
         Ok(owner)
@@ -347,6 +385,9 @@ impl Tablet {
         if let Some(snapshot) = recovery.snapshot.filter(|&key| key > self.state.last_key) {
             let bytes = self.fetch(snapshot)?;
             self.state = State::restore(self.tablet, snapshot, &bytes)?;
+            if self.kv {
+                self.state.enable_history();
+            }
         }
         while self.state.last_key < recovery.head {
             let sequence = self.state.last_key + 1;
@@ -409,6 +450,31 @@ impl Tablet {
                 },
             ),
             Request::Txn { request_id, txn } => self.commit(request_id, txn),
+            Request::GetAt { key, revision } => self.state.get_at(&key, revision),
+            Request::RangeAt {
+                prefix,
+                after,
+                limit,
+                revision,
+            } => self
+                .state
+                .range_at(&prefix, after.as_deref(), limit, revision),
+            Request::WatchPage {
+                prefix,
+                after_revision,
+            } => self.state.watch_page(&prefix, after_revision),
+            Request::Lease {
+                route_key,
+                request_id,
+                command,
+            } => {
+                if !super::valid_key(&route_key)
+                    || matches!(&command, LeaseCommand::Put { key, .. } if *key != route_key)
+                {
+                    return Err(Error::InvalidInput);
+                }
+                self.commit_lease(Some(request_id), command, unix_ms()?)
+            }
             Request::Snapshot => self.snapshot(),
             Request::Compact => self.compact(recovery.snapshot.ok_or(Error::SnapshotRequired)?),
             Request::Scan {
@@ -477,7 +543,8 @@ impl Tablet {
 
     fn internal_id(&self) -> Result<u64, Error> {
         let mut id = u64::MAX - self.state.last_key;
-        while self.state.requests.contains_key(&id) {
+        while self.state.requests.contains_key(&id) || self.state.leases.requests.contains_key(&id)
+        {
             id = id.checked_sub(1).ok_or(Error::Exhausted)?;
         }
         Ok(id)
@@ -510,7 +577,9 @@ impl Tablet {
         });
         self.reconcile = true;
         self.storage.publish_appends(appends)?;
-        let Journal::V1 { txn, .. } = journal;
+        let Journal::V1 { txn, .. } = journal else {
+            unreachable!("catalog writes use the transaction journal format");
+        };
         self.state.apply(sequence, id, fingerprint, txn, result);
         self.reconcile = false;
         Ok(())
@@ -558,6 +627,9 @@ impl Tablet {
 
     fn commit(&mut self, request_id: u64, txn: Txn) -> ResponseBody {
         txn.validate()?;
+        if self.state.leases.requests.contains_key(&request_id) {
+            return Err(Error::RequestConflict);
+        }
         let fingerprint = txn.fingerprint()?;
         if let Some(&(original, result)) = self.state.requests.get(&request_id) {
             return if original == fingerprint {
@@ -586,7 +658,9 @@ impl Tablet {
             bytes,
         })? {
             Response::Stored(_) => {
-                let Journal::V1 { txn, .. } = journal;
+                let Journal::V1 { txn, .. } = journal else {
+                    unreachable!("ordinary writes use the transaction journal format");
+                };
                 self.state
                     .apply(sequence, request_id, fingerprint, txn, result);
                 self.reconcile = false;
@@ -595,4 +669,85 @@ impl Tablet {
             _ => Err(Error::OutcomeUnknown),
         }
     }
+
+    pub(crate) fn leases_need_attention(&self) -> bool {
+        self.kv && (self.reconcile || self.state.leases.next().is_some())
+    }
+
+    pub(crate) fn maintain_leases(&mut self) -> Result<(), Error> {
+        let now = unix_ms()?;
+        if self.reconcile
+            || self
+                .state
+                .leases
+                .next()
+                .is_some_and(|(deadline, _)| deadline <= now)
+        {
+            self.refresh()?;
+            if let Some((deadline, lease_id)) = self.state.leases.next()
+                && deadline <= now
+            {
+                self.commit_lease(None, LeaseCommand::Expire { lease_id }, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_lease(
+        &mut self,
+        id: Option<u64>,
+        command: LeaseCommand,
+        now_ms: u64,
+    ) -> ResponseBody {
+        let request = if let Some(id) = id {
+            if self.state.requests.contains_key(&id) {
+                return Err(Error::RequestConflict);
+            }
+            let fingerprint = command.fingerprint()?;
+            if let Some(&(original, result)) = self.state.leases.requests.get(&id) {
+                return if original == fingerprint {
+                    Ok(Reply::Lease(result))
+                } else {
+                    Err(Error::RequestConflict)
+                };
+            }
+            Some((id, fingerprint))
+        } else {
+            None
+        };
+        let result = self.state.evaluate_lease(id, now_ms, &command)?;
+        let sequence = self.state.last_key.checked_add(1).ok_or(Error::Exhausted)?;
+        let journal = Journal::Lease {
+            request_id: id,
+            now_ms,
+            command,
+        };
+        let bytes = postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?;
+        self.reconcile = true;
+        match self.storage.request(&BlobRequest::Put {
+            key: BlobKey {
+                tablet: self.tablet,
+                key: sequence,
+            },
+            epoch: self.epoch,
+            bytes,
+        })? {
+            Response::Stored(_) => {
+                let Journal::Lease { command, .. } = journal else {
+                    unreachable!("lease writes use the lease journal format");
+                };
+                self.state.apply_lease(sequence, request, command, result);
+                self.reconcile = false;
+                Ok(Reply::Lease(result))
+            }
+            _ => Err(Error::OutcomeUnknown),
+        }
+    }
+}
+
+fn unix_ms() -> Result<u64, Error> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?;
+    elapsed.as_millis().try_into().map_err(|_| Error::Exhausted)
 }

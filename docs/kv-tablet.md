@@ -32,8 +32,8 @@ service uses cleartext HTTP/2 without authentication. `SIGINT` and `SIGTERM`
 stop the endpoint with the node.
 
 The [Protobuf service](../proto/kv.proto) exposes `Get`, `Range`, `Put`,
-`Delete`, and `Txn` with byte keys and values. For example, from the repository
-root with `grpcurl` installed:
+`Delete`, `Txn`, `Watch`, and `Lease` with byte keys and values. Run these
+commands from the repository root with `grpcurl` installed.
 
 ```sh
 grpcurl -plaintext -import-path proto -proto kv.proto \
@@ -76,6 +76,76 @@ below apply to gRPC too, with a 5 MiB cap per encoded request or response.
 The [gRPC load driver](kv-grpc-load.md) measures latency under maintenance and
 checks acknowledged writes across Raft leader loss and owner transfer.
 
+### Historical reads and Watch
+
+Set `revision` on `Get` or `Range`, or use Rust `get_at` and `range_at`. The
+reply reports the requested revision. Revision `0` is the empty initial
+state for a tablet that still retains it. To page through a consistent range,
+pass the same revision and each returned `next` cursor. The full prefix must
+fit on one tablet for `Range` at an explicit revision and for `Watch`.
+`CrossShardRange` indicates a prefix that spans tablet boundaries.
+
+Each tablet retains up to 256 change revisions in an 8 MiB history budget,
+including previous values and deletes. `RevisionCompacted { oldest }`
+reports the earliest usable revision and `FutureRevision { current }`
+reports the head. A snapshot preserves the history window and journal
+compaction preserves the window stored in the checkpoint. On upgrade from a
+V1 snapshot, that snapshot's revision is the earliest recoverable revision.
+The upgraded KV owner writes V2 snapshots even for ordinary writes. Upgrade
+every node that may take ownership before moving a tablet with V2 snapshots
+or lease records. Those formats require the upgraded binary.
+
+Open `Watch` with a prefix and an exclusive `after_revision` cursor. Omit the
+cursor to start at the current head. Each reply covers all matching changes
+through its revision and carries all matching events from at most one
+transaction. Empty replies convey the starting revision or progress through
+revisions that did not match the prefix. Process the whole batch before
+persisting its cursor. After a disconnect or owner transfer, reconnect to the
+current owner and pass the last processed cursor. If it has been compacted,
+get a fresh revision with `Get` on any key routed to that tablet. Rebuild with
+`Range` at that revision, then resume from it.
+
+The service admits up to 16 watch streams per node. Caught-up streams check
+the tablet every 250 ms with the same read barrier and bounded mailbox as
+unary calls. A slow reader can fall behind the retained window.
+
+For example, a reader that has processed revision `42` can resume a watch on
+the prefix `a` with the following command.
+
+```sh
+grpcurl -plaintext -import-path proto -proto kv.proto \
+  -d '{"prefix":"YQ==","afterRevision":"42"}' \
+  127.0.0.1:50051 fusedb.kv.v1.KeyValue/Watch
+```
+
+### Leases
+
+Use `grant_lease`, `keep_alive`, `put_with_lease`, and `revoke_lease` from the
+Rust client or the corresponding operations of the `Lease` RPC. Grant
+accepts a TTL of 1 ms to 24 h and uses the request ID as the lease ID. Lease
+IDs are local to a tablet. Use a routing key in that tablet for every
+operation. For a leased put, the key being written is the routing key.
+Each tablet allows up to 1,024 active leases and up to 32 attached keys per
+lease. A plain put or delete detaches the key from its lease.
+
+Lease operations share the same deduplication ID space as `Put`, `Delete`
+and `Txn`. Use a new request ID for each renewal and repeat that ID for any
+ambiguous retry. Renewal extends the deadline by the grant's TTL from the
+current time without shortening the stored deadline. It fails once that
+deadline has passed. Expiration and revocation delete all attached keys in
+one revision and emit ordinary delete events to `Watch`. Reads see those
+deletions after they commit, so expiration can be delayed by loss of quorum
+or owner downtime. Keep owner clocks synchronized. Deadlines are Unix
+milliseconds and the replacement owner resumes expiration even when
+automatic snapshots are disabled.
+
+```rust
+let key = b"sessions/alice".to_vec();
+let lease = kv.grant_lease(100, key.clone(), 30_000).await?;
+kv.put_with_lease(101, key.clone(), b"online".to_vec(), lease.lease_id).await?;
+kv.keep_alive(102, key, lease.lease_id).await?;
+```
+
 ### YDB design reference
 
 YDB's KeyValue frontend resolves a volume and partition through SchemeCache,
@@ -87,6 +157,15 @@ mailbox, and a worker per tablet serializes mutations and checkpoint work.
 The service preserves distinct `Overloaded`, `StaleEpoch`, and
 `OutcomeUnknown` results so clients can handle retries with the original ID.
 [YDB public service](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/public/api/grpc/ydb_keyvalue_v1.proto) · [SchemeCache lookup, tablet dispatch, and overload](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/grpc_services/rpc_keyvalue.cpp#L1125-L1189) · [Pipe failure handling](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/grpc_services/rpc_keyvalue.cpp#L1241-L1262)
+
+YDB DataShard passes a fixed read version to its range iterator and persists
+a low watermark as it removes old MVCC versions. FuseDB uses the same
+principles for historical pagination and retains a bounded window of before
+and after images. YDB also separates delivery of change records from table
+reads and validates expiration settings at schema admission. FuseDB delivers
+watch batches from the KV journal's retained revisions and schedules lease
+deletions on the tablet that owns the keys.
+[Read iterator](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard__read_iterator.cpp#L609) · [MVCC watermark](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/datashard_snapshots.cpp#L368) · [Change exchange](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/datashard/change_exchange.h#L51) · [TTL validation](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard_validate_ttl.cpp#L93)
 
 ## Route by key
 
@@ -282,8 +361,7 @@ Compaction preserves KV revisions and deduplication results. The command can
 be repeated after a lost reply. Each VDisk reclaims retired payload blocks
 once it applies the compaction. [Local GC](blobstorage-local.md#collect-retired-blobs)
 
-Ownership transfer is manual. The roadmap tracks `Watch`, leases, historical
-reads, and etcd wire compatibility.
+Ownership transfer is manual. The roadmap tracks etcd wire compatibility.
 
 ```sh
 cargo test --locked --test blobstorage_local kv_

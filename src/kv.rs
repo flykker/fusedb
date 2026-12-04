@@ -9,7 +9,12 @@ use crate::blobstorage::Content;
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE};
 
 pub mod grpc;
+mod history;
+mod lease;
 pub mod local;
+
+pub use history::{Event, WatchBatch};
+pub use lease::{LeaseCommand, LeaseResult};
 
 const MAX_KEY: usize = 4 * 1024;
 const MAX_VALUE: usize = 64 * 1024;
@@ -57,6 +62,25 @@ pub enum Request {
     CompactShard {
         key: Vec<u8>,
     },
+    GetAt {
+        key: Vec<u8>,
+        revision: u64,
+    },
+    RangeAt {
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: usize,
+        revision: u64,
+    },
+    WatchPage {
+        prefix: Vec<u8>,
+        after_revision: Option<u64>,
+    },
+    Lease {
+        route_key: Vec<u8>,
+        request_id: u64,
+        command: LeaseCommand,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +107,8 @@ pub enum Reply {
         entries: Vec<Entry>,
         next: Option<Vec<u8>>,
     },
+    Watch(WatchBatch),
+    Lease(LeaseResult),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +124,12 @@ pub enum Error {
     SnapshotRequired,
     CrossShardTransaction,
     Overloaded,
+    RevisionCompacted { oldest: u64 },
+    FutureRevision { current: u64 },
+    CrossShardRange,
+    LeaseNotFound,
+    LeaseExpired,
+    LeaseLimit,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,23 +175,58 @@ enum Journal {
         txn: Txn,
         result: TxnResult,
     },
+    Lease {
+        request_id: Option<u64>,
+        now_ms: u64,
+        command: LeaseCommand,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
-enum Snapshot<T> {
-    V1 { tablet: u64, state: T },
+enum Snapshot<T, H, L> {
+    V1 {
+        tablet: u64,
+        state: T,
+    },
+    V2 {
+        tablet: u64,
+        state: T,
+        history: H,
+        leases: L,
+    },
+}
+
+#[derive(Default)]
+struct State {
+    base: BaseState,
+    history: Option<history::History>,
+    leases: lease::Leases,
 }
 
 // Field order is part of Snapshot::V1's encoding.
 #[derive(Default, Serialize, Deserialize)]
-struct State {
+struct BaseState {
     revision: u64,
     last_key: u64,
     keys: BTreeMap<Vec<u8>, Value>,
     requests: BTreeMap<u64, (Content, TxnResult)>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+impl std::ops::Deref for State {
+    type Target = BaseState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Value {
     bytes: Vec<u8>,
     mod_revision: u64,
@@ -239,10 +306,24 @@ fn validate_range(prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<(
 }
 
 impl State {
+    fn enable_history(&mut self) {
+        if self.history.is_none() {
+            self.history = Some(history::History::new(self.revision));
+        }
+    }
+
     fn checkpoint(&self, tablet: u64) -> Result<Vec<u8>, Error> {
-        let snapshot = Snapshot::V1 {
-            tablet,
-            state: self,
+        let snapshot = match &self.history {
+            None => Snapshot::V1 {
+                tablet,
+                state: &self.base,
+            },
+            Some(history) => Snapshot::V2 {
+                tablet,
+                state: &self.base,
+                history,
+                leases: &self.leases,
+            },
         };
         let size = postcard::experimental::serialized_size(&snapshot)
             .map_err(|_| Error::SnapshotTooLarge)?;
@@ -253,34 +334,47 @@ impl State {
     }
 
     fn restore(tablet: u64, key: u64, bytes: &[u8]) -> Result<Self, Error> {
-        let (
-            Snapshot::V1 {
-                tablet: owner,
-                mut state,
-            },
-            rest,
-        ): (Snapshot<Self>, _) =
+        type Checkpoint = Snapshot<BaseState, history::History, lease::Leases>;
+        let (snapshot, rest): (Checkpoint, _) =
             postcard::take_from_bytes(bytes).map_err(|_| Error::CorruptJournal)?;
+        let (owner, mut base, mut history, mut leases) = match snapshot {
+            Snapshot::V1 { tablet, state } => (tablet, state, None, lease::Leases::default()),
+            Snapshot::V2 {
+                tablet,
+                state,
+                history,
+                leases,
+            } => (tablet, state, Some(history), leases),
+        };
         if !rest.is_empty()
             || owner != tablet
-            || state.last_key.checked_add(1) != Some(key)
-            || state.requests.len() as u64 > state.last_key
-            || state.revision > state.requests.len() as u64
-            || state.keys.iter().any(|(key, value)| {
+            || base.last_key.checked_add(1) != Some(key)
+            || base.requests.len() as u64 > base.last_key
+            || base.revision > base.last_key
+            || (history.is_none() && base.revision > base.requests.len() as u64)
+            || base.keys.iter().any(|(key, value)| {
                 !valid_key(key)
                     || value.bytes.len() > MAX_VALUE
-                    || !(1..=state.revision).contains(&value.mod_revision)
+                    || !(1..=base.revision).contains(&value.mod_revision)
             })
-            || state.requests.values().any(|(_, result)| {
-                result.revision > state.revision
+            || base.requests.values().any(|(_, result)| {
+                result.revision > base.revision
                     || result.changed > MAX_OPS
                     || (result.changed != 0 && result.revision == 0)
             })
         {
             return Err(Error::CorruptJournal);
         }
-        state.last_key = key;
-        Ok(state)
+        if let Some(history) = &mut history {
+            history.restore(&base)?;
+            leases.restore(&base)?;
+        }
+        base.last_key = key;
+        Ok(Self {
+            base,
+            history,
+            leases,
+        })
     }
 
     fn get(&self, key: &[u8]) -> Result<Reply, Error> {
@@ -360,37 +454,74 @@ impl State {
         } else {
             txn.failure
         };
-        for op in mutations {
-            match op {
-                Mutation::Put { key, value } => {
-                    self.keys.insert(
-                        key,
-                        Value {
-                            bytes: value,
-                            mod_revision: result.revision,
-                        },
-                    );
-                }
-                Mutation::Delete { key } => {
-                    self.keys.remove(&key);
-                }
-            }
-        }
+        self.apply_mutations(mutations, result.revision);
         self.last_key = key;
-        self.revision = result.revision;
         self.requests.insert(request_id, (fingerprint, result));
     }
 
+    fn apply_mutations(&mut self, mutations: Vec<Mutation>, revision: u64) {
+        let mut changes = Vec::new();
+        for op in mutations {
+            let (key, after) = match op {
+                Mutation::Put { key, value } => (
+                    key,
+                    Some(Value {
+                        bytes: value,
+                        mod_revision: revision,
+                    }),
+                ),
+                Mutation::Delete { key } => (key, None),
+            };
+            if self.history.is_none() {
+                match after {
+                    Some(value) => {
+                        self.base.keys.insert(key, value);
+                    }
+                    None => {
+                        self.base.keys.remove(&key);
+                    }
+                }
+                continue;
+            }
+            self.leases.detach(&key);
+            let before = match &after {
+                Some(value) => self.base.keys.insert(key.clone(), value.clone()),
+                None => self.base.keys.remove(&key),
+            };
+            if before.is_some() || after.is_some() {
+                changes.push(history::Change { key, before, after });
+            }
+        }
+        if let Some(history) = &mut self.history
+            && !changes.is_empty()
+        {
+            history.push(revision, changes);
+        }
+        self.revision = revision;
+    }
+
     fn replay(&mut self, key: u64, bytes: &[u8]) -> Result<(), Error> {
-        let (
+        let (journal, rest) =
+            postcard::take_from_bytes(bytes).map_err(|_| Error::CorruptJournal)?;
+        if !rest.is_empty() {
+            return Err(Error::CorruptJournal);
+        }
+        let (request_id, txn, result) = match journal {
             Journal::V1 {
                 request_id,
                 txn,
                 result,
-            },
-            rest,
-        ) = postcard::take_from_bytes(bytes).map_err(|_| Error::CorruptJournal)?;
-        if !rest.is_empty() || self.requests.contains_key(&request_id) {
+            } => (request_id, txn, result),
+            Journal::Lease {
+                request_id,
+                now_ms,
+                command,
+            } => {
+                return self.replay_lease(key, request_id, now_ms, command);
+            }
+        };
+        if self.requests.contains_key(&request_id) || self.leases.requests.contains_key(&request_id)
+        {
             return Err(Error::CorruptJournal);
         }
         txn.validate().map_err(|_| Error::CorruptJournal)?;

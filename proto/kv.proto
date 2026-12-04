@@ -9,6 +9,8 @@ service KeyValue {
   rpc Put(PutRequest) returns (TxnReply);
   rpc Delete(DeleteRequest) returns (TxnReply);
   rpc Txn(TxnRequest) returns (TxnReply);
+  rpc Watch(WatchRequest) returns (stream WatchReply);
+  rpc Lease(LeaseRequest) returns (LeaseReply);
 }
 
 message Entry {
@@ -19,6 +21,8 @@ message Entry {
 
 message GetRequest {
   bytes key = 1;
+  // Omit to read the latest version. Explicit zero selects the empty revision.
+  optional uint64 revision = 2;
 }
 
 message GetReply {
@@ -30,12 +34,14 @@ message RangeRequest {
   bytes prefix = 1;
   optional bytes after = 2;
   uint32 limit = 3;
+  // The entire prefix must belong to one tablet. Reuse for subsequent pages.
+  optional uint64 revision = 4;
 }
 
 message RangeReply {
   repeated Entry entries = 1;
   optional bytes next = 2;
-  // Present only for an unpartitioned namespace.
+  // Present for historical reads and latest reads on an unpartitioned namespace.
   optional uint64 revision = 3;
 }
 
@@ -87,6 +93,52 @@ message TxnReply {
   uint32 changed = 3;
 }
 
+message WatchRequest {
+  // All possible keys with this prefix must belong to one tablet.
+  bytes prefix = 1;
+  // Exclusive resume cursor. Omit to start at the current head.
+  optional uint64 after_revision = 2;
+}
+
+message WatchEvent {
+  oneof change {
+    Entry put = 1;
+    bytes deleted_key = 2;
+  }
+}
+
+message WatchReply {
+  // This cursor covers every matching change through revision. A transaction's
+  // matching events are never split between replies. Empty replies advance the cursor.
+  uint64 revision = 1;
+  repeated WatchEvent events = 2;
+}
+
+message LeaseRequest {
+  // Selects the tablet. For a leased put this must equal the key being written.
+  bytes route_key = 1;
+  // Required. Uses the same per-tablet ID space as Put/Delete/Txn.
+  optional uint64 request_id = 2;
+  oneof operation {
+    uint64 grant_ttl_ms = 3; // The request ID becomes the lease ID.
+    uint64 keep_alive = 4;
+    uint64 revoke = 5;
+    LeasedPut put = 6;
+  }
+}
+
+message LeasedPut {
+  uint64 lease_id = 1;
+  bytes value = 2;
+}
+
+message LeaseReply {
+  uint64 lease_id = 1;
+  optional uint64 deadline_ms = 2; // Unix time in milliseconds. Omitted on revoke.
+  uint64 revision = 3;
+  uint32 changed = 4;
+}
+
 // Serialized in the fusedb-kv-error-bin trailer for errors returned by KV.
 message ErrorDetail {
   enum Kind {
@@ -100,7 +152,14 @@ message ErrorDetail {
     EXHAUSTED = 7;
     CROSS_SHARD_TRANSACTION = 8;
     OVERLOADED = 9;
+    REVISION_COMPACTED = 10;
+    FUTURE_REVISION = 11;
+    CROSS_SHARD_RANGE = 12;
+    LEASE_NOT_FOUND = 13;
+    LEASE_EXPIRED = 14;
+    LEASE_LIMIT = 15;
   }
   Kind kind = 1;
   uint64 current_epoch = 2;
+  uint64 revision = 3;
 }

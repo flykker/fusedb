@@ -100,7 +100,11 @@ reports successful syncs without making them durable.
   journal compaction, Raft leader loss, and owner transfer across local processes.
 - [ ] Repeat the [KV gRPC load and failover drill](kv-grpc-load.md#run-on-three-isolated-hosts)
   on three separate hosts.
-- Add revision history, `Watch`, and leases to the KV layer.
+- [x] Add [revision history and resumable `Watch`](kv-tablet.md#historical-reads-and-watch)
+  for one KV tablet. Preserve the window across snapshots and owner transfer.
+- [x] Add [durable KV leases](kv-tablet.md#leases) with renewal, revocation,
+  leased puts, and automatic expiration.
+- [ ] Evaluate etcd wire compatibility for the KV API.
 - [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
   and single-shard transactions that survive owner replacement.
 - [x] Persist a versioned table catalog and static key-range routing for row

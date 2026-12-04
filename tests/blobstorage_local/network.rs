@@ -17,6 +17,266 @@ fn reserve(ip: &str) -> TcpListener {
 }
 
 #[test]
+fn kv_grpc_history_watch_and_leases_survive_compaction_and_transfer() {
+    use fusedb::kv::Event;
+    use fusedb::kv::grpc::{CallError, Client};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = reserve("127.0.0.1");
+    let new = reserve("127.0.0.1");
+    let old_addr = old.local_addr().unwrap();
+    let new_addr = new.local_addr().unwrap();
+    drop((old, new));
+    let mut cluster = Cluster::start_all_with(
+        dir.path().join("cluster"),
+        false,
+        &[
+            "--kv",
+            &old_addr.to_string(),
+            "102",
+            "--kv-split",
+            "m",
+            "103",
+            "--kv-snapshot-entries",
+            "1",
+        ],
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        async fn ready(address: SocketAddr) -> Client {
+            let client = Client::connect_lazy(address).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while client.get(b"a".to_vec()).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            client
+        }
+
+        let old = ready(old_addr).await;
+        let prefix = b"a".to_vec();
+        let a = b"a\0".to_vec();
+        let b = b"a\xff".to_vec();
+        let mut watch = old.watch(prefix.clone(), None).await.unwrap();
+        assert_eq!(watch.message().await.unwrap().unwrap().revision, 0);
+        let txn = Txn {
+            success: vec![
+                Mutation::Put {
+                    key: a.clone(),
+                    value: vec![1],
+                },
+                Mutation::Put {
+                    key: b.clone(),
+                    value: vec![2],
+                },
+            ],
+            ..Txn::default()
+        };
+        let first = old.txn(1, txn.clone()).await.unwrap();
+        let batch = watch.message().await.unwrap().unwrap();
+        assert_eq!(batch.revision, first.revision);
+        assert_eq!(batch.events.len(), 2);
+
+        let lease = old.grant_lease(2, a.clone(), 60_000).await.unwrap();
+        let leased = old
+            .put_with_lease(3, a.clone(), vec![3], lease.lease_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            watch.message().await.unwrap().unwrap().revision,
+            leased.revision
+        );
+        let kept = old.keep_alive(4, b.clone(), lease.lease_id).await.unwrap();
+        assert!(kept.deadline_ms >= lease.deadline_ms);
+        assert!(matches!(
+            old.put(4, a.clone(), vec![]).await,
+            Err(CallError::Kv(kv::Error::RequestConflict))
+        ));
+        assert!(matches!(
+            old.range_at(Vec::new(), None, 1, 0).await,
+            Err(CallError::Kv(kv::Error::CrossShardRange))
+        ));
+        assert!(matches!(
+            old.watch(Vec::new(), None).await,
+            Err(CallError::Kv(kv::Error::CrossShardRange))
+        ));
+
+        let page = old
+            .range_at(prefix.clone(), None, 1, first.revision)
+            .await
+            .unwrap();
+        assert_eq!(page.revision, Some(first.revision));
+        assert_eq!(page.entries[0].value, vec![1]);
+        assert_eq!(page.next, Some(a.clone()));
+        // Require a checkpoint containing the lease and verify actual log compaction.
+        eventually(
+            || {
+                let (leader, _) = cluster.leader();
+                let Ok(Response::TabletRecovery {
+                    snapshot_key: Some(snapshot),
+                    last_key: Some(head),
+                    ..
+                }) = local::call(
+                    &cluster.root,
+                    leader,
+                    &Request::TabletRecovery { tablet: 102 },
+                )
+                else {
+                    return None;
+                };
+                if snapshot != head || snapshot < 5 {
+                    return None;
+                }
+                matches!(
+                    local::call(
+                        &cluster.root,
+                        leader,
+                        &Request::Get {
+                            key: BlobKey {
+                                tablet: 102,
+                                key: snapshot - 1
+                            },
+                        }
+                    ),
+                    Ok(Response::Data(None))
+                )
+                .then_some(())
+            },
+            "KV owner did not checkpoint the lease and compact the log",
+        );
+        cluster.stop(Member::Two);
+        cluster.start_with(
+            Member::Two,
+            &[
+                "--kv",
+                &new_addr.to_string(),
+                "102",
+                "--kv-split",
+                "m",
+                "103",
+                "--kv-snapshot-entries",
+                "0",
+            ],
+        );
+        let new = ready(new_addr).await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), watch.message())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            old.get(a.clone()).await,
+            Err(CallError::Kv(kv::Error::StaleEpoch { .. }))
+        ));
+        assert_eq!(new.txn(1, txn).await.unwrap(), first);
+        assert_eq!(
+            new.keep_alive(4, b.clone(), lease.lease_id).await.unwrap(),
+            kept
+        );
+        assert_eq!(
+            new.get_at(a.clone(), first.revision)
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            vec![1]
+        );
+        assert_eq!(
+            new.range_at(prefix.clone(), page.next, 1, first.revision)
+                .await
+                .unwrap()
+                .entries[0]
+                .key,
+            b
+        );
+
+        let mut watch = new
+            .watch(prefix.clone(), Some(first.revision))
+            .await
+            .unwrap();
+        let resumed = watch.message().await.unwrap().unwrap();
+        assert_eq!(resumed.revision, leased.revision);
+        assert!(matches!(resumed.events.as_slice(), [Event::Put(entry)] if entry.value == vec![3]));
+        let revoked = new
+            .revoke_lease(5, a.clone(), lease.lease_id)
+            .await
+            .unwrap();
+        assert_eq!(revoked.changed, 1);
+        assert_eq!(
+            watch.message().await.unwrap().unwrap().events,
+            vec![Event::Delete { key: a.clone() }]
+        );
+        assert_eq!(
+            new.revoke_lease(5, a.clone(), lease.lease_id)
+                .await
+                .unwrap(),
+            revoked
+        );
+        assert!(
+            new.get_at(a.clone(), revoked.revision)
+                .await
+                .unwrap()
+                .entry
+                .is_none()
+        );
+
+        let short = new.grant_lease(6, a.clone(), 2_000).await.unwrap();
+        new.put_with_lease(7, a.clone(), vec![4], short.lease_id)
+            .await
+            .unwrap();
+        new.put_with_lease(8, b.clone(), vec![5], short.lease_id)
+            .await
+            .unwrap();
+        new.put(9, b.clone(), vec![6]).await.unwrap(); // A plain put detaches b.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let batch = watch.message().await.unwrap().unwrap();
+                if batch.events == [Event::Delete { key: a.clone() }] {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("lease did not expire with snapshot maintenance disabled");
+        assert!(new.get(a.clone()).await.unwrap().entry.is_none());
+        assert_eq!(new.get(b).await.unwrap().entry.unwrap().value, vec![6]);
+        assert!(matches!(
+            new.keep_alive(10, a.clone(), short.lease_id).await,
+            Err(CallError::Kv(kv::Error::LeaseNotFound))
+        ));
+        assert!(matches!(
+            new.get_at(a, u64::MAX).await,
+            Err(CallError::Kv(kv::Error::FutureRevision { .. }))
+        ));
+
+        let child = cluster.children[slot(Member::Two)].as_mut().unwrap();
+        // SAFETY: this PID belongs to the live test node.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("KV node did not stop with an open watch");
+    });
+}
+
+#[test]
 fn kv_grpc_routes_and_recovers_across_owner_transfer() {
     use fusedb::kv::grpc::{CallError, Client, wire};
 

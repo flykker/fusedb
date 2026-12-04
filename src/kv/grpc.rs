@@ -10,7 +10,7 @@ use prost::Message;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
-use super::{Compare, Entry, Error, Mutation, Txn, TxnResult};
+use super::{Compare, Entry, Error, Event, LeaseResult, Mutation, Txn, TxnResult, WatchBatch};
 
 pub(crate) use server::Bound;
 
@@ -79,6 +79,16 @@ impl From<Status> for CallError {
                 Kind::Exhausted => Some(Error::Exhausted),
                 Kind::CrossShardTransaction => Some(Error::CrossShardTransaction),
                 Kind::Overloaded => Some(Error::Overloaded),
+                Kind::RevisionCompacted => Some(Error::RevisionCompacted {
+                    oldest: detail.revision,
+                }),
+                Kind::FutureRevision => Some(Error::FutureRevision {
+                    current: detail.revision,
+                }),
+                Kind::CrossShardRange => Some(Error::CrossShardRange),
+                Kind::LeaseNotFound => Some(Error::LeaseNotFound),
+                Kind::LeaseExpired => Some(Error::LeaseExpired),
+                Kind::LeaseLimit => Some(Error::LeaseLimit),
                 Kind::Unspecified => None,
             }
         {
@@ -99,6 +109,12 @@ fn status(error: Error) -> Status {
         Error::Exhausted => (Code::ResourceExhausted, Kind::Exhausted),
         Error::CrossShardTransaction => (Code::InvalidArgument, Kind::CrossShardTransaction),
         Error::Overloaded => (Code::ResourceExhausted, Kind::Overloaded),
+        Error::RevisionCompacted { .. } => (Code::OutOfRange, Kind::RevisionCompacted),
+        Error::FutureRevision { .. } => (Code::OutOfRange, Kind::FutureRevision),
+        Error::CrossShardRange => (Code::InvalidArgument, Kind::CrossShardRange),
+        Error::LeaseNotFound => (Code::NotFound, Kind::LeaseNotFound),
+        Error::LeaseExpired => (Code::FailedPrecondition, Kind::LeaseExpired),
+        Error::LeaseLimit => (Code::ResourceExhausted, Kind::LeaseLimit),
         Error::SnapshotTooLarge | Error::SnapshotRequired => {
             return Status::internal("unexpected KV maintenance error");
         }
@@ -110,6 +126,11 @@ fn status(error: Error) -> Status {
     let detail = wire::ErrorDetail {
         kind: kind.into(),
         current_epoch,
+        revision: match error {
+            Error::RevisionCompacted { oldest } => oldest,
+            Error::FutureRevision { current } => current,
+            _ => 0,
+        },
     };
     let mut status = Status::new(code, format!("{error:?}"));
     status.metadata_mut().insert_bin(
@@ -127,10 +148,37 @@ pub struct Get {
 
 #[derive(Debug)]
 pub struct Page {
-    /// Present only when the namespace uses a single tablet.
+    /// Present for historical reads and latest reads on an unpartitioned namespace.
     pub revision: Option<u64>,
     pub entries: Vec<Entry>,
     pub next: Option<Vec<u8>>,
+}
+
+/// Resume with the last fully processed batch's revision after a disconnect.
+pub struct Watch(tonic::Streaming<wire::WatchReply>);
+
+impl Watch {
+    pub async fn message(&mut self) -> Result<Option<WatchBatch>, CallError> {
+        let Some(reply) = self.0.message().await? else {
+            return Ok(None);
+        };
+        let events = reply
+            .events
+            .into_iter()
+            .map(|event| {
+                use wire::watch_event::Change;
+                match event.change {
+                    Some(Change::Put(entry)) => Ok(Event::Put(entry.into())),
+                    Some(Change::DeletedKey(key)) => Ok(Event::Delete { key }),
+                    None => Err(Status::data_loss("missing KV watch event")),
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(WatchBatch {
+            revision: reply.revision,
+            events,
+        }))
+    }
 }
 
 /// Cloneable client. Each mutation attempt uses the caller's ID as supplied.
@@ -165,10 +213,18 @@ impl Client {
     }
 
     pub async fn get(&self, key: Vec<u8>) -> Result<Get, CallError> {
+        self.get_revision(key, None).await
+    }
+
+    pub async fn get_at(&self, key: Vec<u8>, revision: u64) -> Result<Get, CallError> {
+        self.get_revision(key, Some(revision)).await
+    }
+
+    async fn get_revision(&self, key: Vec<u8>, revision: Option<u64>) -> Result<Get, CallError> {
         let reply = self
             .0
             .clone()
-            .get(timed(wire::GetRequest { key }))
+            .get(timed(wire::GetRequest { key, revision }))
             .await?
             .into_inner();
         Ok(Get {
@@ -183,6 +239,27 @@ impl Client {
         after: Option<Vec<u8>>,
         limit: u32,
     ) -> Result<Page, CallError> {
+        self.range_revision(prefix, after, limit, None).await
+    }
+
+    pub async fn range_at(
+        &self,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+        revision: u64,
+    ) -> Result<Page, CallError> {
+        self.range_revision(prefix, after, limit, Some(revision))
+            .await
+    }
+
+    async fn range_revision(
+        &self,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: u32,
+        revision: Option<u64>,
+    ) -> Result<Page, CallError> {
         let reply = self
             .0
             .clone()
@@ -190,6 +267,7 @@ impl Client {
                 prefix,
                 after,
                 limit,
+                revision,
             }))
             .await?
             .into_inner();
@@ -242,6 +320,104 @@ impl Client {
             }))
             .await?;
         Ok(reply.into_inner().into())
+    }
+
+    pub async fn watch(
+        &self,
+        prefix: Vec<u8>,
+        after_revision: Option<u64>,
+    ) -> Result<Watch, CallError> {
+        let reply = self
+            .0
+            .clone()
+            .watch(wire::WatchRequest {
+                prefix,
+                after_revision,
+            })
+            .await?;
+        Ok(Watch(reply.into_inner()))
+    }
+
+    /// The request ID selects the new lease's ID. Route all its operations to the same tablet.
+    pub async fn grant_lease(
+        &self,
+        request_id: u64,
+        route_key: Vec<u8>,
+        ttl_ms: u64,
+    ) -> Result<LeaseResult, CallError> {
+        self.lease(
+            request_id,
+            route_key,
+            wire::lease_request::Operation::GrantTtlMs(ttl_ms),
+        )
+        .await
+    }
+
+    pub async fn keep_alive(
+        &self,
+        request_id: u64,
+        route_key: Vec<u8>,
+        lease_id: u64,
+    ) -> Result<LeaseResult, CallError> {
+        self.lease(
+            request_id,
+            route_key,
+            wire::lease_request::Operation::KeepAlive(lease_id),
+        )
+        .await
+    }
+
+    pub async fn revoke_lease(
+        &self,
+        request_id: u64,
+        route_key: Vec<u8>,
+        lease_id: u64,
+    ) -> Result<LeaseResult, CallError> {
+        self.lease(
+            request_id,
+            route_key,
+            wire::lease_request::Operation::Revoke(lease_id),
+        )
+        .await
+    }
+
+    pub async fn put_with_lease(
+        &self,
+        request_id: u64,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        lease_id: u64,
+    ) -> Result<LeaseResult, CallError> {
+        self.lease(
+            request_id,
+            key,
+            wire::lease_request::Operation::Put(wire::LeasedPut { lease_id, value }),
+        )
+        .await
+    }
+
+    async fn lease(
+        &self,
+        request_id: u64,
+        route_key: Vec<u8>,
+        operation: wire::lease_request::Operation,
+    ) -> Result<LeaseResult, CallError> {
+        let reply = self
+            .0
+            .clone()
+            .lease(timed(wire::LeaseRequest {
+                request_id: Some(request_id),
+                route_key,
+                operation: Some(operation),
+            }))
+            .await?
+            .into_inner();
+        Ok(LeaseResult {
+            lease_id: reply.lease_id,
+            deadline_ms: reply.deadline_ms,
+            revision: reply.revision,
+            changed: reply.changed as usize,
+        })
     }
 }
 

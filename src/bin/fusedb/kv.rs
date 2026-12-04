@@ -101,6 +101,8 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         }
         Ok(Reply::ShardedRange { entries, next }) => print_range(&entries, next.as_deref()),
         Ok(Reply::Txn(result)) => println!("{result:?}"),
+        Ok(Reply::Watch(batch)) => println!("{batch:?}"),
+        Ok(Reply::Lease(result)) => println!("{result:?}"),
         Ok(Reply::Snapshot { key, revision }) => println!("snapshot={key} revision={revision}"),
         Ok(Reply::Compacted { before }) => println!("compacted_before={before}"),
         Err(err) => return Err(io::Error::other(format!("{err:?}"))),

@@ -1,25 +1,31 @@
 use std::io;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, oneshot};
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::Server;
 use tonic::{Request as RpcRequest, Response, Status};
 
 use crate::blobstorage::local as storage;
 use crate::kv::local::{
-    MAINTENANCE_INTERVAL, OVERSIZED_RETRY_INTERVAL, RETRY_INTERVAL, ResponseBody, Routes, Tablet,
+    LEASE_POLL_INTERVAL, MAINTENANCE_INTERVAL, OVERSIZED_RETRY_INTERVAL, RETRY_INTERVAL,
+    ResponseBody, Routes, Tablet,
 };
-use crate::kv::{Error, Mutation, Reply, Request, Txn, valid_key, validate_range};
+use crate::kv::{
+    Error, Event, LeaseCommand, Mutation, Reply, Request, Txn, valid_key, validate_range,
+};
 
 use super::{MAX_MESSAGE, Options, TIMEOUT, status, wire};
 use wire::key_value_server::{KeyValue, KeyValueServer};
 
 const MAX_IN_FLIGHT: usize = 64;
+const MAX_WATCHES: usize = 16;
+const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const TABLET_QUEUE: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -85,15 +91,10 @@ impl Bound {
                 for _ in 0..workers.len() {
                     readiness.recv().map_err(io::Error::other)??;
                 }
-                let service = Service {
-                    routes: self.routes,
-                    workers,
-                    slots: Semaphore::new(MAX_IN_FLIGHT),
-                };
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(serve_grpc(self.listener, service, shutdown))
+                runtime.block_on(serve_grpc(self.listener, self.routes, workers, shutdown))
             })();
             stop_startup.store(true, Ordering::Relaxed);
             match result {
@@ -117,7 +118,7 @@ fn open_tablet(
 ) -> io::Result<Tablet> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-        match Tablet::open(storage.clone(), tablet) {
+        match Tablet::open_kv(storage.clone(), tablet) {
             Ok(owner) => return Ok(owner),
             Err(Error::Unavailable | Error::OutcomeUnknown) if Instant::now() < deadline => {
                 thread::sleep(MAINTENANCE_INTERVAL);
@@ -148,6 +149,8 @@ fn run_tablet(
 ) {
     let mut next_maintenance = Instant::now();
     let mut automatic = snapshot_entries != 0;
+    let mut next_expiration = Instant::now();
+    let mut expire = true;
     while !shutdown.load(Ordering::Relaxed) {
         let due = automatic && owner.maintenance_due(snapshot_entries);
         let wait = if due {
@@ -161,6 +164,22 @@ fn run_tablet(
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if expire
+            && !shutdown.load(Ordering::Relaxed)
+            && owner.leases_need_attention()
+            && Instant::now() >= next_expiration
+        {
+            let delay = match owner.maintain_leases() {
+                Ok(()) => LEASE_POLL_INTERVAL,
+                Err(Error::StaleEpoch { .. }) => {
+                    expire = false;
+                    automatic = false;
+                    continue;
+                }
+                Err(_) => RETRY_INTERVAL,
+            };
+            next_expiration = Instant::now() + delay;
         }
         if automatic
             && !shutdown.load(Ordering::Relaxed)
@@ -183,11 +202,13 @@ fn run_tablet(
 
 async fn serve_grpc(
     listener: TcpListener,
-    service: Service,
+    routes: Routes,
+    workers: Vec<mpsc::SyncSender<Work>>,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let incoming = TcpListenerStream::new(tokio::net::TcpListener::from_std(listener)?);
-    let service = KeyValueServer::new(service)
+    let (stop, stopped) = watch::channel(false);
+    let service = KeyValueServer::new(Service::new(routes, workers, stopped))
         .max_decoding_message_size(MAX_MESSAGE)
         .max_encoding_message_size(MAX_MESSAGE);
     Server::builder()
@@ -198,18 +219,48 @@ async fn serve_grpc(
             while !shutdown.load(Ordering::Relaxed) {
                 tokio::time::sleep(POLL_INTERVAL).await;
             }
+            let _ = stop.send(true);
         })
         .await
         .map_err(io::Error::other)
 }
 
+#[derive(Clone)]
 struct Service {
+    tablet_calls: Arc<TabletCalls>,
+    watches: Arc<Semaphore>,
+    stopped: watch::Receiver<bool>,
+}
+
+struct TabletCalls {
     routes: Routes,
     workers: Vec<mpsc::SyncSender<Work>>,
     slots: Semaphore,
 }
 
 impl Service {
+    fn new(
+        routes: Routes,
+        workers: Vec<mpsc::SyncSender<Work>>,
+        stopped: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            tablet_calls: Arc::new(TabletCalls {
+                routes,
+                workers,
+                slots: Semaphore::new(MAX_IN_FLIGHT),
+            }),
+            watches: Arc::new(Semaphore::new(MAX_WATCHES)),
+            stopped,
+        }
+    }
+
+    async fn call(&self, request: Request) -> Result<Reply, Status> {
+        self.tablet_calls.call(request).await
+    }
+}
+
+impl TabletCalls {
     async fn call(&self, request: Request) -> Result<Reply, Status> {
         let _slot = self
             .slots
@@ -227,9 +278,10 @@ impl Service {
 
     async fn forward(&self, index: usize, request: Request) -> ResponseBody {
         let lost = match request {
-            Request::Put { .. } | Request::Delete { .. } | Request::Txn { .. } => {
-                Error::OutcomeUnknown
-            }
+            Request::Put { .. }
+            | Request::Delete { .. }
+            | Request::Txn { .. }
+            | Request::Lease { .. } => Error::OutcomeUnknown,
             _ => Error::Unavailable,
         };
         let (reply, receive) = oneshot::channel();
@@ -245,7 +297,11 @@ impl Service {
 
 fn validate(request: &Request) -> Result<(), Error> {
     match request {
-        Request::Get { key } | Request::Delete { key, .. } if valid_key(key) => Ok(()),
+        Request::Get { key } | Request::GetAt { key, .. } | Request::Delete { key, .. }
+            if valid_key(key) =>
+        {
+            Ok(())
+        }
         Request::Put { key, value, .. }
             if valid_key(key) && value.len() <= crate::kv::MAX_VALUE =>
         {
@@ -255,7 +311,17 @@ fn validate(request: &Request) -> Result<(), Error> {
             prefix,
             after,
             limit,
+        }
+        | Request::RangeAt {
+            prefix,
+            after,
+            limit,
+            ..
         } => validate_range(prefix, after.as_deref(), *limit),
+        Request::WatchPage { prefix, .. } if prefix.len() <= crate::kv::MAX_KEY => Ok(()),
+        Request::Lease {
+            route_key, command, ..
+        } if valid_key(route_key) => command.validate(false),
         Request::Txn { txn, .. } => txn.validate(),
         _ => Err(Error::InvalidInput),
     }
@@ -263,12 +329,16 @@ fn validate(request: &Request) -> Result<(), Error> {
 
 #[tonic::async_trait]
 impl KeyValue for Service {
+    type WatchStream = ReceiverStream<Result<wire::WatchReply, Status>>;
+
     async fn get(
         &self,
         request: RpcRequest<wire::GetRequest>,
     ) -> Result<Response<wire::GetReply>, Status> {
-        let request = Request::Get {
-            key: request.into_inner().key,
+        let wire::GetRequest { key, revision } = request.into_inner();
+        let request = match revision {
+            Some(revision) => Request::GetAt { key, revision },
+            None => Request::Get { key },
         };
         match self.call(request).await? {
             Reply::Get { revision, entry } => Ok(Response::new(wire::GetReply {
@@ -287,11 +357,21 @@ impl KeyValue for Service {
             prefix,
             after,
             limit,
+            revision,
         } = request.into_inner();
-        let request = Request::Range {
-            prefix,
-            after,
-            limit: limit as usize,
+        let limit = limit as usize;
+        let request = match revision {
+            Some(revision) => Request::RangeAt {
+                prefix,
+                after,
+                limit,
+                revision,
+            },
+            None => Request::Range {
+                prefix,
+                after,
+                limit,
+            },
         };
         let (revision, entries, next) = match self.call(request).await? {
             Reply::Range {
@@ -362,6 +442,140 @@ impl KeyValue for Service {
         };
         txn_reply(self.call(Request::Txn { request_id, txn }).await?)
     }
+
+    async fn watch(
+        &self,
+        request: RpcRequest<wire::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let mut stopped = self.stopped.clone();
+        if *stopped.borrow_and_update() {
+            return Err(status(Error::Unavailable));
+        }
+        let slot = self
+            .watches
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| status(Error::Overloaded))?;
+        let wire::WatchRequest {
+            prefix,
+            after_revision,
+        } = request.into_inner();
+        let calls = self.tablet_calls.clone();
+        let first = watch_page(&calls, &prefix, after_revision).await?;
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let _slot = slot;
+            tokio::select! {
+                _ = stopped.changed() => (),
+                _ = run_watch(calls, prefix, first, send) => (),
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(receive)))
+    }
+
+    async fn lease(
+        &self,
+        request: RpcRequest<wire::LeaseRequest>,
+    ) -> Result<Response<wire::LeaseReply>, Status> {
+        use wire::lease_request::Operation;
+        let wire::LeaseRequest {
+            route_key,
+            request_id,
+            operation,
+        } = request.into_inner();
+        let request_id = request_id.ok_or_else(|| status(Error::InvalidInput))?;
+        let command = match operation {
+            Some(Operation::GrantTtlMs(ttl_ms)) => LeaseCommand::Grant { ttl_ms },
+            Some(Operation::KeepAlive(lease_id)) => LeaseCommand::KeepAlive { lease_id },
+            Some(Operation::Revoke(lease_id)) => LeaseCommand::Revoke { lease_id },
+            Some(Operation::Put(put)) => LeaseCommand::Put {
+                lease_id: put.lease_id,
+                key: route_key.clone(),
+                value: put.value,
+            },
+            None => return Err(status(Error::InvalidInput)),
+        };
+        let Reply::Lease(result) = self
+            .call(Request::Lease {
+                route_key,
+                request_id,
+                command,
+            })
+            .await?
+        else {
+            return Err(unexpected_reply());
+        };
+        Ok(Response::new(wire::LeaseReply {
+            lease_id: result.lease_id,
+            deadline_ms: result.deadline_ms,
+            revision: result.revision,
+            changed: result.changed as u32,
+        }))
+    }
+}
+
+async fn watch_page(
+    calls: &TabletCalls,
+    prefix: &[u8],
+    after_revision: Option<u64>,
+) -> Result<wire::WatchReply, Status> {
+    let Reply::Watch(batch) = calls
+        .call(Request::WatchPage {
+            prefix: prefix.to_vec(),
+            after_revision,
+        })
+        .await?
+    else {
+        return Err(unexpected_reply());
+    };
+    Ok(wire::WatchReply {
+        revision: batch.revision,
+        events: batch
+            .events
+            .into_iter()
+            .map(|event| wire::WatchEvent {
+                change: Some(match event {
+                    Event::Put(entry) => wire::watch_event::Change::Put(entry.into()),
+                    Event::Delete { key } => wire::watch_event::Change::DeletedKey(key),
+                }),
+            })
+            .collect(),
+    })
+}
+
+async fn run_watch(
+    calls: Arc<TabletCalls>,
+    prefix: Vec<u8>,
+    first: wire::WatchReply,
+    send: tokio::sync::mpsc::Sender<Result<wire::WatchReply, Status>>,
+) {
+    let mut cursor = first.revision;
+    let mut caught_up = first.events.is_empty();
+    if send.send(Ok(first)).await.is_err() {
+        return;
+    }
+    loop {
+        if caught_up {
+            tokio::time::sleep(WATCH_POLL_INTERVAL).await;
+        }
+        // A stalled stream cannot accumulate pages or hold a tablet queue slot.
+        let Ok(permit) = send.reserve().await else {
+            break;
+        };
+        match watch_page(&calls, &prefix, Some(cursor)).await {
+            Ok(page) => {
+                caught_up = page.events.is_empty();
+                if page.revision != cursor {
+                    cursor = page.revision;
+                    permit.send(Ok(page));
+                }
+            }
+            Err(error) => {
+                permit.send(Err(error));
+                break;
+            }
+        }
+    }
 }
 
 fn decode_branch(branch: Vec<wire::Mutation>) -> Result<Vec<Mutation>, Error> {
@@ -417,8 +631,9 @@ mod tests {
             reply,
         })
         .unwrap();
-        let service = Service {
-            routes: Routes::new(
+        let (_stop, stopped) = watch::channel(false);
+        let service = Service::new(
+            Routes::new(
                 100,
                 vec![crate::kv::local::Split {
                     start: b"m".to_vec(),
@@ -426,9 +641,9 @@ mod tests {
                 }],
             )
             .unwrap(),
-            workers: vec![left, right],
-            slots: Semaphore::new(MAX_IN_FLIGHT),
-        };
+            vec![left, right],
+            stopped,
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
