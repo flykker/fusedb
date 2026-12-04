@@ -18,6 +18,19 @@ a barrier report their own lock wait and count toward `shared barriers`. The
 benchmark counts admission overloads and transient BlobStorage failures
 separately. Retried transactions keep their original request ID and payload.
 
+The fifth argument selects catalog batching. Use `on` or `off` for a single
+run and `ab` or `ba` for paired runs in either order. Each half uses a fresh
+group with the same data, shard count, and workload. The benchmark also shows
+the leader and term at the start and end of measurement, plus per-member
+BlobStorage counters and histogram deltas across the three measured phases.
+Retry totals include setup. The histograms only measure work observed
+by the server and do not attribute every client retry to an individual RPC.
+
+```sh
+target/release/examples/datashard_sst_bench 128 4 cache 4 ab
+target/release/examples/datashard_sst_bench 128 4 cache 4 ba
+```
+
 Each mode starts a fresh three-member group, writes 576 rows of 16 KiB, and
 restarts the node hosting DataShard. The benchmark reports the first successful
 read and then runs two idle phases. The first includes lazy opens of the remaining
@@ -50,6 +63,58 @@ The first successful read after restarting the node that hosts DataShard took
 435.45 ms. The run counted 39 transient storage retries
 across setup and all phases, and zero shard admission overloads. In the mixed
 phase, 22 reads and 22 writes saw a merge in progress at shard dispatch.
+
+## Paired ReadIndex runs
+
+One local release run with `128 4 cache 4 ab` measured the same four-shard
+workload with batching enabled and disabled. Latencies are p99 in milliseconds.
+
+| Phase | Batching | Ops/s | Read | Write | Catalog lock | Catalog `ReadIndex` | Shared barriers |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle after restart | On | 68.2 | 267.01 | — | 78.15 | 47.43 | 26/128 |
+| Idle after restart | Off | 54.9 | 185.77 | — | 88.87 | 47.85 | 0/128 |
+| Warm idle | On | 79.2 | 130.23 | — | 81.86 | 50.87 | 30/128 |
+| Warm idle | Off | 54.9 | 167.82 | — | 119.71 | 50.81 | 0/128 |
+| Mixed | On | 57.2 | 139.48 | 184.41 | 55.52 | 44.80 | 41/256 |
+| Mixed | Off | 45.0 | 147.39 | 221.57 | 82.79 | 51.00 | 0/256 |
+
+During the measured phases the runs recorded 47 and 38 client admission
+rejections and 25 peer admission rejections each. Replica quorum misses were
+2 and 0. Both runs recorded zero failed VDisk writes, peer deadlines, and
+ambiguous Raft proposals. The runs chose different leaders, restarted with
+different recovery times (483.65 ms on and 2,030.33 ms off), and saw different
+amounts of compaction. In the mixed phase, 16 reads and 13 writes saw a merge
+at dispatch with batching on, versus 19 reads and 17 writes with it off.
+
+The reverse-order `128 4 cache 4 ba` run gave the following results.
+
+| Phase | Batching | Ops/s | Read | Write | Catalog lock | Catalog `ReadIndex` | Shared barriers |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle after restart | Off | 61.2 | 202.77 | — | 124.67 | 47.04 | 0/128 |
+| Idle after restart | On | 69.7 | 284.24 | — | 80.49 | 48.80 | 29/128 |
+| Warm idle | Off | 67.3 | 180.41 | — | 120.84 | 47.85 | 0/128 |
+| Warm idle | On | 69.6 | 161.14 | — | 80.28 | 47.47 | 42/128 |
+| Mixed | Off | 52.3 | 150.30 | 226.83 | 88.35 | 50.72 | 0/256 |
+| Mixed | On | 61.0 | 139.53 | 230.69 | 54.54 | 51.23 | 42/256 |
+
+Member 2 led at both measurement boundaries in each half of `ba` (term 2
+with batching off, term 1 with it on). The first successful read after
+restarting DataShard took 1,433.27 ms off and 408.71 ms on. The final storage
+sample also showed different checkpoint positions (56 off and 37 on).
+For that first read, catalog lock wait was 42.31 ms off and 45.98 ms on.
+The catalog `ReadIndex` RPC took 2.99 ms off and 6.10 ms on. In the mixed
+phase, 18 reads and 17 writes saw a merge at dispatch with batching off,
+versus 18 reads and 15 writes with it on.
+The runs recorded 27/28 client admission rejections, 16/19 peer admission
+rejections, and 1/2 replica quorum misses (off/on). Both recorded zero
+failed VDisk writes, peer deadlines, and ambiguous Raft proposals during the
+measured phases.
+
+Across both orders, batching lowered catalog lock p99 in each phase and
+raised mixed throughput by 17–27%. Warm throughput gains ranged from 3% to
+44%. The post-restart idle read p99 was higher with batching in both pairs.
+First-read time includes startup and recovery, and the mixed write p99 moved
+in opposite directions across the pairs.
 
 ## Catalog barrier batching before the single-process node
 

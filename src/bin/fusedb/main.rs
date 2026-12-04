@@ -15,9 +15,10 @@ const USAGE: &str = "usage: fusedb COMMAND ROOT ...\n\
     init ROOT [MEMBER]\n\
     serve ROOT MEMBER [--pg ADDR:PORT] [--datashard-diagnostics] [--no-auto-gc] [--rpc-workers N]\n\
         [--snapshot-entries N] [--cache-mib N] [--compaction-mib-per-sec N]\n\
+        [--no-read-batch] [--auto-split-mib N] [--cross-shard-writes]\n\
     datashard split ROOT REQUEST_ID TABLE KEY\n\
     kv COMMAND ROOT INSTANCE ...\n\
-    status|raft-checkpoint ROOT MEMBER\n\
+    status|metrics|raft-checkpoint ROOT MEMBER\n\
     head ROOT MEMBER TABLET\n\
     fence ROOT MEMBER TABLET EXPECTED_EPOCH REQUEST_ID\n\
     put ROOT MEMBER TABLET KEY EPOCH TEXT\n\
@@ -95,6 +96,18 @@ fn run() -> io::Result<()> {
                         config.datashard.compaction_bytes_per_sec = mib(count)?;
                         rest
                     }
+                    [flag, rest @ ..] if flag == "--no-read-batch" => {
+                        config.datashard.batch_read_index = false;
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--auto-split-mib" => {
+                        config.datashard.auto_split_bytes = mib(count)?;
+                        rest
+                    }
+                    [flag, rest @ ..] if flag == "--cross-shard-writes" => {
+                        config.datashard.cross_shard_writes = true;
+                        rest
+                    }
                     _ => return Err(input(USAGE)),
                 };
             }
@@ -102,6 +115,7 @@ fn run() -> io::Result<()> {
             return node::serve_until(root, member, config, &SHUTDOWN);
         }
         ("status", []) => Request::Status,
+        ("metrics", []) => Request::Metrics,
         ("raft-checkpoint", []) => Request::CheckpointRaft,
         ("head", [tablet]) => Request::TabletHead {
             tablet: number(tablet)?,

@@ -42,7 +42,8 @@ also run PostgreSQL and DataShard. SQL calls the colocated DataShard service
 in-process. [Node design](docs/node.md) · [Local cluster](docs/blobstorage-local.md)
 
 The row-table service adds a replicated schema catalog, typed DataShard rows,
-and single-shard transactions. Its PostgreSQL frontend serves simple and
+and atomic writes, including opt-in cross-shard statements within one group.
+Its PostgreSQL frontend serves simple and
 parameterized queries over loopback TCP. [SQL guide](docs/datashard.md)
 Rows are stored in replicated SST blocks with selective reads and background
 compaction. [YDB tablet parts](docs/ydb-sst.md) · [SST measurements](docs/datashard-sst-bench.md)

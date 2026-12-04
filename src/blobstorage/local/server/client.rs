@@ -2,16 +2,18 @@ use std::io;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::metrics::{Failure, Metrics, Timer};
 use super::super::network::Addresses;
 use super::super::network::{self, Lane};
 use super::super::{Request, Response};
 use super::{Answer, Event, Operation, Query, WRITE_LOCKS, WriteLocks};
 use crate::blobstorage::{
-    Blob, BlobKey, Command, Content, MAX_SST_BLOCKS, Member, Rejection, Reply, SST_BIT,
-    StageReceipt, StagedPut,
+    Blob, BlobKey, Command, Content, JournalAppend, MAX_ATOMIC_APPENDS, MAX_SST_BLOCKS, Member,
+    Rejection, Reply, SST_BIT, StageReceipt, StagedPut,
 };
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE, VDisk};
 
@@ -69,11 +71,20 @@ fn collect(disk: &Mutex<VDisk>, ids: &[u64]) -> PeerResponse {
 }
 
 fn store(disk: &Mutex<VDisk>, blob: Blob, bytes: &[u8]) -> PeerResponse {
-    if Content::of(bytes) == blob.content
-        && disk.lock().unwrap().put(blob.physical_id, bytes).is_ok()
-    {
+    if Content::of(bytes) != blob.content {
+        Failure::ReplicaWrite.increment();
+        return PeerResponse::Unavailable;
+    }
+    let started = Instant::now();
+    let mut disk = disk.lock().unwrap();
+    Timer::ReplicaLock.record(started);
+    let started = Instant::now();
+    let result = disk.put_measured(blob.physical_id, bytes, |at| Timer::ReplicaSync.record(at));
+    Timer::ReplicaPut.record(started);
+    if result.is_ok() {
         PeerResponse::Present
     } else {
+        Failure::ReplicaWrite.increment();
         PeerResponse::Unavailable
     }
 }
@@ -89,7 +100,10 @@ fn fetch(disk: &Mutex<VDisk>, blob: Blob) -> PeerResponse {
 
 impl Client {
     pub(in crate::blobstorage::local) fn admit(&self, request: &Request) -> io::Result<Response> {
-        let _slot = self.slots.try_acquire().map_err(io::Error::other)?;
+        let _slot = self.slots.try_acquire().map_err(|error| {
+            Failure::ClientBusy.increment();
+            io::Error::other(error)
+        })?;
         Ok(self.handle(request.clone()))
     }
 
@@ -101,6 +115,7 @@ impl Client {
 
     fn dispatch(&self, request: Request) -> Result<Response, Response> {
         match request {
+            Request::Metrics => Ok(Response::Metrics(Metrics::snapshot())),
             Request::Status => match self.ask(Operation::Status)? {
                 Answer::Status { leader, term } => Ok(Response::Status { leader, term }),
                 _ => unreachable!(),
@@ -120,6 +135,7 @@ impl Client {
             }),
             Request::Put { key, epoch, bytes } => self.put(key, epoch, bytes, false),
             Request::PutSnapshot { key, epoch, bytes } => self.put(key, epoch, bytes, true),
+            Request::PublishAppends(appends) => self.publish_appends(appends),
             Request::StageSst {
                 tablet,
                 epoch,
@@ -200,6 +216,13 @@ impl Client {
             }),
             Request::CollectGarbage { target, after } => self.collect_garbage(target, after),
             Request::RetireTablet { tablet } => self.propose(Command::RetireTablet { tablet }),
+            Request::RetireUnpublished { ids } if ids.len() <= GC_PAGE => {
+                match self.ask(Operation::RetireUnpublished(ids))? {
+                    Answer::Applied(Reply::UnpublishedRetired) => Ok(Response::UnpublishedRetired),
+                    _ => unreachable!(),
+                }
+            }
+            Request::RetireUnpublished { .. } => Err(Response::InvalidInput),
             Request::TabletHead { tablet }
             | Request::TabletRecovery { tablet }
             | Request::RecoverSst { tablet } => {
@@ -238,15 +261,32 @@ impl Client {
 
     fn ask(&self, operation: Operation) -> Result<Answer, Response> {
         let (reply, receive) = mpsc::sync_channel(1);
-        let lost = if matches!(operation, Operation::Propose(_)) {
+        let proposal = matches!(
+            operation,
+            Operation::Propose(_) | Operation::RetireUnpublished(_)
+        );
+        let lost = if proposal {
             Response::OutcomeUnknown
         } else {
             Response::Unavailable
         };
+        let started = Instant::now();
         self.events
-            .try_send(Event::Client(operation, reply))
-            .map_err(|_| Response::Unavailable)?;
-        receive.recv().map_err(|_| lost)?
+            .try_send(Event::Client(operation, reply, started))
+            .map_err(|error| {
+                if matches!(error, mpsc::TrySendError::Full(_)) {
+                    Failure::RaftQueueFull.increment();
+                }
+                Response::Unavailable
+            })?;
+        let result = receive.recv().unwrap_or(Err(lost));
+        if proposal {
+            Timer::Publish.record(started);
+            if matches!(result, Err(Response::OutcomeUnknown)) {
+                Failure::PublishUnknown.increment();
+            }
+        }
+        result
     }
 
     fn lookup(&self, key: BlobKey) -> Result<Option<Blob>, Response> {
@@ -266,6 +306,7 @@ impl Client {
                 Ok(Response::SstPublished(checkpoint))
             }
             Answer::Applied(Reply::TabletRetired) => Ok(Response::TabletRetired),
+            Answer::Applied(Reply::AppendsPublished) => Ok(Response::AppendsPublished),
             Answer::Applied(Reply::Rejected(rejection)) => Err(Response::Rejected(rejection)),
             _ => unreachable!(),
         }
@@ -287,7 +328,10 @@ impl Client {
         let _write = self.write_lock(key).lock().unwrap();
         let content = Content::of(&bytes);
         let prepare = Operation::PreparePut { key, snapshot };
-        let physical_id = match self.ask(prepare)? {
+        let started = Instant::now();
+        let prepared = self.ask(prepare);
+        Timer::Prepare.record(started);
+        let physical_id = match prepared? {
             Answer::Id(id) => id,
             Answer::Lookup(Some(blob)) if blob.content == content => {
                 return Ok(Response::Stored(blob));
@@ -320,6 +364,31 @@ impl Client {
         &self.write_locks[hash as usize % WRITE_LOCKS]
     }
 
+    fn publish_appends(&self, appends: Vec<JournalAppend>) -> Result<Response, Response> {
+        if !(2..=MAX_ATOMIC_APPENDS).contains(&appends.len())
+            || appends.iter().any(|append| {
+                append.key.tablet < SST_BIT
+                    || append.key.key == 0
+                    || append.key.key >= SST_BIT
+                    || append.bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64
+            })
+        {
+            return Err(Response::InvalidInput);
+        }
+        let mut writes = Vec::with_capacity(appends.len());
+        for JournalAppend { key, epoch, bytes } in appends {
+            let Answer::Id(physical_id) = self.ask(Operation::AllocateId)? else {
+                unreachable!();
+            };
+            let blob = Blob {
+                physical_id,
+                content: Content::of(&bytes),
+            };
+            writes.push(self.replicate(key, epoch, &bytes, blob)?);
+        }
+        self.propose(Command::PublishAppends { writes })
+    }
+
     fn replicate(
         &self,
         key: BlobKey,
@@ -339,7 +408,10 @@ impl Client {
             (true, true) => [self.member, first],
             (true, false) if self.store_on(second, blob, bytes) => [self.member, second],
             (false, true) if self.store_on(second, blob, bytes) => [first, second],
-            _ => return Err(Response::Unavailable),
+            _ => {
+                Failure::ReplicaQuorum.increment();
+                return Err(Response::Unavailable);
+            }
         };
         let write = StagedPut { key, epoch, blob };
         let receipts = members.map(|member| StageReceipt { member, write });
@@ -419,13 +491,34 @@ impl Client {
         let reply = if member == self.member {
             store(&self.disk, blob, bytes)
         } else {
-            self.peer(
+            let started = Instant::now();
+            let result = network::exchange(
+                &self.addresses,
                 member,
+                Lane::Peer,
                 &PeerRequest::Store {
                     blob,
                     bytes: bytes.to_vec(),
                 },
-            )
+                network::BULK_TIMEOUT,
+            );
+            Timer::PeerStore.record(started);
+            result.unwrap_or_else(|error| {
+                let status = error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<tonic::Status>());
+                match status.map(tonic::Status::code) {
+                    Some(tonic::Code::ResourceExhausted) => (), // Counted at the receiver.
+                    Some(tonic::Code::DeadlineExceeded | tonic::Code::Cancelled) => {
+                        Failure::PeerDeadline.increment()
+                    }
+                    _ if error.kind() == io::ErrorKind::TimedOut => {
+                        Failure::PeerDeadline.increment()
+                    }
+                    _ => Failure::PeerTransport.increment(),
+                }
+                PeerResponse::Unavailable
+            })
         };
         matches!(reply, PeerResponse::Present)
     }

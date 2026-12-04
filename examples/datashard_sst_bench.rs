@@ -43,6 +43,7 @@ fn main() -> io::Result<()> {
         .next()
         .map_or(Ok(1), |arg| arg.parse::<u64>())
         .map_err(io::Error::other)?;
+    let batching = args.next();
     let bin = std::env::current_exe()?
         .parent()
         .and_then(Path::parent)
@@ -58,26 +59,36 @@ fn main() -> io::Result<()> {
         .as_ref()
         .is_some_and(|mode| !configs.iter().any(|(name, ..)| name == mode))
         || !(1..=4).contains(&shards)
+        || !matches!(batching.as_deref(), None | Some("on" | "off" | "ab" | "ba"))
         || args.next().is_some()
     {
         return Err(io::Error::other(
-            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced [SHARDS]]]]",
+            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced [SHARDS [on|off|ab|ba]]]]]",
         ));
     }
+    let order: &[bool] = match batching.as_deref() {
+        Some("off") => &[false],
+        Some("ab") => &[true, false],
+        Some("ba") => &[false, true],
+        _ => &[true],
+    };
     for (name, workers, cache, rate) in configs {
         if mode.as_deref().is_none_or(|mode| mode == name) {
-            run(
-                &bin,
-                batches,
-                clients,
-                shards,
-                Config {
-                    name,
-                    workers,
-                    cache,
-                    rate,
-                },
-            )?;
+            for &read_batch in order {
+                run(
+                    &bin,
+                    batches,
+                    clients,
+                    shards,
+                    Config {
+                        name,
+                        workers,
+                        cache,
+                        rate,
+                        read_batch,
+                    },
+                )?;
+            }
         }
     }
     Ok(())
@@ -88,6 +99,7 @@ struct Config {
     workers: usize,
     cache: usize,
     rate: u64,
+    read_batch: bool,
 }
 
 fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) -> io::Result<()> {
@@ -106,23 +118,23 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         ));
     }
     let start = |entries: &str| {
-        Command::new(bin.join("fusedb"))
-            .arg("serve")
-            .arg(&root)
-            .args([
-                "1",
-                "--datashard-diagnostics",
-                "--rpc-workers",
-                &config.workers.to_string(),
-                "--snapshot-entries",
-                entries,
-                "--cache-mib",
-                &config.cache.to_string(),
-                "--compaction-mib-per-sec",
-                &config.rate.to_string(),
-            ])
-            .spawn()
-            .map(Process)
+        let mut command = Command::new(bin.join("fusedb"));
+        command.arg("serve").arg(&root).args([
+            "1",
+            "--datashard-diagnostics",
+            "--rpc-workers",
+            &config.workers.to_string(),
+            "--snapshot-entries",
+            entries,
+            "--cache-mib",
+            &config.cache.to_string(),
+            "--compaction-mib-per-sec",
+            &config.rate.to_string(),
+        ]);
+        if !config.read_batch {
+            command.arg("--no-read-batch");
+        }
+        command.spawn().map(Process)
     };
     let owner = start("0")?;
     let stride = batches
@@ -140,7 +152,8 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         .then_some(())
     })?;
     let overloads = std::sync::atomic::AtomicUsize::new(0);
-    let storage_retries = std::sync::atomic::AtomicUsize::new(0);
+    let unavailable = std::sync::atomic::AtomicUsize::new(0);
+    let unknown = std::sync::atomic::AtomicUsize::new(0);
     let call = |request| {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -157,11 +170,11 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                         Request::ProfiledGet { .. } | Request::StorageStats { .. }
                     ) && Instant::now() < deadline =>
                 {
-                    storage_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unavailable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(ds::Error::Storage(
-                    fusedb::kv::Error::OutcomeUnknown | fusedb::kv::Error::Unavailable,
+                    error @ (fusedb::kv::Error::OutcomeUnknown | fusedb::kv::Error::Unavailable),
                 )) if matches!(
                     request,
                     Request::Create { .. }
@@ -171,7 +184,12 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                 {
                     // The same transaction keeps its request ID and payload.
                     // SST snapshots reconcile the current checkpoint before retrying.
-                    storage_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let counter = if error == fusedb::kv::Error::OutcomeUnknown {
+                        &unknown
+                    } else {
+                        &unavailable
+                    };
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 result => return result.map_err(|error| io::Error::other(format!("{error:?}"))),
@@ -300,6 +318,8 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         _ => None,
     })?;
     let recovery_ms = millis(before.elapsed());
+    let initial_metrics = metrics(&root);
+    let initial_leader = leader(&root);
     let seed = |i| {
         let (key, exists) = sample_seed(i, SEED_BATCHES / shards);
         (i % shards * stride + key, exists)
@@ -325,6 +345,8 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     let cold = measure(clients, batches, idle)?;
     let warm = measure(clients, batches, idle)?;
     let mixed = measure(clients, batches, mixed)?;
+    let final_metrics = metrics(&root);
+    let final_leader = leader(&root);
     let storage = stats()?;
     let status = fs::read_to_string(format!("/proc/{}/status", owner.0.id()))?;
     let memory = |field| {
@@ -335,15 +357,17 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
             .unwrap_or("n/a")
     };
     println!(
-        "{} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} storage_retries={} {storage:?}",
+        "{} read_batch={} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} unavailable_retries={} outcome_unknown_retries={} {storage:?}",
         config.name,
+        config.read_batch,
         config.workers,
         config.cache,
         config.rate,
         memory("VmRSS:"),
         memory("VmHWM:"),
         overloads.load(std::sync::atomic::Ordering::Relaxed),
-        storage_retries.load(std::sync::atomic::Ordering::Relaxed),
+        unavailable.load(std::sync::atomic::Ordering::Relaxed),
+        unknown.load(std::sync::atomic::Ordering::Relaxed),
     );
     println!(
         "  first read after restart: catalog lock={:.2}ms catalog ReadIndex RPC={:?}ms",
@@ -352,10 +376,78 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
             .catalog_read_index_micros
             .map(|us| us as f64 / 1000.0)
     );
+    println!("  leader (member, term): before={initial_leader:?} after={final_leader:?}");
     cold.print("idle reads after restart");
     warm.print("warm idle reads");
     mixed.print("mixed reads/writes");
+    print_metrics(initial_metrics, final_metrics);
     Ok(())
+}
+
+fn leader(root: &Path) -> Option<(fusedb::blobstorage::Member, u64)> {
+    fusedb::blobstorage::Member::ALL
+        .into_iter()
+        .find_map(
+            |member| match local::call(root, member, &local::Request::Status) {
+                Ok(local::Response::Status {
+                    leader: Some(leader),
+                    term,
+                }) if leader == member => Some((member, term)),
+                _ => None,
+            },
+        )
+}
+
+fn metrics(root: &Path) -> [Option<local::Metrics>; 3] {
+    fusedb::blobstorage::Member::ALL.map(|member| {
+        let mut snapshot = None;
+        for _ in 0..10 {
+            if let Ok(local::Response::Metrics(metrics)) =
+                local::call(root, member, &local::Request::Metrics)
+            {
+                snapshot = Some(metrics);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        snapshot
+    })
+}
+
+fn print_metrics(before: [Option<local::Metrics>; 3], after: [Option<local::Metrics>; 3]) {
+    for (i, (before, after)) in before.into_iter().zip(after).enumerate() {
+        let (Some(before), Some(after)) = (before, after) else {
+            println!("  member {} metrics unavailable", i + 1);
+            continue;
+        };
+        println!("  member {} metrics across measured phases", i + 1);
+        for ((_, old), (name, new)) in before.latency.into_iter().zip(after.latency) {
+            let buckets = old
+                .into_iter()
+                .zip(new)
+                .map(|(old, new)| new.saturating_sub(old))
+                .collect::<Vec<_>>();
+            let total: u64 = buckets.iter().sum();
+            if total != 0 {
+                let mut count = 0;
+                let p99 = buckets
+                    .iter()
+                    .position(|n| {
+                        count += n;
+                        count >= (total * 99).div_ceil(100)
+                    })
+                    .unwrap();
+                if p99 + 1 == buckets.len() {
+                    println!("    {name}: n={total} p99 >= {}us", 1_u64 << (p99 - 1));
+                } else {
+                    println!("    {name}: n={total} p99 < {}us", 1_u64 << p99);
+                }
+            }
+        }
+        for ((_, old), (name, new)) in before.failures.into_iter().zip(after.failures) {
+            println!("    {name}: {}", new.saturating_sub(old));
+        }
+    }
 }
 
 // Mix hot and wide keys, including intentional holes inside block ranges.

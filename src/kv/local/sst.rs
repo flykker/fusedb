@@ -384,6 +384,38 @@ impl SstTablet {
             .and_then(|&(previous, result)| (previous == fingerprint).then_some(result)))
     }
 
+    pub(crate) fn prepare_append(
+        &mut self,
+        request_id: u64,
+        txn: Txn,
+    ) -> Result<(crate::blobstorage::JournalAppend, TxnResult), Error> {
+        self.sync()?;
+        txn.validate()?;
+        if self.requests.contains_key(&request_id) {
+            return Err(Error::RequestConflict);
+        }
+        let result = self.evaluate(&txn)?;
+        self.check_write_watermark(&txn, result)?;
+        let sequence = self.next_sequence()?;
+        let journal = Journal::V1 {
+            request_id,
+            txn,
+            result,
+        };
+        let bytes = postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?;
+        Ok((
+            crate::blobstorage::JournalAppend {
+                key: BlobKey {
+                    tablet: self.tablet,
+                    key: sequence,
+                },
+                epoch: self.epoch,
+                bytes,
+            },
+            result,
+        ))
+    }
+
     pub(crate) fn finish_flush(&mut self) -> Result<(), Error> {
         self.finish(true)
     }
@@ -498,6 +530,39 @@ impl SstTablet {
         sources
     }
 
+    /// Read the live prefix until the threshold is reached. Use live values
+    /// so deletes and older SST versions do not inflate the estimate.
+    pub(crate) fn find_split_key(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        threshold: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.sync()?;
+        let scan = Scan {
+            start,
+            exclusive: false,
+            end: Some(end),
+        };
+        let mut sources = self.sources(scan, None);
+        let mut bytes = 0_u64;
+        let mut crossed_half = false;
+        let mut boundary = None;
+        while let Some((key, value)) = next_row(&mut sources)? {
+            if let Some(value) = value {
+                if crossed_half && boundary.is_none() {
+                    boundary = Some(key.clone());
+                }
+                bytes = bytes.saturating_add((key.len() + value.bytes.len()) as u64);
+                crossed_half = bytes >= threshold / 2;
+                if bytes >= threshold && boundary.is_some() {
+                    return Ok(boundary);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Copy a frozen key range into a freshly bootstrapped child. Its sole
     /// journal entry installs the child's own schema. A committed import is
     /// the durable completion marker when the coordinator retries.
@@ -592,19 +657,9 @@ impl SstTablet {
                 Err(Error::RequestConflict)
             };
         }
-        let sequence = self
-            .last_key
-            .checked_add(1)
-            .filter(|key| *key < SST_BIT)
-            .ok_or(Error::Exhausted)?;
+        let sequence = self.next_sequence()?;
         let result = self.evaluate(&txn)?;
-        if self.options.automatic
-            && self.memtable_bytes() >= WRITE_WATERMARK
-            && !txn.branch(result.succeeded).is_empty()
-        {
-            // No journal RPC has been sent; the same request ID can retry.
-            return Err(Error::Overloaded);
-        }
+        self.check_write_watermark(&txn, result)?;
         let journal = Journal::V1 {
             request_id,
             txn,
@@ -626,6 +681,24 @@ impl SstTablet {
             }
             _ => Err(Error::OutcomeUnknown),
         }
+    }
+
+    fn next_sequence(&self) -> Result<u64, Error> {
+        self.last_key
+            .checked_add(1)
+            .filter(|key| *key < SST_BIT)
+            .ok_or(Error::Exhausted)
+    }
+
+    fn check_write_watermark(&self, txn: &Txn, result: TxnResult) -> Result<(), Error> {
+        if self.options.automatic
+            && self.memtable_bytes() >= WRITE_WATERMARK
+            && !txn.branch(result.succeeded).is_empty()
+        {
+            // No journal RPC has been sent; the same request ID can retry.
+            return Err(Error::Overloaded);
+        }
+        Ok(())
     }
 
     fn apply(

@@ -7,6 +7,13 @@ use crate::datashard::StorageStats;
 const SHARD_QUEUE: usize = 3;
 
 pub(super) type Response = mpsc::Receiver<Result<Reply, Error>>;
+type OwnerQueue = (Target, mpsc::SyncSender<Command>);
+pub(super) type PreparedAppend = (
+    crate::blobstorage::JournalAppend,
+    kv::TxnResult,
+    crate::datashard::Maintenance,
+    u64,
+);
 
 pub(super) enum Operation {
     Get {
@@ -21,6 +28,15 @@ pub(super) enum Operation {
     },
     Raw(kv::Request),
     Stats,
+    PrepareAppend {
+        request_id: u64,
+        txn: kv::Txn,
+        reply: mpsc::SyncSender<PreparedAppend>,
+    },
+    FindSplit {
+        bytes: u64,
+        reply: mpsc::SyncSender<Option<u64>>,
+    },
     Copy {
         left: Target,
         right: Target,
@@ -36,7 +52,7 @@ struct Command {
 
 pub(super) struct Shards {
     storage: rpc::Client,
-    owners: Mutex<BTreeMap<u64, mpsc::SyncSender<Command>>>,
+    owners: Mutex<BTreeMap<u64, OwnerQueue>>,
     cache: Arc<Mutex<BlockCache>>,
     background: Arc<Mutex<()>>,
     options: ServeOptions,
@@ -75,7 +91,7 @@ impl Shards {
                     .name(format!("datashard-{}", target.id))
                     .spawn(move || owner.run(receiver))
                     .map_err(|_| UNAVAILABLE)?;
-                entry.insert(sender)
+                entry.insert((target.clone(), sender))
             }
         };
         let (reply, response) = mpsc::sync_channel(1);
@@ -85,7 +101,7 @@ impl Shards {
             timing,
             reply,
         };
-        match sender.try_send(command) {
+        match sender.1.try_send(command) {
             Ok(()) => Ok(response),
             Err(mpsc::TrySendError::Full(_)) => Err(OVERLOADED),
             Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -95,9 +111,58 @@ impl Shards {
         }
     }
 
+    pub(super) fn probe(&self, after: u64, bytes: u64) -> Result<Option<SplitProbe>, Error> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let owners = self.owners.lock().map_err(|_| UNAVAILABLE)?;
+        let Some((&id, (target, sender))) = owners
+            .range((Excluded(after), Unbounded))
+            .chain(owners.iter())
+            .find(|(_, (target, _))| {
+                !target.name.is_empty() && target.table.partitions.len() < MAX_PAGE
+            })
+        else {
+            return Ok(None);
+        };
+        let (reply, result) = mpsc::sync_channel(1);
+        let (done, status) = mpsc::sync_channel(1);
+        let accepted = sender
+            .try_send(Command {
+                operation: Operation::FindSplit { bytes, reply },
+                enqueued: Instant::now(),
+                timing: RoutingTiming::default(),
+                reply: done,
+            })
+            .is_ok();
+        Ok(Some(SplitProbe {
+            id,
+            table: target.name.clone(),
+            response: accepted.then_some((result, status)),
+        }))
+    }
+
     pub(super) fn retire(&self, id: u64) {
         if let Ok(mut owners) = self.owners.lock() {
             owners.remove(&id);
+        }
+    }
+}
+
+pub(super) struct SplitProbe {
+    pub(super) id: u64,
+    pub(super) table: String,
+    response: Option<(mpsc::Receiver<Option<u64>>, Response)>,
+}
+
+impl SplitProbe {
+    pub(super) fn try_key(&self) -> Option<Result<Option<u64>, Error>> {
+        let Some((result, status)) = &self.response else {
+            return Some(Ok(None));
+        };
+        match status.try_recv() {
+            Ok(Ok(_)) => Some(result.try_recv().map_err(|_| UNAVAILABLE)),
+            Ok(Err(error)) => Some(Err(error)),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Ok(None)),
         }
     }
 }
@@ -264,6 +329,16 @@ impl Owner {
                     Reply::Transaction(result)
                 })
             }
+            Operation::PrepareAppend {
+                request_id,
+                txn,
+                reply,
+            } => {
+                let (append, result) = shard.prepare_append(request_id, txn)?;
+                let _ = reply.send((append, result, maintenance, timing.shard_queue_micros));
+                // Just a completion signal for the owner queue.
+                Ok(Reply::Transaction(result))
+            }
             Operation::Stats => {
                 let (checkpoint_through, runs, row_blocks, memtable_bytes, flushing) =
                     shard.stats();
@@ -276,6 +351,21 @@ impl Owner {
                     maintenance,
                     cache_bytes: self.cache.lock().map_err(|_| UNAVAILABLE)?.bytes(),
                 }))
+            }
+            Operation::FindSplit { bytes, reply } => {
+                let start = row_key(self.target.start);
+                let end = self.target.end.map_or_else(|| ROW_END.to_vec(), row_key);
+                let key = shard
+                    .find_split_key(&start, &end, bytes)?
+                    .map(|key| {
+                        let bytes = key.get(1..).ok_or(Error::CorruptMetadata)?;
+                        Ok::<_, Error>(u64::from_be_bytes(
+                            bytes.try_into().map_err(|_| Error::CorruptMetadata)?,
+                        ))
+                    })
+                    .transpose()?;
+                let _ = reply.send(key);
+                Ok(Reply::Table(table.clone()))
             }
             Operation::Copy { left, right } => {
                 shard.finish_flush()?;

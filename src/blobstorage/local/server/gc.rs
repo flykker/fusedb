@@ -1,14 +1,101 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 use crate::VDisk;
-use crate::blobstorage::Metadata;
+use crate::blobstorage::local::{Client, Request, Response};
+use crate::blobstorage::{Member, Metadata, SEQUENCE_BITS, SEQUENCE_MAX};
 
 const PAGE: usize = 8;
 const PAGE_INTERVAL: Duration = Duration::from_millis(50);
 const BUSY_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_INTERVAL: Duration = Duration::from_secs(1);
+const ORPHAN_GRACE: Duration = Duration::from_secs(60);
+
+pub(super) fn sweep_orphans(disk: &Mutex<VDisk>, rpc: Client, local: Member, stop: &AtomicBool) {
+    let mut leader = local;
+    while !stop.load(Ordering::Relaxed) {
+        // Each allocator has its own monotonic sequence. A cluster-wide max
+        // would let newer IDs from a lower-numbered member bypass the grace.
+        let bounds = {
+            let disk = disk.lock().unwrap();
+            Member::ALL.map(|member| {
+                let prefix = member.raft_id() << SEQUENCE_BITS;
+                (
+                    prefix + 1,
+                    disk.last_id(prefix + 1..=(prefix | SEQUENCE_MAX)),
+                )
+            })
+        };
+        pause(stop, ORPHAN_GRACE);
+        for (start, end) in bounds {
+            if let Ok(Some(end)) = end {
+                sweep_range(disk, &rpc, &mut leader, stop, start, end);
+            }
+        }
+    }
+}
+
+fn sweep_range(
+    disk: &Mutex<VDisk>,
+    rpc: &Client,
+    leader: &mut Member,
+    stop: &AtomicBool,
+    mut start: u64,
+    end: u64,
+) {
+    while start <= end && !stop.load(Ordering::Relaxed) {
+        let page = disk
+            .lock()
+            .unwrap()
+            .inventory_page(start..=end, super::client::GC_PAGE);
+        let Ok((ids, Some(last))) = page else { break };
+        if !ids.is_empty() {
+            let request = Request::RetireUnpublished { ids };
+            let preferred = *leader;
+            let targets = std::iter::once(preferred).chain(
+                Member::ALL
+                    .into_iter()
+                    .filter(|&member| member != preferred),
+            );
+            let mut retired = false;
+            for member in targets {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if matches!(
+                    rpc.request(member, &request),
+                    Ok(Response::UnpublishedRetired)
+                ) {
+                    *leader = member;
+                    retired = true;
+                    break;
+                }
+            }
+            if !retired {
+                pause(stop, ERROR_INTERVAL);
+                continue;
+            }
+        }
+        let Some(next) = last.checked_add(1) else {
+            break;
+        };
+        start = next;
+        pause(stop, PAGE_INTERVAL);
+    }
+}
+
+fn pause(stop: &AtomicBool, duration: Duration) {
+    let end = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(PAGE_INTERVAL));
+    }
+}
 
 pub(super) enum ResultOfPage {
     Collected,

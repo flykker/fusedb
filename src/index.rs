@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -11,9 +11,9 @@ pub(crate) trait SealedIndex {
     fn last_segment(&self) -> io::Result<Option<u64>>;
     fn segment_len(&self, id: u64) -> io::Result<Option<u64>>;
     fn get(&self, id: u64) -> io::Result<Option<Location>>;
-    fn check_absent(&self, entries: &HashMap<u64, Location>) -> io::Result<()>;
+    fn check_absent(&self, entries: &BTreeMap<u64, Location>) -> io::Result<()>;
     /// Store the blob locations and mark the segment indexed atomically.
-    fn seal(&self, id: u64, len: u64, entries: &HashMap<u64, Location>) -> io::Result<()>;
+    fn seal(&self, id: u64, len: u64, entries: &BTreeMap<u64, Location>) -> io::Result<()>;
 }
 
 const INDEX: &str = "blobs.redb";
@@ -33,6 +33,32 @@ impl RedbIndex {
             Ok(())
         })
         .map(Self)
+    }
+
+    pub(crate) fn last_id(&self, range: std::ops::RangeInclusive<u64>) -> io::Result<Option<u64>> {
+        let tx = self.0.begin_read().map_err(index_error)?;
+        let table = tx.open_table(BLOBS).map_err(index_error)?;
+        let mut entries = table.range(range).map_err(index_error)?;
+        Ok(entries
+            .next_back()
+            .transpose()
+            .map_err(index_error)?
+            .map(|(id, _)| id.value()))
+    }
+
+    pub(crate) fn ids(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+        limit: usize,
+    ) -> io::Result<Vec<u64>> {
+        let tx = self.0.begin_read().map_err(index_error)?;
+        let table = tx.open_table(BLOBS).map_err(index_error)?;
+        table
+            .range(range)
+            .map_err(index_error)?
+            .take(limit)
+            .map(|row| row.map(|(id, _)| id.value()).map_err(index_error))
+            .collect()
     }
 }
 
@@ -132,7 +158,7 @@ impl SealedIndex for RedbIndex {
         }))
     }
 
-    fn check_absent(&self, entries: &HashMap<u64, Location>) -> io::Result<()> {
+    fn check_absent(&self, entries: &BTreeMap<u64, Location>) -> io::Result<()> {
         if entries.is_empty() || self.last_segment()?.is_none() {
             return Ok(());
         }
@@ -146,7 +172,7 @@ impl SealedIndex for RedbIndex {
         Ok(())
     }
 
-    fn seal(&self, id: u64, len: u64, entries: &HashMap<u64, Location>) -> io::Result<()> {
+    fn seal(&self, id: u64, len: u64, entries: &BTreeMap<u64, Location>) -> io::Result<()> {
         let tx = self.0.begin_write().map_err(index_error)?;
         {
             let mut blobs = tx.open_table(BLOBS).map_err(index_error)?;

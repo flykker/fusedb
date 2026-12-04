@@ -82,8 +82,8 @@ requests, then opens row shards on demand. The catalog retains the
 
 The catalog resolves requests at a Raft read barrier and admits them to a queue
 of up to three waiting commands per shard. Each opened shard has one worker. It executes
-commands in order and performs its own maintenance. Waiting for a row shard
-does not hold the catalog lock. Shards share the point cache and the same
+commands in order and performs its own maintenance. Ordinary point requests
+release the catalog lock after enqueueing. Shards share the point cache and the same
 BlobStorage group, and at most one automatic SST worker runs at a time.
 A full shard queue returns `Overloaded` before the command reaches the shard.
 
@@ -114,8 +114,7 @@ using the same tablet IDs and skips already published child checkpoints.
 
 Both children inherit the source's request fingerprints and results so
 existing IDs can be retried after the split. A batch that now spans both
-children can return its original result or error via an exact retry. New
-cross-shard batches are still rejected. The inherited IDs are reserved in
+children can return its original result or error via an exact retry. The inherited IDs are reserved in
 both children. The old source worker exits after the copy. The completion
 record also queues source cleanup. Once the new map is committed, the
 coordinator asks BlobStorage to retire the source. A restart resumes this
@@ -132,6 +131,52 @@ resolved its current route and enqueued the shard command. Before a catalog
 write the owner invalidates the shared result, including when it freezes the
 source or publishes the children. A range scan reacquires the catalog lock
 between shards and returns `SplitInProgress` if the map version changed.
+`--no-read-batch` runs one catalog barrier per request for measurements. With
+`--cross-shard-writes`, a range request holds the lock for the entire page.
+
+### Automatic split
+
+Set `--auto-split-mib N` on the DataShard node to enable size-based splits.
+The default is zero. The coordinator probes opened shards in tablet ID order
+with at most one probe outstanding and skips a shard if its queue is full.
+The probe counts live encoded row bytes and chooses the first key after the
+half-threshold prefix. This avoids counting old versions and tombstones and
+does not guarantee equal-sized children for uneven key distributions. A
+matching shard uses the same persisted intent, copy, catalog publication, and
+retirement as a manual split. Children become candidates once opened.
+
+### Cross-shard writes
+
+`--cross-shard-writes` enables atomic single-table statements across shards in
+the same BlobStorage group. This covers SQL autocommit and Rust `Transact`
+batches of up to 32 mutations. Each participant evaluates its journal entry
+behind its existing queue. The catalog lock prevents new admissions and keeps
+the partition map stable during the statement. BlobStorage syncs each entry to
+two replicas and commits them and the catalog result together in one Raft
+command, checking participant epochs and journal heads before publishing any
+entry. A duplicate key prevents all row mutations and leaves a retry record.
+
+Successful cross-shard writes are visible atomically to point reads and
+individual range pages. A range page can still observe independently admitted
+single-shard writes. Pagination has no shared snapshot, and the feature covers
+one statement at a time. The catalog serializes cross-shard writes, including
+the time spent waiting for participants and replication. The result sums the
+changed rows and reports the maximum participant revision. A statement that
+touches the source of a pending split receives `SplitInProgress` and can retry
+against the new partition map.
+
+After an ambiguous result the owner fences the catalog epoch before routing
+more work. A replacement owner also fences the epoch and replays the catalog.
+If the batch committed, its catalog record returns the original result on an
+exact Rust retry with the same nonzero request ID and payload. If the fence
+wins, no participant append from the old epoch can publish. The SQL endpoint
+reports an ambiguous result as `40003`. Transaction IDs should be unique per
+table when issuing Rust requests across shards.
+
+FuseDB borrows the separation between deciding the outcome and applying the
+participant journals from YDB. Its single Raft group can commit every
+participant and the retry record in one command.
+[Coordinator comparison](ydb-datashard.md#transactions-across-shards)
 
 ## SST storage and recovery
 
@@ -189,12 +234,15 @@ merge is in flight. `ProfiledGet` reports the row and the lookup path
 transaction result and maintenance state at dispatch.
 Profiled replies report total catalog time, catalog lock wait, the duration
 of the catalog `ReadIndex` RPC if the request performed it, and time waiting
-for the shard worker. All timings are in microseconds. Use
+for the shard worker. A cross-shard write reports the largest participant
+queue wait and reports a merge ahead of a flush or idle participant. Returning
+a stored cross-shard result does not enqueue a shard command. All timings are
+in microseconds. Use
 matching client and server builds for the local Rust RPC. Owners that read
 child checkpoints must support the split manifest format.
-`Transact` commits up to 32 `Insert`, `Upsert`, or `Delete` mutations in a
-single shard. Rows follow schema column order. A request crossing shard
-boundaries is rejected before any row is modified. Duplicate primary keys in
+`Transact` commits up to 32 `Insert`, `Upsert`, or `Delete` mutations.
+Rows follow schema column order. New cross-shard batches require
+`--cross-shard-writes`. Duplicate primary keys in
 an insert cause the entire batch to fail. Retrying the same nonzero request
 ID and batch against the same shard returns the original result through an
 owner restart. The request ID namespace for `Create` is scoped to the catalog.
@@ -204,6 +252,7 @@ with `None` for an unbounded end. Each page contains up to 64 rows. Pass
 `next` as the next inclusive `start`. A page that spans several shards uses
 one read barrier per shard and has no shared snapshot revision. If the
 partition map changes while gathering a page, retry it from the same start.
+With `--cross-shard-writes`, the partition map is held stable for each page.
 
 ```sh
 cargo test --locked --test blobstorage_local datashard_

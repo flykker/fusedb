@@ -216,7 +216,7 @@ impl SealedIndex for SimStorage {
         Ok(self.0.borrow().indexed_blobs.get(&id).copied())
     }
 
-    fn check_absent(&self, entries: &HashMap<u64, Location>) -> io::Result<()> {
+    fn check_absent(&self, entries: &BTreeMap<u64, Location>) -> io::Result<()> {
         let image = self.0.borrow();
         if entries
             .keys()
@@ -227,7 +227,7 @@ impl SealedIndex for SimStorage {
         Ok(())
     }
 
-    fn seal(&self, id: u64, len: u64, entries: &HashMap<u64, Location>) -> io::Result<()> {
+    fn seal(&self, id: u64, len: u64, entries: &BTreeMap<u64, Location>) -> io::Result<()> {
         self.check_absent(entries)?;
         self.change(|image| {
             assert!(image.files[&(id + 1)].entry_synced);

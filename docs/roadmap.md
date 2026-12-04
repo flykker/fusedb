@@ -76,8 +76,9 @@ reports successful syncs without making them durable.
 - [x] Run concurrent client RPCs with a bounded local worker pool.
 - [x] Reclaim SST copies that reached disk before the stage commit once the
   reservation is retired.
-- [ ] Reclaim untracked `Put` and `PutSnapshot` payloads, old SST orphans,
-  segment metadata, and retired IDs.
+- [x] Sweep unpublished physical IDs, including interrupted `Put` and
+  `PutSnapshot`, through Raft before reclaiming their payloads.
+- [ ] Reclaim segment metadata and retired IDs.
 
 ## 2. Tablets and OLTP
 
@@ -114,8 +115,9 @@ reports successful syncs without making them durable.
 - [x] Share the catalog read barrier among queued requests and measure catalog
   lock wait and `ReadIndex` RPC time separately. [Local measurements](datashard-sst-bench.md#catalog-barrier-batching-before-the-single-process-node)
 - Compare Blocked Bloom and Binary Fuse on the target workload.
-- Add automatic splits and cross-shard transactions with explicitly
-  documented isolation and recovery semantics.
+- [x] Add opt-in size-based automatic splits using the durable split workflow.
+- [x] Add opt-in [cross-shard writes](datashard.md#cross-shard-writes) in one
+  BlobStorage group with explicit isolation and recovery semantics.
 
 ## 3. SQL
 

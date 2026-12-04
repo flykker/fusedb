@@ -106,11 +106,44 @@ cargo test --locked --release --test blobstorage_local network:: -- --test-threa
 The integration tests use three processes with separate VDisk directories and
 loopback addresses. The failure test stalls the snapshot stream, issues
 quorum-backed reads, then kills the leader. It checks the acknowledged blob
-after election, the lagging member's checkpoint, repair on its VDisk, and
-rejection of writes and linearizable reads with only one member available.
-The SQL test uses the same network transport for BlobStorage and checks
-`tokio-postgres` and, when installed, `psql` over loopback TCP across a
-restart of the node hosting PostgreSQL and DataShard.
+after election, the lagging member's checkpoint, orphan collection from the
+installed snapshot, and repair on its VDisk. A retry of the unpublished write
+gets a fresh physical ID. One remaining member cannot confirm reads or writes.
+The SQL test checks `tokio-postgres` and, when installed, `psql` over loopback
+TCP, including cross-shard inserts and restart of the SQL/DataShard node.
+
+The local network test `grpc_failover_during_reads_and_writes_preserves_acknowledged_blobs`
+kills the leader during a concurrent reader and writer run. It verifies all
+24 values after election and retries each write with its original key, epoch
+and payload to verify that its physical ID did not change.
+
+The cross-shard failover test drops Raft appends carrying `PublishAppends` and
+stops the leader after observing the proposal. With the DataShard owner still
+running, the test checks that recovery advances the catalog epoch and that
+the first range read after election sees neither row. Retrying the original
+request ID and payload commits both rows. A further retry returns the stored
+result.
+
+### Run on an isolated three-host test group
+
+Use fresh data directories, one build, and a separate tablet for the test.
+Capture `fusedb metrics ROOT MEMBER` for each member before and after each
+phase. The counters and histograms reset when that member restarts. RPC
+admission uses `try_acquire`, so saturation appears as a rejection count.
+Raft inbox queue time, replica disk lock and `sync_data` time, peer store RPC
+time, and proposal-to-apply time have separate histograms.
+
+1. Start two members, fence the test tablet, and issue `put` requests to the
+   leader. Save each confirmed key and value. Run `raft-checkpoint` on both
+   members, then start the third and check its checkpoint boundary.
+2. Continue writes and reads while stopping the leader. Record the election
+   time, reissue writes with an ambiguous outcome using the same tablet, key,
+   epoch and payload, and check every previously confirmed value through the
+   new leader. Restart the stopped member and track its checkpoint and repair.
+3. Run `repair ROOT LEADER TARGET` through every page while measuring read
+   latency. Record `next` cursors and repaired counts. Stop both peers of the
+   leader and verify that both a read and a new write fail to confirm. Restore
+   quorum and verify the confirmed keys again.
 
 [ydb-discovery]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/public/api/protos/ydb_discovery.proto#L11-L57
 [ydb-balancing]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/en/core/recipes/ydb-sdk/balancing.md#L1-L6

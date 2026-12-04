@@ -208,14 +208,28 @@ impl Service {
         storage: kv::local::Storage,
         wake: mpsc::Receiver<()>,
         running: mpsc::Receiver<()>,
+        auto_split_bytes: u64,
     ) {
         let mut refresh = true;
+        let mut probe = None;
+        let mut after = 0;
         loop {
             if running.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
                 break;
             }
             refresh = match self.coordinate_once(&storage, refresh) {
-                Ok(()) => false,
+                Ok(idle) => {
+                    if idle
+                        && auto_split_bytes != 0
+                        && let Err(error) =
+                            self.auto_split(&mut probe, &mut after, auto_split_bytes)
+                    {
+                        eprintln!("DataShard automatic split: {error:?}");
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Err(Error::Storage(kv::Error::Overloaded)) => true,
                 Err(error) => {
                     eprintln!("DataShard split coordinator: {error:?}");
@@ -226,8 +240,47 @@ impl Service {
         }
     }
 
-    fn coordinate_once(&self, storage: &kv::local::Storage, refresh: bool) -> Result<(), Error> {
-        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+    fn auto_split(
+        &self,
+        probe: &mut Option<worker::SplitProbe>,
+        after: &mut u64,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        if let Some(pending) = probe.as_ref() {
+            let Some(result) = pending.try_key() else {
+                return Ok(());
+            };
+            let pending = probe.take().unwrap();
+            if let Some(key) = result? {
+                let mut catalog = self.lock_catalog()?;
+                let table = catalog.table(&pending.table)?;
+                // A concurrent manual split may have replaced the probed range.
+                if catalog.pending()?.is_none()
+                    && table.partitions.len() < MAX_PAGE
+                    && table.partitions[table.partition(key)].tablet == pending.id
+                {
+                    use std::io::Read as _;
+                    let mut random = [0; 8];
+                    std::fs::File::open("/dev/urandom")
+                        .and_then(|mut file| file.read_exact(&mut random))
+                        .map_err(|_| UNAVAILABLE)?;
+                    let id = u64::from_le_bytes(random);
+                    if id != 0 {
+                        catalog.start_split(id, &pending.table, key)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        *probe = self.shards.probe(*after, bytes)?;
+        if let Some(next) = probe {
+            *after = next.id;
+        }
+        Ok(())
+    }
+
+    fn coordinate_once(&self, storage: &kv::local::Storage, refresh: bool) -> Result<bool, Error> {
+        let mut catalog = self.lock_catalog()?;
         if refresh {
             catalog.catalog.read_barrier()?;
         }
@@ -239,13 +292,12 @@ impl Service {
                 drop(catalog);
                 storage.retire_tablet(completed.retired_source)?;
                 return self
-                    .catalog
-                    .lock()
-                    .map_err(|_| UNAVAILABLE)?
-                    .finish_retirement(entry);
+                    .lock_catalog()?
+                    .finish_retirement(entry)
+                    .map(|()| false);
             }
             catalog.maintain();
-            return Ok(());
+            return Ok(true);
         };
         let mut updated = catalog.table(&intent.name)?;
         let index = updated.partition(intent.key);
@@ -279,11 +331,11 @@ impl Service {
         )?;
         drop(catalog);
         reply.recv().map_err(|_| UNAVAILABLE)??;
-        let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        let mut catalog = self.lock_catalog()?;
         let result = catalog.publish(&intent, updated);
         // On an ambiguous catalog commit the next barrier decides whether the
         // source remains frozen or the new ranges are current.
         self.shards.retire(source.id);
-        result
+        result.map(|()| false)
     }
 }

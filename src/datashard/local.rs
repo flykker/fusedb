@@ -1,3 +1,4 @@
+mod distributed;
 mod split;
 mod worker;
 
@@ -68,6 +69,9 @@ pub struct ServeOptions {
     pub snapshot_entries: u64,
     pub cache_bytes: usize,
     pub compaction_bytes_per_sec: u64,
+    pub batch_read_index: bool,
+    pub auto_split_bytes: u64,
+    pub cross_shard_writes: bool,
 }
 
 impl Default for ServeOptions {
@@ -76,6 +80,9 @@ impl Default for ServeOptions {
             snapshot_entries: kv::local::DEFAULT_SNAPSHOT_ENTRIES,
             cache_bytes: 4 * 1024 * 1024,
             compaction_bytes_per_sec: 16 * 1024 * 1024,
+            batch_read_index: true,
+            auto_split_bytes: 0,
+            cross_shard_writes: false,
         }
     }
 }
@@ -111,6 +118,7 @@ pub(crate) fn serve_on(
         next_maintenance: Instant::now(),
         snapshot_entries: options.snapshot_entries,
         batch: ReadBatch::default(),
+        uncertain_append: None,
     });
     let shards = worker::Shards::new(storage.clone(), options);
     let (split_wake, split_work) = mpsc::sync_channel(1);
@@ -119,6 +127,8 @@ pub(crate) fn serve_on(
         shards,
         split_wake,
         read_tickets: AtomicU64::new(0),
+        batch_read_index: options.batch_read_index,
+        cross_shard_writes: options.cross_shard_writes,
     });
     let listener = diagnostics
         .then(|| local_rpc::Listener::bind(&endpoint(root)))
@@ -150,7 +160,12 @@ pub(crate) fn serve_on(
         thread::Builder::new()
             .name("datashard-catalog".into())
             .spawn_scoped(scope, move || {
-                coordinator.coordinate(kv::local::Storage::new(storage), split_work, running);
+                coordinator.coordinate(
+                    kv::local::Storage::new(storage),
+                    split_work,
+                    running,
+                    options.auto_split_bytes,
+                );
             })?;
         let mut sessions = super::pg::Sessions::default();
         let result = (|| {
@@ -206,6 +221,8 @@ pub(super) struct Service {
     shards: worker::Shards,
     split_wake: mpsc::SyncSender<()>,
     read_tickets: AtomicU64,
+    batch_read_index: bool,
+    cross_shard_writes: bool,
 }
 
 struct Catalog {
@@ -213,6 +230,7 @@ struct Catalog {
     next_maintenance: Instant,
     snapshot_entries: u64,
     batch: ReadBatch,
+    uncertain_append: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -244,14 +262,29 @@ impl ReadBatch {
 }
 
 impl Service {
+    fn lock_catalog(&self) -> Result<MutexGuard<'_, Catalog>, Error> {
+        let mut lock = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        if let Some((epoch, id)) = lock.uncertain_append {
+            lock.catalog.fence_uncertain_append(epoch, id)?;
+            lock.uncertain_append = None;
+        }
+        Ok(lock)
+    }
+
     fn lock_for_read(&self) -> Result<(MutexGuard<'_, Catalog>, RoutingTiming), Error> {
         let started = Instant::now();
-        let ticket = self.read_tickets.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut lock = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+        let ticket = self
+            .batch_read_index
+            .then(|| self.read_tickets.fetch_add(1, Ordering::SeqCst) + 1);
+        let mut lock = self.lock_catalog()?;
         let catalog_lock_micros = micros(started.elapsed());
         let Catalog { catalog, batch, .. } = &mut *lock;
-        let catalog_read_index_micros =
-            batch.read(ticket, &self.read_tickets, || catalog.timed_read_barrier())?;
+        let catalog_read_index_micros = match ticket {
+            Some(ticket) => {
+                batch.read(ticket, &self.read_tickets, || catalog.timed_read_barrier())?
+            }
+            None => Some(micros(catalog.timed_read_barrier()?)),
+        };
         Ok((
             lock,
             RoutingTiming {
@@ -270,7 +303,7 @@ impl Service {
                 table,
                 definition,
             } => {
-                let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+                let mut catalog = self.lock_catalog()?;
                 return catalog
                     .create(request_id, &table, &definition)
                     .map(Reply::Table);
@@ -284,7 +317,7 @@ impl Service {
                 table,
                 key,
             } => {
-                let mut catalog = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
+                let mut catalog = self.lock_catalog()?;
                 let reply = catalog.start_split(request_id, &table, key);
                 let _ = self.split_wake.try_send(());
                 return reply;
@@ -351,7 +384,7 @@ impl Service {
             ),
             Request::StorageStats { table, key } => (table, Operation::Stats { key }),
         };
-        let (catalog, mut timing) = self.lock_for_read()?;
+        let (mut catalog, mut timing) = self.lock_for_read()?;
         let table = catalog.table(&name)?;
         let pending = catalog.pending()?;
         let (key, operation) = match operation {
@@ -364,6 +397,39 @@ impl Service {
                 profiled,
             } => {
                 let (key, txn, spans_shards) = transaction(request_id, &table, mutations)?;
+                timing.catalog_micros = micros(started.elapsed());
+                if let Some(result) = catalog.distributed_retry(table.id, request_id, &txn)? {
+                    return distributed::reply(result, profiled, timing, super::Maintenance::Idle);
+                }
+                if spans_shards && self.cross_shard_writes {
+                    if table.partition_version > 1 {
+                        // A retry can span children after a previously local
+                        // write. Children inherit that write's dedup record.
+                        let target = Target::named(&name, &table, table.partition(key));
+                        let request = worker::Operation::Transact {
+                            request_id,
+                            txn: txn.clone(),
+                            profiled,
+                            retry_only: true,
+                        };
+                        let response = self.route(&target, pending.as_ref(), request, timing)?;
+                        match response.recv().map_err(|_| UNAVAILABLE)? {
+                            Err(Error::CrossShardTransaction) => (),
+                            result => return result,
+                        }
+                    }
+                    return self.distributed_write(
+                        &mut catalog,
+                        &name,
+                        &table,
+                        txn,
+                        distributed::Write {
+                            request_id,
+                            profiled,
+                            timing,
+                        },
+                    );
+                }
                 if spans_shards && table.partition_version == 1 {
                     return Err(Error::CrossShardTransaction);
                 }
@@ -380,7 +446,7 @@ impl Service {
         };
         // Catalog mutation and enqueue share the lock. Once an intent is
         // committed, the split job follows every previously admitted command.
-        let target = Target::new(&table, table.partition(key));
+        let target = Target::named(&name, &table, table.partition(key));
         timing.catalog_micros = micros(started.elapsed());
         let reply = self.route(&target, pending.as_ref(), operation, timing)?;
         drop(catalog);
@@ -608,7 +674,7 @@ impl Service {
                 (end, next) => end.or(next),
             };
             let remaining = limit - rows.len();
-            let target = Target::new(&table, index);
+            let target = Target::named(name, &table, index);
             let reply = self.route(
                 &target,
                 catalog.pending()?.as_ref(),
@@ -620,7 +686,13 @@ impl Service {
                 }),
                 RoutingTiming::default(),
             )?;
-            drop(catalog);
+            // Keep the catalog locked across the whole page when atomic
+            // cross-shard statements are enabled. Otherwise a page could
+            // combine reads from either side of their publication.
+            let mut held = Some(catalog);
+            if !self.cross_shard_writes {
+                drop(held.take());
+            }
             let Reply::Range {
                 rows: page,
                 next: continuation,
@@ -640,7 +712,10 @@ impl Service {
             if next.is_none_or(|start| end.is_some_and(|end| end <= start)) {
                 break;
             }
-            (catalog, _) = self.lock_for_read()?;
+            catalog = match held {
+                Some(guard) => guard,
+                None => self.lock_for_read()?.0,
+            };
             if catalog.table(name)?.partition_version != table.partition_version {
                 return Err(Error::SplitInProgress);
             }
@@ -659,6 +734,7 @@ impl Service {
 
 #[derive(Clone)]
 struct Target {
+    name: String,
     id: u64,
     start: u64,
     end: Option<u64>,
@@ -667,8 +743,13 @@ struct Target {
 
 impl Target {
     fn new(table: &Table, index: usize) -> Self {
+        Self::named("", table, index)
+    }
+
+    fn named(name: &str, table: &Table, index: usize) -> Self {
         let partition = &table.partitions[index];
         Self {
+            name: name.to_owned(),
             id: partition.tablet,
             start: partition.start,
             end: table.partitions.get(index + 1).map(|p| p.start),

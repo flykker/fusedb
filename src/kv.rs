@@ -106,20 +106,20 @@ pub struct Entry {
     pub mod_revision: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Compare {
     pub key: Vec<u8>,
     /// Zero matches an absent key.
     pub mod_revision: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Mutation {
     Put { key: Vec<u8>, value: Vec<u8> },
     Delete { key: Vec<u8> },
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Txn {
     pub compares: Vec<Compare>,
     pub success: Vec<Mutation>,

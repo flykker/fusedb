@@ -104,8 +104,16 @@ Repair pages started after retirement exclude the source. If a repair was
 already in flight, the local tombstone prevents it from writing back a
 collected blob. Physical collection on each VDisk follows the same restart
 path as compaction. The command covers physical IDs known to the Raft state
-machine. Copies from `Put` or `PutSnapshot` whose proposals never reached
-the state machine still require a separate orphan collector.
+machine.
+
+Each member also scans its local inventory in bounded pages. The scan takes
+a high-water mark for each allocator, waits a minute and submits pages below
+those marks to the leader. The delay reduces interference with active writes.
+Out-of-order arrivals make this a sequence-based grace period, so publication
+and retirement still race in the Raft log. The first applied command wins.
+Published blobs and tracked SST reservations are protected at apply time.
+If retirement wins, a later `Put` or `PutSnapshot` retry uses a new physical
+ID. `--no-auto-gc` also disables inventory scanning on that member.
 
 To collect manually, send `gc` to the current leader for the target VDisk.
 The final argument is an optional physical ID cursor.

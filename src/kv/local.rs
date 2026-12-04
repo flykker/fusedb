@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
-use crate::blobstorage::{BlobKey, Member, Rejection};
+use crate::blobstorage::{BlobKey, JournalAppend, Member, Rejection};
 use crate::local_rpc;
 
 use super::{Error, Journal, Mutation, Reply, Request, State, Txn};
@@ -167,10 +167,14 @@ impl Storage {
         File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut id))
             .map_err(|_| Error::Unavailable)?;
+        self.fence(tablet, expected_epoch, u64::from_le_bytes(id))
+    }
+
+    fn fence(&self, tablet: u64, expected_epoch: u64, request_id: u64) -> Result<u64, Error> {
         match self.request(&BlobRequest::Fence {
             tablet,
             expected_epoch,
-            request_id: u64::from_le_bytes(id),
+            request_id,
         })? {
             Response::Fenced(epoch) => Ok(epoch),
             _ => Err(Error::CorruptJournal),
@@ -185,6 +189,7 @@ impl Storage {
             BlobRequest::Fence { .. }
                 | BlobRequest::Put { .. }
                 | BlobRequest::PutSnapshot { .. }
+                | BlobRequest::PublishAppends(_)
                 | BlobRequest::StageSst { .. }
                 | BlobRequest::PublishSst { .. }
                 | BlobRequest::CompactTablet { .. }
@@ -215,14 +220,17 @@ impl Storage {
                         Response::Rejected(
                             Rejection::InvalidSnapshot
                             | Rejection::Compacted
-                            | Rejection::UnknownReservation,
+                            | Rejection::UnknownReservation
+                            | Rejection::PhysicalIdRetired,
                         ) => Err(Error::OutcomeUnknown),
                         // A prior attempt at this journal position may have
                         // committed after our barrier. Reconcile on the next call.
                         Response::Rejected(Rejection::Conflict)
                             if matches!(
                                 request,
-                                BlobRequest::Put { .. } | BlobRequest::PutSnapshot { .. }
+                                BlobRequest::Put { .. }
+                                    | BlobRequest::PutSnapshot { .. }
+                                    | BlobRequest::PublishAppends(_)
                             ) =>
                         {
                             Err(lost)
@@ -262,6 +270,13 @@ impl Storage {
     pub(crate) fn retire_tablet(&self, tablet: u64) -> Result<(), Error> {
         match self.request(&BlobRequest::RetireTablet { tablet })? {
             Response::TabletRetired => Ok(()),
+            _ => Err(Error::CorruptJournal),
+        }
+    }
+
+    fn publish_appends(&self, appends: Vec<JournalAppend>) -> Result<(), Error> {
+        match self.request(&BlobRequest::PublishAppends(appends))? {
+            Response::AppendsPublished => Ok(()),
             _ => Err(Error::CorruptJournal),
         }
     }
@@ -417,6 +432,19 @@ impl Tablet {
         self.refresh().map(|_| ())
     }
 
+    pub(crate) fn fence_uncertain_append(
+        &mut self,
+        epoch: u64,
+        request_id: u64,
+    ) -> Result<(), Error> {
+        self.epoch = self.storage.fence(self.tablet, epoch, request_id)?;
+        self.read_barrier()
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub(crate) fn timed_read_barrier(&mut self) -> Result<std::time::Duration, Error> {
         let started = std::time::Instant::now();
         let recovery = self.recovery()?;
@@ -443,11 +471,48 @@ impl Tablet {
     /// The caller keeps its own durable operation ID in the transaction's keys.
     pub(crate) fn internal_txn(&mut self, txn: Txn) -> ResponseBody {
         self.refresh()?;
+        self.commit(self.internal_id()?, txn)
+    }
+
+    fn internal_id(&self) -> Result<u64, Error> {
         let mut id = u64::MAX - self.state.last_key;
         while self.state.requests.contains_key(&id) {
             id = id.checked_sub(1).ok_or(Error::Exhausted)?;
         }
-        self.commit(id, txn)
+        Ok(id)
+    }
+
+    pub(crate) fn commit_appends(
+        &mut self,
+        txn: Txn,
+        mut appends: Vec<JournalAppend>,
+    ) -> Result<(), Error> {
+        // The caller already holds the catalog lock and performed a read
+        // barrier. PublishAppends checks that every encoded position is next.
+        let id = self.internal_id()?;
+        txn.validate()?;
+        let fingerprint = txn.fingerprint()?;
+        let result = self.state.evaluate(&txn)?;
+        let sequence = self.state.last_key.checked_add(1).ok_or(Error::Exhausted)?;
+        let journal = Journal::V1 {
+            request_id: id,
+            txn,
+            result,
+        };
+        appends.push(JournalAppend {
+            key: BlobKey {
+                tablet: self.tablet,
+                key: sequence,
+            },
+            epoch: self.epoch,
+            bytes: postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?,
+        });
+        self.reconcile = true;
+        self.storage.publish_appends(appends)?;
+        let Journal::V1 { txn, .. } = journal;
+        self.state.apply(sequence, id, fingerprint, txn, result);
+        self.reconcile = false;
+        Ok(())
     }
 
     fn compact(&mut self, snapshot_key: u64) -> ResponseBody {

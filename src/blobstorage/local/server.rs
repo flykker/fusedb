@@ -13,6 +13,7 @@ use protobuf::Message as _;
 use raft::StateRole;
 use raft::prelude::{Message, MessageType};
 
+use super::metrics::Timer;
 use super::network::{self, Addresses, Lane};
 use super::{CLIENT_TIMEOUT, Response, member_path};
 use crate::blobstorage::raft_node::{Node, encode, other, validate_snapshot_header};
@@ -35,7 +36,7 @@ enum Event {
         index: u64,
         delivered: bool,
     },
-    Client(Operation, SyncSender<Result<Answer, Response>>),
+    Client(Operation, SyncSender<Result<Answer, Response>>, Instant),
 }
 
 enum Operation {
@@ -44,6 +45,7 @@ enum Operation {
     PreparePut { key: BlobKey, snapshot: bool },
     AllocateId,
     Propose(Box<Command>),
+    RetireUnpublished(Vec<u64>),
     Read(Query),
 }
 
@@ -178,6 +180,14 @@ pub(super) fn serve(
 
     thread::scope(|scope| {
         let addresses = &addresses;
+        if automatic_gc {
+            let rpc = super::Client {
+                addresses: addresses.clone(),
+                local: Some(client.clone()),
+            };
+            let disk = &disk;
+            scope.spawn(move || gc::sweep_orphans(disk, rpc, member, shutdown));
+        }
         let companion = companion.map(|serve| {
             let client = super::Client {
                 addresses: addresses.clone(),
@@ -436,7 +446,8 @@ fn run_raft(
             }) => {
                 node.report_snapshot(to, term, index, delivered);
             }
-            Ok(Event::Client(operation, response)) => {
+            Ok(Event::Client(operation, response, enqueued)) => {
+                Timer::RaftQueue.record(enqueued);
                 if let Some(wait) = start(&mut node, &mut read_id, operation, &response)? {
                     debug_assert!(pending.len() < workers);
                     pending.push(Pending {
@@ -480,7 +491,19 @@ fn start(
             {
                 Ok(Answer::Id(node.allocate_blob_id()?))
             }
-            Operation::Propose(command) => {
+            Operation::Propose(_) | Operation::RetireUnpublished(_) => {
+                let command = match operation {
+                    Operation::Propose(command) => command,
+                    Operation::RetireUnpublished(mut ids) => {
+                        ids.retain(|&id| node.metadata.is_unpublished_candidate(id));
+                        if ids.is_empty() {
+                            let _ = response.send(Ok(Answer::Applied(Reply::UnpublishedRetired)));
+                            return Ok(None);
+                        }
+                        Box::new(Command::RetireUnpublished { ids })
+                    }
+                    _ => unreachable!(),
+                };
                 let index = raft
                     .raft_log
                     .last_index()

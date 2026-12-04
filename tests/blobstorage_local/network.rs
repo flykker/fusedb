@@ -1,8 +1,16 @@
 use super::*;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+
+use protobuf::Message as _;
+use raft::eraftpb::{Message, MessageType};
 use tokio_postgres::NoTls;
 use tokio_postgres::types::Type as PgType;
+use tonic::transport::{Channel, Endpoint, Server};
+use tonic::{Request as RpcRequest, Response as RpcResponse, Status, Streaming};
 
 fn reserve(ip: &str) -> TcpListener {
     TcpListener::bind((ip, 0)).unwrap()
@@ -14,6 +22,68 @@ pub(super) fn free_pg_address() -> SocketAddr {
 
 mod wire {
     tonic::include_proto!("fusedb.storage.v1");
+}
+
+// Forward Raft traffic except appends carrying the cross-shard decision.
+// Heartbeats, ReadIndex, and replica Store RPCs keep working during the test.
+struct PublishGate {
+    target: Channel,
+    blocked: Arc<AtomicBool>,
+    intercepted: mpsc::Sender<(u64, u64)>,
+}
+
+#[tonic::async_trait]
+impl wire::blob_storage_server::BlobStorage for PublishGate {
+    async fn raft(
+        &self,
+        request: RpcRequest<wire::Frame>,
+    ) -> Result<RpcResponse<wire::Accepted>, Status> {
+        let frame = request.into_inner();
+        let message = Message::parse_from_bytes(&frame.payload).unwrap();
+        if self.blocked.load(Ordering::Relaxed)
+            && message.get_msg_type() == MessageType::MsgAppend
+            && message.get_entries().iter().any(|entry| {
+                // The first byte is FuseDB's Raft command format version.
+                entry.data.strip_prefix(&[1]).is_some_and(|data| {
+                    matches!(
+                        postcard::from_bytes(data),
+                        Ok(fusedb::blobstorage::Command::PublishAppends { .. })
+                    )
+                })
+            })
+        {
+            let _ = self.intercepted.send((message.from, message.term));
+            return Err(Status::unavailable("test dropped PublishAppends"));
+        }
+        wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
+            .raft(frame)
+            .await
+    }
+
+    async fn snapshot(
+        &self,
+        _: RpcRequest<Streaming<wire::Frame>>,
+    ) -> Result<RpcResponse<wire::Accepted>, Status> {
+        Err(Status::unimplemented("test proxies only the Raft lane"))
+    }
+
+    type PeerStream = tokio_stream::Empty<Result<wire::Frame, Status>>;
+
+    async fn peer(
+        &self,
+        _: RpcRequest<Streaming<wire::Frame>>,
+    ) -> Result<RpcResponse<Self::PeerStream>, Status> {
+        Err(Status::unimplemented("test proxies only the Raft lane"))
+    }
+
+    type ClientStream = Self::PeerStream;
+
+    async fn client(
+        &self,
+        _: RpcRequest<Streaming<wire::Frame>>,
+    ) -> Result<RpcResponse<Self::ClientStream>, Status> {
+        Err(Status::unimplemented("test proxies only the Raft lane"))
+    }
 }
 
 pub(super) fn stall_client(
@@ -45,11 +115,11 @@ pub(super) fn stall_client(
 
 // Open an HTTP/2 connection to the real receiver and wait for the first
 // request DATA frame. Hold the rest of the stream until the leader dies.
-fn stall_snapshot(proxy: &TcpListener, target: SocketAddr) -> (TcpStream, TcpStream) {
+fn stall_transfer(proxy: &TcpListener, target: SocketAddr) -> (TcpStream, TcpStream) {
     proxy.set_nonblocking(true).unwrap();
     let mut source = eventually(
         || proxy.accept().ok().map(|(stream, _)| stream),
-        "snapshot sender did not connect",
+        "gRPC sender did not connect",
     );
     let mut sink = TcpStream::connect_timeout(&target, Duration::from_secs(2)).unwrap();
     for stream in [&source, &sink] {
@@ -78,7 +148,7 @@ fn stall_snapshot(proxy: &TcpListener, target: SocketAddr) -> (TcpStream, TcpStr
         source.read_exact(&mut body).unwrap();
         if header[3] == 0 && length > 0 {
             // Indicate an in-progress frame to the receiver, without allowing
-            // tonic to decode or acknowledge the complete snapshot.
+            // tonic to decode or acknowledge the complete transfer.
             sink.write_all(&header).unwrap();
             sink.write_all(&body[..1]).unwrap();
             return (source, sink);
@@ -177,6 +247,27 @@ fn grpc_snapshot_interruption_repair_and_minority() {
     assert_eq!(cluster.node(leader).fence(leader, 0), Response::Fenced(1));
     let bytes = vec![0xA7; 2 * 1024 * 1024];
     let blob = stored(cluster.node(leader).put(leader, 1, 1, &bytes));
+    // This member has the durable bytes of an unpublished attempt but will
+    // learn their retirement only by installing the Raft snapshot.
+    let orphan = blob.physical_id + 1;
+    let orphan_bytes = vec![0xA5; 128 * 1024];
+    let lagging_disk = cluster.node(lagging).root.join("member-3");
+    fusedb::VDisk::open(&lagging_disk)
+        .unwrap()
+        .put(orphan, &orphan_bytes)
+        .unwrap();
+    let orphan_segment =
+        std::fs::File::open(lagging_disk.join("segment-00000000000000000000.dat")).unwrap();
+    let orphan_offset = orphan_segment.metadata().unwrap().len() - orphan_bytes.len() as u64 + 8192;
+    assert_eq!(
+        cluster.node(leader).call(
+            leader,
+            Request::RetireUnpublished {
+                ids: vec![blob.physical_id, orphan],
+            },
+        ),
+        Response::UnpublishedRetired
+    );
     let Response::RaftCheckpoint { index } =
         cluster.node(leader).call(leader, Request::CheckpointRaft)
     else {
@@ -194,7 +285,7 @@ fn grpc_snapshot_interruption_repair_and_minority() {
     );
 
     cluster.start(lagging);
-    let (source, sink) = stall_snapshot(&proxy, cluster.addresses[slot(lagging)][1]);
+    let (source, sink) = stall_transfer(&proxy, cluster.addresses[slot(lagging)][1]);
     let head = Request::TabletHead { tablet: TABLET };
     let before = Instant::now();
     assert_eq!(
@@ -287,18 +378,428 @@ fn grpc_snapshot_interruption_repair_and_minority() {
         },
         "restarted leader did not catch up",
     );
+    eventually(
+        || {
+            let mut byte = [0xA5];
+            orphan_segment
+                .read_exact_at(&mut byte, orphan_offset)
+                .unwrap();
+            (byte == [0]).then_some(())
+        },
+        "lagging member did not collect the orphan from the snapshot tombstone",
+    );
     cluster.stop(leader);
     cluster.stop(lagging);
-    let disk = fusedb::VDisk::open(cluster.node(lagging).root.join("member-3")).unwrap();
-    assert_eq!(disk.get(blob.physical_id).unwrap(), Some(bytes));
+    let mut disk = fusedb::VDisk::open(lagging_disk).unwrap();
+    assert_eq!(disk.get(blob.physical_id).unwrap(), Some(bytes.clone()));
+    assert_eq!(disk.get(orphan).unwrap(), None);
+    assert!(disk.put(orphan, &orphan_bytes).is_err());
+    drop(disk);
+    // Restore quorum and retry the unpublished logical write. It must use a
+    // fresh physical ID, while the earlier acknowledged write keeps its ID.
+    cluster.start(lagging);
+    let (current, _) = cluster.leader();
+    let node = cluster.node(current);
+    let retry = eventually(
+        || match local::call(
+            &node.root,
+            current,
+            &Request::Put {
+                key: blob_key(2),
+                epoch: 1,
+                bytes: orphan_bytes.clone(),
+            },
+        )
+        .ok()?
+        {
+            Response::Stored(blob) => Some(blob),
+            Response::Unavailable | Response::NotLeader { .. } | Response::OutcomeUnknown => None,
+            reply => panic!("unexpected response to orphan retry: {reply:?}"),
+        },
+        "logical write did not recover after the orphan was collected",
+    );
+    assert_ne!(retry.physical_id, orphan);
+    assert_eq!(
+        node.get(current, 2),
+        Response::Data(Some(orphan_bytes.clone()))
+    );
+    assert_eq!(
+        node.put(current, 2, 1, &orphan_bytes),
+        Response::Stored(retry)
+    );
+    assert_eq!(node.put(current, 1, 1, &bytes), Response::Stored(blob));
+    cluster.stop(lagging);
     assert!(matches!(
         cluster.node(follower).get(follower, 1),
         Response::Unavailable | Response::NotLeader { .. }
     ));
     assert!(matches!(
-        cluster.node(follower).put(follower, 2, 1, b"minority"),
+        cluster.node(follower).put(follower, 3, 1, b"minority"),
         Response::Unavailable | Response::NotLeader { .. } | Response::OutcomeUnknown
     ));
+}
+
+#[test]
+fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = reserve("127.0.0.1");
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    // Block only the first Store RPC. The Raft lanes stay connected, and the
+    // third member is down so a fallback cannot finish staging the block.
+    for (member, peer) in [(Member::One, Member::Two), (Member::Two, Member::One)] {
+        let mut routes = cluster.addresses;
+        routes[slot(peer)][2] = proxy.local_addr().unwrap();
+        TcpCluster::write_routes(&cluster.node(member).root, &routes);
+        cluster.start(member);
+    }
+    let (leader, _) = cluster.leader();
+    let peer = if leader == Member::One {
+        Member::Two
+    } else {
+        Member::One
+    };
+    let tablet = (1_u64 << 63) + 1;
+    let fence = |expected_epoch| Request::Fence {
+        tablet,
+        expected_epoch,
+        request_id: expected_epoch,
+    };
+    assert_eq!(
+        cluster.node(leader).call(leader, fence(0)),
+        Response::Fenced(1)
+    );
+    let root = cluster.node(leader).root.clone();
+    let segment_path = root.join(format!(
+        "member-{}/segment-00000000000000000000.dat",
+        id(leader)
+    ));
+    let probe = || {
+        let mut byte = [0];
+        std::fs::File::open(&segment_path)
+            .ok()?
+            .read_exact_at(&mut byte, 24 + 4096)
+            .ok()?;
+        Some(byte[0])
+    };
+    let writer = thread::spawn(move || {
+        local::call(
+            root,
+            leader,
+            &Request::StageSst {
+                tablet,
+                epoch: 1,
+                base: None,
+                bytes: vec![0x7a; 16 * 1024],
+            },
+        )
+    });
+    let (source, sink) = stall_transfer(&proxy, cluster.addresses[slot(peer)][2]);
+    eventually(
+        || (probe() == Some(0x7a)).then_some(()),
+        "leader did not write the reserved bytes",
+    );
+    assert!(matches!(
+        cluster
+            .node(leader)
+            .call(leader, Request::RecoverSst { tablet }),
+        Response::SstRecovery {
+            staged_blocks: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        cluster.node(leader).call(leader, Request::CheckpointRaft),
+        Response::RaftCheckpoint { .. }
+    ));
+    cluster.stop(leader);
+    source.shutdown(Shutdown::Both).ok();
+    sink.shutdown(Shutdown::Both).ok();
+    drop((source, sink, proxy));
+    assert!(writer.join().unwrap().is_err());
+
+    cluster.start(Member::Three);
+    let (new_leader, _) = cluster.leader();
+    assert_eq!(
+        cluster.node(new_leader).call(new_leader, fence(1)),
+        Response::Fenced(2)
+    );
+    TcpCluster::write_routes(&cluster.node(leader).root, &cluster.addresses);
+    cluster.start(leader);
+    eventually(
+        || (probe() == Some(0)).then_some(()),
+        "VDisk retained the copy from before the stage commit",
+    );
+}
+
+#[test]
+fn cross_shard_write_fences_uncommitted_publication_after_leader_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let blocked = Arc::new(AtomicBool::new(true));
+    let (intercepted, proposals) = mpsc::channel();
+    let proxies = Member::ALL.map(|member| {
+        let listener = reserve("127.0.0.1");
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let blocked = blocked.clone();
+        let intercepted = intercepted.clone();
+        let target = cluster.addresses[slot(member)][0];
+        runtime.spawn(async move {
+            let target = Endpoint::from_shared(format!("http://{target}"))
+                .unwrap()
+                .connect_timeout(Duration::from_millis(250))
+                .connect_lazy();
+            let service = PublishGate {
+                target,
+                blocked,
+                intercepted,
+            };
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            Server::builder()
+                .add_service(wire::blob_storage_server::BlobStorageServer::new(service))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        address
+    });
+    for member in Member::ALL {
+        let mut routes = cluster.addresses;
+        for peer in Member::ALL.into_iter().filter(|&peer| peer != member) {
+            routes[slot(peer)][0] = proxies[slot(peer)];
+        }
+        TcpCluster::write_routes(&cluster.node(member).root, &routes);
+    }
+    cluster.start(Member::One);
+    cluster.start(Member::Two);
+    let (leader, term) = cluster.leader();
+    let owner = Member::Three;
+    let root = cluster.node(owner).root.clone();
+    cluster.nodes[slot(owner)].start_with(
+        owner,
+        &[
+            "--datashard-diagnostics",
+            "--snapshot-entries",
+            "0",
+            "--cross-shard-writes",
+        ],
+    );
+    let execute = |request: &ds::Request| {
+        eventually(
+            || match ds::call(&root, request).ok()? {
+                Err(ds::Error::Storage(kv::Error::Unavailable | kv::Error::OutcomeUnknown)) => None,
+                reply => Some(reply),
+            },
+            "DataShard request did not finish",
+        )
+    };
+    let table = || "distributed_rows".to_owned();
+    let created = execute(&ds::Request::Create {
+        request_id: 1,
+        table: table(),
+        definition: TableDef {
+            columns: vec![ColumnDef {
+                name: "id".into(),
+                ty: Type::Uint64,
+                nullable: false,
+            }],
+            primary_key: "id".into(),
+            splits: vec![10],
+        },
+    });
+    assert!(matches!(created, Ok(ds::Reply::Table(_))), "{created:?}");
+    let catalog = 1_u64 << 63;
+    let head = |cluster: &TcpCluster, leader| match cluster
+        .node(leader)
+        .call(leader, Request::TabletHead { tablet: catalog })
+    {
+        Response::TabletHead {
+            epoch,
+            last_key: Some(key),
+        } => (epoch, key),
+        reply => panic!("expected catalog head, got {reply:?}"),
+    };
+    let before = head(&cluster, leader);
+    let insert = |keys: [u64; 2]| ds::Request::Transact {
+        request_id: 2,
+        table: table(),
+        mutations: keys
+            .into_iter()
+            .map(|key| RowMutation::Insert(vec![Value::Uint64(key)]))
+            .collect(),
+    };
+    let request = insert([1, 11]);
+    thread::scope(|scope| {
+        let attempt = scope.spawn(|| ds::call(&root, &request).unwrap());
+        let (from, proposed_term) = proposals.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert_eq!((from, proposed_term), (slot(leader) as u64 + 1, term));
+        cluster.stop(leader);
+        assert_eq!(
+            attempt.join().unwrap(),
+            Err(ds::Error::Storage(kv::Error::OutcomeUnknown))
+        );
+    });
+    let (new_leader, new_term) = cluster.leader();
+    assert!(new_term > term);
+    blocked.store(false, Ordering::Relaxed);
+    let read = ds::Request::Range {
+        table: table(),
+        start: 0,
+        end: None,
+        limit: 16,
+    };
+    // Keep the owner running so its uncertainty is resolved by the next call,
+    // without relying on the epoch bump at owner startup.
+    assert_eq!(
+        execute(&read),
+        Ok(ds::Reply::Range {
+            rows: vec![],
+            next: None
+        })
+    );
+    assert_eq!(head(&cluster, new_leader), (before.0 + 1, before.1));
+    let committed = execute(&request);
+    assert!(matches!(
+        committed,
+        Ok(ds::Reply::Transaction(TxnResult {
+            succeeded: true,
+            changed: 2,
+            ..
+        }))
+    ));
+    assert_eq!(execute(&request), committed);
+    assert_eq!(
+        execute(&insert([2, 12])),
+        Err(ds::Error::Storage(kv::Error::RequestConflict))
+    );
+    assert_eq!(head(&cluster, new_leader), (before.0 + 1, before.1 + 1));
+    assert_eq!(
+        execute(&read),
+        Ok(ds::Reply::Range {
+            rows: vec![vec![Value::Uint64(1)], vec![Value::Uint64(11)]],
+            next: None,
+        })
+    );
+}
+
+#[test]
+fn grpc_failover_during_reads_and_writes_preserves_acknowledged_blobs() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    for member in Member::ALL {
+        cluster.start(member);
+    }
+    let (leader, term) = cluster.leader();
+    assert_eq!(cluster.node(leader).fence(leader, 0), Response::Fenced(1));
+    let root = cluster.node(leader).root.clone();
+    let payload = |key: u64| {
+        let mut bytes = vec![0xB7; 128 * 1024];
+        bytes[..8].copy_from_slice(&key.to_le_bytes());
+        bytes
+    };
+    let committed = AtomicU64::new(0);
+    let observed = AtomicU64::new(0);
+    let phase = AtomicU64::new(0);
+    let targets =
+        || std::iter::once(leader).chain(Member::ALL.into_iter().filter(|m| *m != leader));
+    let expected = thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut blobs = Vec::new();
+            for key in 1..=24 {
+                let request = Request::Put {
+                    key: blob_key(key),
+                    epoch: 1,
+                    bytes: payload(key),
+                };
+                if key == 9 {
+                    phase.store(1, Ordering::Release);
+                }
+                let blob = eventually_within(
+                    Duration::from_secs(20),
+                    || {
+                        if key == 10 && phase.load(Ordering::Acquire) < 2 {
+                            return None;
+                        }
+                        targets().find_map(|member| match local::call(&root, member, &request) {
+                            Ok(Response::Stored(blob)) => Some(blob),
+                            Ok(
+                                Response::Unavailable
+                                | Response::OutcomeUnknown
+                                | Response::NotLeader { .. },
+                            )
+                            | Err(_) => None,
+                            Ok(reply) => {
+                                panic!("unexpected write response for key {key}: {reply:?}")
+                            }
+                        })
+                    },
+                    "write did not recover during failover",
+                );
+                blobs.push(blob);
+                committed.store(key, Ordering::Release);
+            }
+            blobs
+        });
+        let reader = scope.spawn(|| {
+            for key in 1..=24 {
+                let request = Request::Get { key: blob_key(key) };
+                eventually_within(
+                    Duration::from_secs(20),
+                    || {
+                        if committed.load(Ordering::Acquire) < key {
+                            return None;
+                        }
+                        targets().find_map(|member| match local::call(&root, member, &request) {
+                            Ok(Response::Data(bytes)) => {
+                                assert_eq!(
+                                    bytes,
+                                    Some(payload(key)),
+                                    "confirmed value for key {key}"
+                                );
+                                Some(())
+                            }
+                            Ok(Response::Unavailable | Response::NotLeader { .. }) | Err(_) => None,
+                            Ok(reply) => {
+                                panic!("unexpected read response for key {key}: {reply:?}")
+                            }
+                        })
+                    },
+                    "acknowledged key did not become readable",
+                );
+                observed.store(key, Ordering::Release);
+            }
+        });
+        eventually(
+            || {
+                (phase.load(Ordering::Acquire) == 1 && observed.load(Ordering::Acquire) != 0)
+                    .then_some(())
+            },
+            "read/write workload did not reach the failure point",
+        );
+        cluster.stop(leader);
+        phase.store(2, Ordering::Release);
+        let (new_leader, new_term) = cluster.leader();
+        assert_ne!(new_leader, leader);
+        assert!(new_term > term);
+        reader.join().unwrap();
+        writer.join().unwrap()
+    });
+    let (leader, _) = cluster.leader();
+    for (key, blob) in (1..=24).zip(expected) {
+        let node = cluster.node(leader);
+        assert_eq!(node.get(leader, key), Response::Data(Some(payload(key))));
+        assert_eq!(
+            node.put(leader, key, 1, &payload(key)),
+            Response::Stored(blob)
+        );
+    }
 }
 
 #[test]
@@ -321,8 +822,9 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
 
     let address = free_pg_address();
     let addr = address.to_string();
+    let options = ["--pg", &addr, "--cross-shard-writes"];
     cluster.stop(leader);
-    cluster.nodes[slot(leader)].start_with(leader, &["--pg", &addr]);
+    cluster.nodes[slot(leader)].start_with(leader, &options);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -361,8 +863,8 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
             .unwrap()
             .is_socket())
     );
-    let create =
-        "CREATE TABLE accounts (id UINT64 PRIMARY KEY, name TEXT, active BOOLEAN, balance BIGINT)";
+    let create = "CREATE TABLE accounts (id UINT64 PRIMARY KEY, name TEXT, active BOOLEAN, balance BIGINT) SPLIT AT (2)";
+    let insert = "INSERT INTO accounts VALUES (1, 'psql', true, 1), (3, 'peer', false, 3)";
     let psql = |sql| {
         Command::new("psql")
             .args(["-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p"])
@@ -388,7 +890,7 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let output = psql("INSERT INTO accounts VALUES (1, 'psql', true, 1)").unwrap();
+        let output = psql(insert).unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -396,9 +898,7 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
         );
     } else {
         runtime.block_on(client.batch_execute(create)).unwrap();
-        runtime
-            .block_on(client.batch_execute("INSERT INTO accounts VALUES (1, 'psql', true, 1)"))
-            .unwrap();
+        runtime.block_on(client.batch_execute(insert)).unwrap();
     }
     runtime.block_on(async {
         let insert = client
@@ -436,12 +936,27 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
             .await
             .unwrap();
         assert_eq!(inferred.params(), &[PgType::NUMERIC]);
+        let cross_insert = client
+            .prepare_typed(
+                "INSERT INTO accounts VALUES ($1, 'fresh', true, 0), ($2, 'duplicate', true, 0)",
+                &[PgType::INT8, PgType::INT8],
+            )
+            .await
+            .unwrap();
+        let error = client
+            .execute(&cross_insert, &[&0_i64, &3_i64])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+        );
     });
 
     drop(client);
     runtime.block_on(connection).unwrap().unwrap();
     cluster.stop(leader);
-    cluster.nodes[slot(leader)].start_with(leader, &["--pg", &addr]);
+    cluster.nodes[slot(leader)].start_with(leader, &options);
     let (client, connection) = connect();
     eventually(
         || {
@@ -457,19 +972,20 @@ fn postgres_tcp_simple_and_extended_survive_node_restart() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.stdout, b"psql\n'); DELETE FROM accounts; --\n");
+        assert_eq!(output.stdout, b"psql\n'); DELETE FROM accounts; --\npeer\n");
     }
     runtime.block_on(async {
         let rows = client
             .query_typed(
                 "SELECT name FROM accounts WHERE id >= $1 ORDER BY id",
-                &[(&1_i64, PgType::INT8)],
+                &[(&0_i64, PgType::INT8)],
             )
             .await
             .unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].get::<_, &str>(0), "psql");
         assert_eq!(rows[1].get::<_, &str>(0), "'); DELETE FROM accounts; --");
+        assert_eq!(rows[2].get::<_, &str>(0), "peer");
     });
     // SIGTERM should close an idle session and let the entire node exit.
     let child = cluster.nodes[slot(leader)].children[slot(leader)]

@@ -104,9 +104,16 @@ The surviving pair can serve after electing a leader and validating metadata.
 If the only available byte copy is unreachable, there is no valid success
 response for the read. A minority partition cannot publish, fence, or prove
 absence. SST blocks staged in Raft are visible by ID as described above.
-Copies written by ordinary `Put` and `PutSnapshot` that never get a committed
-publication remain outside this GC, as do SST copies orphaned by older
-binaries before reservation was introduced.
+An inventory sweep submits unpublished allocator IDs for retirement through
+Raft. Publication protects a live ID, and retirement prevents later
+publication of the same ID. Legacy Raft-index IDs are excluded from the
+sweep. See [automatic collection](blobstorage-local.md#collect-retired-blobs).
+
+`PublishAppends` extends the same publication rule to a group of journal
+entries. Each entry needs two matching receipts. Raft checks that every tablet
+is distinct and that its epoch and next journal position still match. It
+publishes all entries together only if every check passes. Unpublished copies
+from a rejected batch are eligible for the same inventory sweep.
 
 ## Journal compaction and garbage collection
 

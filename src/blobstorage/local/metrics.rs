@@ -1,0 +1,99 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+
+const BUCKETS: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) enum Timer {
+    RaftQueue,
+    Prepare,
+    ReplicaLock,
+    ReplicaSync,
+    ReplicaPut,
+    PeerStore,
+    Publish,
+}
+
+impl Timer {
+    const NAMES: [&str; 7] = [
+        "raft_queue",
+        "put_prepare",
+        "vdisk_lock",
+        "vdisk_sync_data",
+        "vdisk_put",
+        "peer_store_rpc",
+        "raft_publish",
+    ];
+
+    pub(super) fn record(self, start: Instant) {
+        let micros = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let index = (u64::BITS - micros.leading_zeros()) as usize;
+        TIMERS[self as usize][index.min(BUCKETS - 1)].fetch_add(1, Relaxed);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Failure {
+    ClientBusy,
+    PeerBusy,
+    RaftQueueFull,
+    PeerDeadline,
+    PeerTransport,
+    ReplicaWrite,
+    ReplicaQuorum,
+    PublishUnknown,
+}
+
+impl Failure {
+    const NAMES: [&str; 8] = [
+        "client_busy",
+        "peer_busy",
+        "raft_queue_full",
+        "peer_deadline",
+        "peer_transport",
+        "replica_write",
+        "replica_quorum",
+        "publish_unknown",
+    ];
+
+    pub(super) fn increment(self) {
+        FAILURES[self as usize].fetch_add(1, Relaxed);
+    }
+}
+
+static TIMERS: [[AtomicU64; BUCKETS]; Timer::NAMES.len()] =
+    [const { [const { AtomicU64::new(0) }; BUCKETS] }; Timer::NAMES.len()];
+static FAILURES: [AtomicU64; Failure::NAMES.len()] =
+    [const { AtomicU64::new(0) }; Failure::NAMES.len()];
+
+/// Process lifetime counters. Bucket zero covers 0 µs. Bucket i covers
+/// [2^(i-1), 2^i) µs. The final bucket is open-ended.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    pub latency: Vec<(String, [u64; BUCKETS])>,
+    pub failures: Vec<(String, u64)>,
+}
+
+impl Metrics {
+    pub(super) fn snapshot() -> Self {
+        Self {
+            latency: Timer::NAMES
+                .into_iter()
+                .zip(&TIMERS)
+                .map(|(name, buckets)| {
+                    (
+                        name.into(),
+                        buckets.each_ref().map(|count| count.load(Relaxed)),
+                    )
+                })
+                .collect(),
+            failures: Failure::NAMES
+                .into_iter()
+                .zip(&FAILURES)
+                .map(|(name, count)| (name.into(), count.load(Relaxed)))
+                .collect(),
+        }
+    }
+}

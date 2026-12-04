@@ -739,6 +739,306 @@ fn datashard_slow_compaction_does_not_hold_other_shards() {
 }
 
 #[test]
+fn automatic_split_routes_rows_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = [
+        "--datashard-diagnostics",
+        "--snapshot-entries",
+        "0",
+        "--auto-split-mib",
+        "1",
+        "--compaction-mib-per-sec",
+        "1",
+    ];
+    let mut cluster = Cluster::start_all_with(dir.path().join("g"), true, &options);
+    let root = cluster.root.clone();
+    let table = || "auto_rows".to_owned();
+    let create = ds::Request::Create {
+        request_id: 1,
+        table: table(),
+        definition: TableDef {
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    ty: Type::Uint64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "payload".into(),
+                    ty: Type::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: "id".into(),
+            splits: vec![],
+        },
+    };
+    let exec = |request: &ds::Request| {
+        eventually(
+            || ds::call(&root, request).ok().and_then(Result::ok),
+            "automatic split request failed",
+        )
+    };
+    let ds::Reply::Table(original) = exec(&create) else {
+        panic!("table layout unavailable");
+    };
+    assert_eq!(original.partition_version, 1);
+    let payload = "x".repeat(48 * 1024);
+    let row = |key| vec![Value::Uint64(key), Value::Text(payload.clone())];
+    let write = ds::Request::Transact {
+        table: table(),
+        request_id: 2,
+        mutations: (1..=24).map(|key| RowMutation::Upsert(row(key))).collect(),
+    };
+    exec(&write);
+    let describe = ds::Request::Describe { table: table() };
+    let manual = ds::Request::Split {
+        request_id: 3,
+        table: table(),
+        key: 11,
+    };
+    let (leader, _) = cluster.leader();
+    let source = original.partitions[0].tablet;
+    // A child is opened only after the automatic intent has been published.
+    // Its paced import leaves the original source frozen for the manual call.
+    eventually(
+        || match local::call(&root, leader, &Request::TabletHead { tablet: source + 1 }).ok()? {
+            Response::TabletHead {
+                last_key: Some(1), ..
+            } => Some(()),
+            _ => None,
+        },
+        "automatic split did not open a child",
+    );
+    assert_eq!(
+        ds::call(&root, &manual).unwrap(),
+        Err(ds::Error::SplitInProgress)
+    );
+    let layout = eventually(
+        || match ds::call(&root, &describe) {
+            Ok(Ok(ds::Reply::Table(table))) if table.partition_version == 2 => Some(table),
+            _ => None,
+        },
+        "size threshold did not trigger a split",
+    );
+    assert_eq!(layout.partitions.len(), 2);
+    assert_ne!(layout.partitions[1].start, 11);
+    cluster.stop(Member::One);
+    cluster.start_with(Member::One, &options);
+    assert_eq!(exec(&describe), ds::Reply::Table(layout));
+    let list = ds::Request::Range {
+        table: table(),
+        start: 0,
+        end: None,
+        limit: 32,
+    };
+    assert_eq!(
+        exec(&list),
+        ds::Reply::Range {
+            rows: (1..=24).map(row).collect(),
+            next: None
+        }
+    );
+    assert!(matches!(
+        exec(&write),
+        ds::Reply::Transaction(TxnResult { changed: 24, .. })
+    ));
+}
+
+#[test]
+fn cross_shard_write_recovers_lost_reply_after_owner_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = [
+        "--datashard-diagnostics",
+        "--snapshot-entries",
+        "0",
+        "--cross-shard-writes",
+    ];
+    let mut cluster = Cluster::start_all_with(dir.path().join("g"), true, &options);
+    let root = cluster.root.clone();
+    let table = || "distributed_rows".to_owned();
+    let exec = |request: &ds::Request| {
+        eventually(
+            || match ds::call(&root, request).ok()? {
+                Err(ds::Error::Storage(
+                    kv::Error::Unavailable | kv::Error::OutcomeUnknown | kv::Error::Overloaded,
+                )) => None,
+                reply => Some(reply),
+            },
+            "cross-shard request did not finish",
+        )
+    };
+    let row = |key| vec![Value::Uint64(key)];
+    let insert = |request_id, keys: &[u64]| ds::Request::Transact {
+        request_id,
+        table: table(),
+        mutations: keys
+            .iter()
+            .map(|&key| RowMutation::Insert(row(key)))
+            .collect(),
+    };
+    let ds::Reply::Table(layout) = exec(&ds::Request::Create {
+        request_id: 1,
+        table: table(),
+        definition: TableDef {
+            columns: vec![ColumnDef {
+                name: "id".into(),
+                ty: Type::Uint64,
+                nullable: false,
+            }],
+            primary_key: "id".into(),
+            splits: vec![10],
+        },
+    })
+    .unwrap() else {
+        panic!("create did not return a layout")
+    };
+    exec(&insert(2, &[1, 11])).unwrap();
+    assert_eq!(exec(&insert(3, &[2, 11])), Err(ds::Error::DuplicateKey));
+    assert_eq!(
+        exec(&ds::Request::Get {
+            table: table(),
+            key: 2
+        }),
+        Ok(ds::Reply::Row(None))
+    );
+
+    let retry = insert(4, &[3, 13]);
+    let (leader, _) = cluster.leader();
+    let head = |tablet| match local::call(&root, leader, &Request::TabletHead { tablet }).ok()? {
+        Response::TabletHead { last_key, .. } => last_key,
+        _ => None,
+    };
+    let before = layout
+        .partitions
+        .iter()
+        .map(|p| head(p.tablet).unwrap())
+        .collect::<Vec<_>>();
+    send_without_reading_reply(root.join("ds.addr"), &retry);
+    eventually(
+        || {
+            layout
+                .partitions
+                .iter()
+                .zip(&before)
+                .all(|(p, &old)| head(p.tablet) == Some(old + 1))
+                .then_some(())
+        },
+        "one-shot cross-shard append did not commit",
+    );
+    cluster.stop(Member::One);
+    cluster.start_with(Member::One, &options);
+    let confirmed = exec(&retry);
+    assert!(matches!(
+        confirmed,
+        Ok(ds::Reply::Transaction(TxnResult {
+            succeeded: true,
+            changed: 2,
+            ..
+        }))
+    ));
+    assert_eq!(
+        exec(&insert(4, &[4, 14])),
+        Err(ds::Error::Storage(kv::Error::RequestConflict))
+    );
+    assert_eq!(
+        exec(&ds::Request::Range {
+            table: table(),
+            start: 0,
+            end: None,
+            limit: 16
+        }),
+        Ok(ds::Reply::Range {
+            rows: [1, 3, 11, 13].into_iter().map(row).collect(),
+            next: None,
+        })
+    );
+    let split = ds::Request::Split {
+        request_id: 5,
+        table: table(),
+        key: 12,
+    };
+    eventually(
+        || match exec(&split).ok()? {
+            ds::Reply::Table(table) if table.partition_version == 2 => Some(()),
+            _ => None,
+        },
+        "split did not complete after the cross-shard write",
+    );
+    assert_eq!(exec(&retry), confirmed);
+    exec(&ds::Request::Transact {
+        request_id: 6,
+        table: table(),
+        mutations: vec![RowMutation::Delete(11)],
+    })
+    .unwrap();
+    // An aborted Insert stays aborted, even without the original conflict.
+    assert_eq!(exec(&insert(3, &[2, 11])), Err(ds::Error::DuplicateKey));
+    assert_eq!(
+        exec(&ds::Request::Get {
+            table: table(),
+            key: 2
+        }),
+        Ok(ds::Reply::Row(None))
+    );
+}
+
+#[test]
+fn automatic_gc_reclaims_unpublished_copies_and_preserves_published_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("g");
+    let mut cluster = Cluster::start_all_with_gc(root.clone(), false);
+    let (leader, _) = cluster.leader();
+    assert_eq!(cluster.fence(leader, 0), Response::Fenced(1));
+    let published = stored(cluster.put(leader, 1, 1, b"live"));
+    for member in Member::ALL {
+        cluster.stop(member);
+    }
+    // Model a coordinator that lost its process after the stores, before
+    // proposing publication. Seed a distinct immutable ID on all three disks.
+    let orphan = published.physical_id + 1;
+    let path = |member| root.join(format!("member-{}", id(member)));
+    let bytes = vec![0xA5; 128 * 1024];
+    let mut payloads = Vec::new();
+    for member in Member::ALL {
+        let mut disk = fusedb::VDisk::open(path(member)).unwrap();
+        disk.put(orphan, &bytes).unwrap();
+        let segment =
+            std::fs::File::open(path(member).join("segment-00000000000000000000.dat")).unwrap();
+        let offset = segment.metadata().unwrap().len() - bytes.len() as u64 + 8192;
+        payloads.push((segment, offset));
+    }
+    cluster.auto_gc = true;
+    for member in Member::ALL {
+        cluster.start(member);
+    }
+    let (leader, _) = cluster.leader();
+    eventually_within(
+        Duration::from_secs(75),
+        || {
+            payloads
+                .iter()
+                .all(|(file, offset)| {
+                    let mut byte = [0xA5];
+                    file.read_exact_at(&mut byte, *offset).is_ok() && byte == [0]
+                })
+                .then_some(())
+        },
+        "orphan payload was not punched on all members",
+    );
+    assert_eq!(
+        cluster.get(leader, 1),
+        Response::Data(Some(b"live".to_vec()))
+    );
+    for member in Member::ALL {
+        cluster.stop(member);
+        let mut disk = fusedb::VDisk::open(path(member)).unwrap();
+        assert_eq!(disk.get(orphan).unwrap(), None);
+        assert!(disk.put(orphan, &bytes).is_err());
+    }
+}
+
+#[test]
 fn datashard_split_recovers_before_and_after_catalog_switch() {
     let dir = tempfile::tempdir().unwrap();
     let mut cluster = Cluster::start_all(dir.path().join("g"));
@@ -1660,82 +1960,6 @@ fn sst_gc_reclaims_replaced_and_abandoned_blocks() {
             }
         ),
         Response::Data(Some(vec![40; 16 * 1024]))
-    );
-}
-
-#[test]
-fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cluster = Cluster::start_all(dir.path().join("g"));
-    let (leader, _) = cluster.leader();
-    let tablet = (1_u64 << 63) + 1;
-    let fence = |expected_epoch| Request::Fence {
-        tablet,
-        expected_epoch,
-        request_id: expected_epoch,
-    };
-    assert_eq!(cluster.call(leader, fence(0)), Response::Fenced(1));
-
-    // Suspend the first replica so it cannot acknowledge Store. The other
-    // replica still forms a quorum with the leader.
-    let peer = Member::ALL
-        .into_iter()
-        .find(|&peer| peer != leader)
-        .unwrap();
-    let pid = cluster.children[slot(peer)].as_ref().unwrap().id() as libc::pid_t;
-    // SAFETY: pid identifies the child process we own.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    let root = cluster.root.clone();
-    let writer = thread::spawn(move || {
-        local::call(
-            root,
-            leader,
-            &Request::StageSst {
-                tablet,
-                epoch: 1,
-                base: None,
-                bytes: vec![0x7a; 16 * 1024],
-            },
-        )
-    });
-    let segment_path = cluster.root.join(format!(
-        "member-{}/segment-00000000000000000000.dat",
-        id(leader)
-    ));
-    let probe = || {
-        let mut byte = [0];
-        std::fs::File::open(&segment_path)
-            .ok()?
-            .read_exact_at(&mut byte, 24 + 4096)
-            .ok()?;
-        Some(byte[0])
-    };
-    eventually(
-        || (probe() == Some(0x7a)).then_some(()),
-        "leader did not write the reserved bytes",
-    );
-    assert!(matches!(
-        cluster.call(leader, Request::RecoverSst { tablet }),
-        Response::SstRecovery {
-            staged_blocks: 0,
-            ..
-        }
-    ));
-    assert!(matches!(
-        cluster.call(leader, Request::CheckpointRaft),
-        Response::RaftCheckpoint { .. }
-    ));
-    cluster.stop(leader);
-    cluster.stop(peer);
-    assert!(writer.join().unwrap().is_err());
-
-    cluster.start(peer);
-    let (new_leader, _) = cluster.leader();
-    assert_eq!(cluster.call(new_leader, fence(1)), Response::Fenced(2));
-    cluster.start(leader);
-    eventually(
-        || (probe() == Some(0)).then_some(()),
-        "VDisk retained the copy from before the stage commit",
     );
 }
 

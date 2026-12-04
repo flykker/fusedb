@@ -1,7 +1,10 @@
 //! A fixed three-member group over isolated TCP.
 
+mod metrics;
 mod network;
 mod server;
+
+pub use metrics::Metrics;
 
 use std::fs::{self, DirBuilder, File};
 use std::io;
@@ -225,6 +228,12 @@ pub enum Request {
     RetireTablet {
         tablet: u64,
     },
+    /// Internal inventory sweep. Raft rechecks every candidate at apply time.
+    RetireUnpublished {
+        ids: Vec<u64>,
+    },
+    Metrics,
+    PublishAppends(Vec<super::JournalAppend>),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +287,9 @@ pub enum Response {
         staged_blocks: usize,
     },
     TabletRetired,
+    UnpublishedRetired,
+    Metrics(Metrics),
+    AppendsPublished,
 }
 
 /// Send a single request to a member. Follow `NotLeader` or probe `Status`

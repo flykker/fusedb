@@ -16,6 +16,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
+use super::metrics::Failure;
 use super::{MAX_FRAME, Member};
 use crate::{invalid_data, invalid_input};
 
@@ -306,10 +307,14 @@ impl Service {
         if self.lane != lane {
             return Err(Status::unimplemented("wrong BlobStorage endpoint"));
         }
-        self.slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("BlobStorage endpoint busy"))
+        self.slots.clone().try_acquire_owned().map_err(|_| {
+            match lane {
+                Lane::Client => Failure::ClientBusy.increment(),
+                Lane::Peer => Failure::PeerBusy.increment(),
+                _ => (),
+            }
+            Status::resource_exhausted("BlobStorage endpoint busy")
+        })
     }
 
     async fn exchange(

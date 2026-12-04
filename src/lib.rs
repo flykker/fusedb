@@ -10,7 +10,7 @@ mod local_rpc;
 pub mod node;
 mod storage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -28,7 +28,7 @@ pub struct VDisk {
 }
 
 struct Disk<S: Storage> {
-    active_index: HashMap<u64, Location>,
+    active_index: BTreeMap<u64, Location>,
     retired: HashSet<u64>,
     collected: HashSet<u64>,
     sealed_index: S::Index,
@@ -79,6 +79,15 @@ impl VDisk {
         self.disk.put(id, bytes)
     }
 
+    pub(crate) fn put_measured(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+        synced: impl FnOnce(std::time::Instant),
+    ) -> io::Result<()> {
+        self.disk.put_measured(id, bytes, synced)
+    }
+
     /// Append a batch and sync once per segment touched. An identical retry
     /// succeeds; conflicting IDs and invalid sizes are rejected before writing.
     /// An I/O error can leave a durable prefix: reopen before retrying. A batch
@@ -97,6 +106,37 @@ impl VDisk {
     /// of retirement precedes any modification of segment files.
     pub(crate) fn collect(&mut self, ids: &[u64]) -> io::Result<()> {
         self.disk.collect(ids)
+    }
+
+    pub(crate) fn last_id(&self, range: std::ops::RangeInclusive<u64>) -> io::Result<Option<u64>> {
+        let active = self
+            .disk
+            .active_index
+            .range(range.clone())
+            .next_back()
+            .map(|(&id, _)| id);
+        Ok(active.max(self.disk.sealed_index.last_id(range)?))
+    }
+
+    /// Return a cursor even if all IDs in this page already have tombstones.
+    pub(crate) fn inventory_page(
+        &self,
+        range: std::ops::RangeInclusive<u64>,
+        limit: usize,
+    ) -> io::Result<(Vec<u64>, Option<u64>)> {
+        let mut ids = self.disk.sealed_index.ids(range.clone(), limit)?;
+        ids.extend(
+            self.disk
+                .active_index
+                .range(range)
+                .take(limit)
+                .map(|(&id, _)| id),
+        );
+        ids.sort_unstable();
+        ids.truncate(limit);
+        let last = ids.last().copied();
+        ids.retain(|id| !self.disk.retired.contains(id));
+        Ok((ids, last))
     }
 }
 
@@ -135,7 +175,7 @@ impl<S: Storage> Disk<S> {
             // visible but not yet durable. Persist it before indexing its predecessor.
             storage.sync_directory()?;
         }
-        let mut active_index = HashMap::new();
+        let mut active_index = BTreeMap::new();
         for &id in &segments[..segments.len() - 1] {
             let mut file = storage.open_segment(id, false)?;
             if indexed_through.is_some_and(|last| id <= last) {
@@ -179,6 +219,15 @@ impl<S: Storage> Disk<S> {
     }
 
     fn put(&mut self, id: u64, bytes: &[u8]) -> io::Result<()> {
+        self.put_measured(id, bytes, |_| {})
+    }
+
+    fn put_measured(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+        synced: impl FnOnce(std::time::Instant),
+    ) -> io::Result<()> {
         if self.write_failed {
             return Err(unknown_append());
         }
@@ -191,7 +240,10 @@ impl<S: Storage> Disk<S> {
                 self.rotate()?;
             }
             let location = self.append_blob(id, record_len, bytes)?;
-            self.active.sync_data()?;
+            let started = std::time::Instant::now();
+            let sync = self.active.sync_data();
+            synced(started);
+            sync?;
             self.active_index.insert(id, location);
             Ok(())
         })();
@@ -413,7 +465,7 @@ fn scan_segment(
     file: &mut impl SegmentFile,
     segment: u64,
     active: bool,
-    index: &mut HashMap<u64, Location>,
+    index: &mut BTreeMap<u64, Location>,
     retired: &HashSet<u64>,
 ) -> io::Result<u64> {
     let file_len = file.len()?;

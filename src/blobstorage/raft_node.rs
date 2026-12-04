@@ -443,7 +443,7 @@ fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
     let Some((&version, data)) = snapshot.data.split_first() else {
         return Err(invalid_data("unknown Raft snapshot version"));
     };
-    let (metadata, trailing): (Metadata, _) = match version {
+    let (mut metadata, trailing): (Metadata, _) = match version {
         1 => {
             let (old, trailing): (super::MetadataV1, _) =
                 postcard::take_from_bytes(data).map_err(other)?;
@@ -465,6 +465,7 @@ fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
     if !trailing.is_empty() || metadata.last_applied > snapshot.get_metadata().index {
         return Err(invalid_data("invalid Raft snapshot metadata"));
     }
+    metadata.rebuild_live_ids();
     Ok(metadata)
 }
 
