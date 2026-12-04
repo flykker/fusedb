@@ -140,16 +140,28 @@ pub struct Client(wire::key_value_client::KeyValueClient<Channel>);
 
 impl Client {
     pub async fn connect(address: SocketAddr) -> Result<Self, tonic::transport::Error> {
-        let channel = Endpoint::from_shared(format!("http://{address}"))?
+        Ok(Self::with_channel(
+            Self::endpoint(address)?.connect().await?,
+        ))
+    }
+
+    /// Establish the connection on the first request. Requires a Tokio runtime.
+    pub fn connect_lazy(address: SocketAddr) -> Result<Self, tonic::transport::Error> {
+        Ok(Self::with_channel(Self::endpoint(address)?.connect_lazy()))
+    }
+
+    fn endpoint(address: SocketAddr) -> Result<Endpoint, tonic::transport::Error> {
+        Ok(Endpoint::from_shared(format!("http://{address}"))?
             .connect_timeout(Duration::from_secs(3))
-            .timeout(TIMEOUT)
-            .connect()
-            .await?;
-        Ok(Self(
+            .timeout(TIMEOUT))
+    }
+
+    fn with_channel(channel: Channel) -> Self {
+        Self(
             wire::key_value_client::KeyValueClient::new(channel)
                 .max_encoding_message_size(MAX_MESSAGE)
                 .max_decoding_message_size(MAX_MESSAGE),
-        ))
+        )
     }
 
     pub async fn get(&self, key: Vec<u8>) -> Result<Get, CallError> {

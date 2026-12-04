@@ -126,6 +126,8 @@ result.
 
 ### Run on an isolated three-host test group
 
+For the KV application path, see the [KV gRPC load and failover drill](kv-grpc-load.md#run-on-three-isolated-hosts).
+
 Use fresh data directories, one build, and a separate tablet for the test.
 Capture `fusedb metrics ROOT MEMBER` for each member before and after each
 phase. The counters and histograms reset when that member restarts. RPC

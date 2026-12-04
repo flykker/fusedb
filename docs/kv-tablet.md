@@ -73,6 +73,9 @@ its comparisons and both branches to route to the same tablet. The limits
 below apply to gRPC too, with a 5 MiB cap per encoded request or response.
 `--kv-snapshot-entries` sets the checkpoint threshold, defaulting to 256.
 
+The [gRPC load driver](kv-grpc-load.md) measures latency under maintenance and
+checks acknowledged writes across Raft leader loss and owner transfer.
+
 ### YDB design reference
 
 YDB's KeyValue frontend resolves a volume and partition through SchemeCache,

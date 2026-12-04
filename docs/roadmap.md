@@ -96,6 +96,10 @@ reports successful syncs without making them durable.
   page across shards, and recover an individual shard behind the same endpoint.
 - [x] Serve KV from the unified node with a [versioned gRPC API and Rust client](kv-tablet.md#serve-kv-over-grpc).
   Verify routing, owner fencing, and duplicate request recovery across endpoints.
+- [x] Exercise [KV over gRPC under mixed load](kv-grpc-load.md) with snapshots,
+  journal compaction, Raft leader loss, and owner transfer across local processes.
+- [ ] Repeat the [KV gRPC load and failover drill](kv-grpc-load.md#run-on-three-isolated-hosts)
+  on three separate hosts.
 - Add revision history, `Watch`, and leases to the KV layer.
 - [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
   and single-shard transactions that survive owner replacement.
