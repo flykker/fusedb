@@ -17,12 +17,13 @@ use crate::local_rpc;
 
 use super::{Error, Journal, Mutation, Reply, Request, State, Txn};
 
+pub(crate) use router::Routes;
 pub use router::{Split, serve_router};
 pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
 
-const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
-const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const OVERSIZED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const OVERSIZED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_SNAPSHOT_ENTRIES: u64 = 256;
 pub type ResponseBody = Result<Reply, Error>;
 

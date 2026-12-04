@@ -41,6 +41,10 @@ runs one BlobStorage member. Add `--pg 127.0.0.1:5432` on the node that should
 also run PostgreSQL and DataShard. SQL calls the colocated DataShard service
 in-process. [Node design](docs/node.md) · [Local cluster](docs/blobstorage-local.md)
 
+Add `--kv 127.0.0.1:50051 100` to serve a replicated byte-key namespace over
+gRPC. The Rust client supports reads, prefix scans, and atomic conditional
+mutations within a tablet. [KV API and setup](docs/kv-tablet.md#serve-kv-over-grpc)
+
 The row-table service adds a replicated schema catalog, typed DataShard rows,
 and atomic writes, including opt-in cross-shard statements within one group.
 Its PostgreSQL frontend serves simple and

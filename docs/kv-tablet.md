@@ -1,10 +1,89 @@
-# Local KV
+# KVTablet
 
 FuseDB exposes a flat, lexicographically ordered space of byte keys. A local
 KV router maps non-overlapping key ranges to tablets backed by BlobStorage.
 Each tablet owns its index, journal, snapshots, and revisions. Routing by key
 range follows YDB's row-oriented tables. Revisions and compare-and-swap follow
 the etcd API model. [YDB row-table partitioning](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/ru/core/concepts/datamodel/_includes/table.md#L39-L54) · [etcd data model](https://etcd.io/docs/v3.6/learning/data_model/)
+
+## Serve KV over gRPC
+
+Start a [three-member group](blobstorage-local.md). On the KV owner, use
+`--kv` on the same `fusedb serve` command that starts BlobStorage. For example,
+tablet `100` serves keys below `m`, and tablet `101` serves `m` and all higher
+keys. Omit `--kv-split` to serve all keys with tablet `100`.
+
+```sh
+fusedb serve "$root" 1 --kv 127.0.0.1:50051 100 --kv-split m 101
+```
+
+`--kv-split KEY TABLET` is repeatable in increasing byte order. The CLI takes
+UTF-8 split keys. Rust callers of `node::serve` can configure byte boundaries
+through `kv::grpc::Options`. Reserve unused tablet IDs in `1..2^63` for KV.
+Start only one KV owner per configured namespace. Keep the tablet IDs and
+boundaries when moving the endpoint to another group member. The old owner
+returns `StaleEpoch` after the replacement fences its tablet. Each owner
+replays its journal before the endpoint starts serving. Use a successful `Get`
+to check readiness, since TCP can connect while replay is still in progress.
+
+The endpoint can coexist with `--pg` on the same node. Specify a loopback
+address or a concrete address on the isolated network of trusted hosts. The
+service uses cleartext HTTP/2 without authentication. `SIGINT` and `SIGTERM`
+stop the endpoint with the node.
+
+The [Protobuf service](../proto/kv.proto) exposes `Get`, `Range`, `Put`,
+`Delete`, and `Txn` with byte keys and values. For example, from the repository
+root with `grpcurl` installed:
+
+```sh
+grpcurl -plaintext -import-path proto -proto kv.proto \
+  -d '{"requestId":"1","key":"YQ==","value":"Yg=="}' \
+  127.0.0.1:50051 fusedb.kv.v1.KeyValue/Put
+grpcurl -plaintext -import-path proto -proto kv.proto \
+  -d '{"key":"YQ=="}' 127.0.0.1:50051 fusedb.kv.v1.KeyValue/Get
+```
+
+Use `fusedb::kv::grpc::Client` with Tokio from Rust. The client can be cloned
+to reuse its HTTP/2 channel from concurrent tasks.
+
+```rust
+use fusedb::kv::grpc::Client;
+
+async fn write() -> Result<(), Box<dyn std::error::Error>> {
+    let kv = Client::connect("127.0.0.1:50051".parse()?).await?;
+    let result = kv.put(1, b"a".to_vec(), b"b".to_vec()).await?;
+    assert_eq!(kv.get(b"a".to_vec()).await?.entry.unwrap().mod_revision, result.revision);
+    Ok(())
+}
+```
+
+Mutations require an explicit request ID. Clients supply IDs that are unique
+within the target tablet. The same ID and transaction return the stored
+result after a retry or owner change. A different transaction with the same ID
+returns `RequestConflict`. On `OutcomeUnknown`, a deadline, or a lost
+connection, retry the same ID and payload against the current owner. The Rust
+client returns these errors to the caller. Other gRPC clients can decode
+`ErrorDetail` from the `fusedb-kv-error-bin` response trailer. An admission
+rejection returns `Overloaded` before adding work to the tablet queue.
+
+The range cursor is an exclusive byte key. `Range` returns a revision when
+the namespace has one tablet. A page from a sharded namespace has one read
+barrier per visited tablet and no shared revision. `Txn` requires all keys in
+its comparisons and both branches to route to the same tablet. The limits
+below apply to gRPC too, with a 5 MiB cap per encoded request or response.
+`--kv-snapshot-entries` sets the checkpoint threshold, defaulting to 256.
+
+### YDB design reference
+
+YDB's KeyValue frontend resolves a volume and partition through SchemeCache,
+then sends the request to the resolved tablet through `NTabletPipe`. The
+frontend maps a tablet's in-flight limit to `OVERLOADED` and reports a lost
+pipe to the caller. FuseDB applies the same separation between routing,
+admission, and execution. A static byte-range map selects a bounded in-process
+mailbox, and a worker per tablet serializes mutations and checkpoint work.
+The service preserves distinct `Overloaded`, `StaleEpoch`, and
+`OutcomeUnknown` results so clients can handle retries with the original ID.
+[YDB public service](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/public/api/grpc/ydb_keyvalue_v1.proto) · [SchemeCache lookup, tablet dispatch, and overload](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/grpc_services/rpc_keyvalue.cpp#L1125-L1189) · [Pipe failure handling](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/grpc_services/rpc_keyvalue.cpp#L1241-L1262)
 
 ## Route by key
 

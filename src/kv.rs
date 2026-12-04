@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::blobstorage::Content;
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE};
 
+pub mod grpc;
 pub mod local;
 
 const MAX_KEY: usize = 4 * 1024;

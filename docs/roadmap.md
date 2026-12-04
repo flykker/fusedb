@@ -94,6 +94,8 @@ reports successful syncs without making them durable.
   resumes after owner and leader loss. [Measure local tail latency](kv-maintenance-bench.md).
 - [x] Route a logical KV namespace by [static key ranges](kv-tablet.md#route-by-key),
   page across shards, and recover an individual shard behind the same endpoint.
+- [x] Serve KV from the unified node with a [versioned gRPC API and Rust client](kv-tablet.md#serve-kv-over-grpc).
+  Verify routing, owner fencing, and duplicate request recovery across endpoints.
 - Add revision history, `Watch`, and leases to the KV layer.
 - [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
   and single-shard transactions that survive owner replacement.

@@ -1,12 +1,14 @@
-//! Compose a BlobStorage member and its optional SQL service in one process.
+//! Compose BlobStorage and its optional SQL and KV services in one process.
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use crate::blobstorage::{Member, local};
 use crate::datashard::{self, ServeOptions};
+use crate::kv::grpc;
 
 pub struct Options {
     pub automatic_gc: bool,
@@ -14,6 +16,7 @@ pub struct Options {
     pub postgres: Option<SocketAddr>,
     pub datashard: ServeOptions,
     pub datashard_diagnostics: bool,
+    pub kv: Option<grpc::Options>,
 }
 
 impl Default for Options {
@@ -24,6 +27,7 @@ impl Default for Options {
             postgres: None,
             datashard: ServeOptions::default(),
             datashard_diagnostics: false,
+            kv: None,
         }
     }
 }
@@ -41,17 +45,33 @@ pub fn serve_until(
 ) -> io::Result<()> {
     let root = local::private_root(root.as_ref())?;
     let pg = options.postgres.map(datashard::pg::bind).transpose()?;
-    let companion = (pg.is_some() || options.datashard_diagnostics).then(|| {
+    let kv = options.kv.map(grpc::Bound::bind).transpose()?;
+    let sql = pg.is_some() || options.datashard_diagnostics;
+    let companion = (sql || kv.is_some()).then(|| {
         let root = &root;
-        move |storage, shutdown: &AtomicBool| {
-            datashard::serve_on(
-                root,
-                storage,
-                options.datashard,
-                pg,
-                options.datashard_diagnostics,
-                shutdown,
-            )
+        move |storage: local::Client, shutdown: &AtomicBool| {
+            thread::scope(|scope| {
+                let kv = kv.map(|kv| {
+                    let storage = storage.clone();
+                    scope.spawn(move || run_service(shutdown, || kv.serve(storage, shutdown)))
+                });
+                let sql = if sql {
+                    run_service(shutdown, || {
+                        datashard::serve_on(
+                            root,
+                            storage,
+                            options.datashard,
+                            pg,
+                            options.datashard_diagnostics,
+                            shutdown,
+                        )
+                    })
+                } else {
+                    Ok(())
+                };
+                let kv = kv.map_or(Ok(()), |worker| worker.join().unwrap());
+                sql.and(kv)
+            })
         }
     });
     local::serve_with_local(
@@ -62,4 +82,16 @@ pub fn serve_until(
         shutdown,
         companion,
     )
+}
+
+fn run_service(shutdown: &AtomicBool, serve: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    // Signal the other frontend even if the service unwinds.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stop = Stop(shutdown);
+    serve()
 }

@@ -1,7 +1,8 @@
 # FuseDB node
 
-One `fusedb serve` process hosts a BlobStorage member and, when enabled, the
-PostgreSQL frontend and DataShard. For a local cluster, run three instances
+One `fusedb serve` process hosts a BlobStorage member and its optional frontends.
+`--pg` enables PostgreSQL and DataShard. `--kv` enables the KVTablet gRPC
+service. For a local cluster, run three instances
 with distinct member IDs and TCP endpoints. Each member opens its own VDisk.
 
 ## Design from YDB
@@ -25,10 +26,11 @@ Start the SQL node with `fusedb serve ROOT MEMBER --pg 127.0.0.1:5432` and
 start the other members with `fusedb serve ROOT MEMBER`. Enable DataShard on
 one node per group. Moving it to another node requires stopping its current
 owner first. The new owner fences and replays the catalog before accepting SQL.
-`SIGINT` and `SIGTERM` stop the node and close PostgreSQL sessions.
+`SIGINT` and `SIGTERM` stop the node and its frontends.
 [Local cluster](blobstorage-local.md) · [Three-host setup](networking.md#2-blobstorage-on-three-hosts)
 
 Use `--datashard-diagnostics` on the SQL node to enable `fusedb datashard
 split` and the diagnostic Rust API used by recovery tests and benchmarks.
 The standalone `fusedb kv serve` workers are low-level KV diagnostic tools.
-Their loopback endpoints are independent of the SQL request path.
+Use `fusedb serve ROOT MEMBER --kv ADDR:PORT FIRST_TABLET` for the client-facing
+KV service. [KV setup and Rust client](kv-tablet.md#serve-kv-over-grpc)

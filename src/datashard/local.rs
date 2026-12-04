@@ -24,7 +24,7 @@ use crate::kv::{
 };
 use crate::local_rpc;
 
-const CATALOG: u64 = 1 << 63;
+pub(crate) const CATALOG: u64 = 1 << 63;
 const NEXT: &[u8] = b"next";
 const SHARD_SCHEMA: &[u8] = b"schema";
 const ROW_PREFIX: u8 = b'r';

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::future::{Future, ready};
 use std::io;
 use std::path::Path;
 
@@ -21,7 +22,8 @@ pub fn serve_router(
     splits: Vec<Split>,
 ) -> io::Result<()> {
     let root = storage::private_root(root.as_ref())?;
-    let router = Router::new(&root, first_tablet, splits)?;
+    let router = Routes::new(first_tablet, splits)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let listener = local_rpc::Listener::bind(&endpoint(&root, instance)?)?;
     listener.socket.set_nonblocking(false)?;
     for connection in listener.socket.incoming() {
@@ -31,20 +33,22 @@ pub fn serve_router(
         };
         let _ = local_rpc::configure(&stream).and_then(|()| {
             let request = local_rpc::receive(&mut stream)?;
-            local_rpc::send(&mut stream, &router.handle(request))
+            let reply = runtime.block_on(router.handle(request, |index, request| {
+                ready(forward(&root, router.tablet(index), &request))
+            }));
+            local_rpc::send(&mut stream, &reply)
         });
     }
     Ok(())
 }
 
-struct Router<'a> {
-    root: &'a Path,
+pub(crate) struct Routes {
     first_tablet: u64,
     splits: Vec<Split>,
 }
 
-impl<'a> Router<'a> {
-    fn new(root: &'a Path, first_tablet: u64, splits: Vec<Split>) -> io::Result<Self> {
+impl Routes {
+    pub(crate) fn new(first_tablet: u64, splits: Vec<Split>) -> io::Result<Self> {
         let mut tablets = BTreeSet::from([first_tablet]);
         let mut previous = &[][..];
         for split in &splits {
@@ -63,10 +67,13 @@ impl<'a> Router<'a> {
             previous = &split.start;
         }
         Ok(Self {
-            root,
             first_tablet,
             splits,
         })
+    }
+
+    pub(crate) fn tablets(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.first_tablet).chain(self.splits.iter().map(|split| split.tablet))
     }
 
     fn index(&self, key: &[u8]) -> usize {
@@ -97,7 +104,11 @@ impl<'a> Router<'a> {
         Ok(index)
     }
 
-    fn handle(&self, request: Request) -> ResponseBody {
+    pub(crate) async fn handle<F: Future<Output = ResponseBody>>(
+        &self,
+        request: Request,
+        forward: impl Fn(usize, Request) -> F,
+    ) -> ResponseBody {
         let index = match &request {
             Request::Get { key }
             | Request::Put { key, .. }
@@ -115,7 +126,7 @@ impl<'a> Router<'a> {
                 after,
                 limit,
             } => {
-                return self.range(prefix, after.as_deref(), *limit);
+                return self.range(prefix, after.as_deref(), *limit, forward).await;
             }
             Request::Snapshot | Request::Compact | Request::Scan { .. } => {
                 return Err(Error::InvalidInput);
@@ -126,25 +137,16 @@ impl<'a> Router<'a> {
             Request::CompactShard { .. } => Request::Compact,
             request => request,
         };
-        self.forward(index, &request)
+        forward(index, request).await
     }
 
-    fn forward(&self, index: usize, request: &Request) -> ResponseBody {
-        let path = shard_endpoint(self.root, self.tablet(index));
-        let mut stream = local_rpc::connect(&path).map_err(|_| Error::Unavailable)?;
-        let lost = match request {
-            Request::Put { .. }
-            | Request::Delete { .. }
-            | Request::Txn { .. }
-            | Request::Snapshot
-            | Request::Compact => Error::OutcomeUnknown,
-            _ => Error::Unavailable,
-        };
-        local_rpc::send(&mut stream, request).map_err(|_| lost)?;
-        local_rpc::receive(&mut stream).map_err(|_| lost)?
-    }
-
-    fn range(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> ResponseBody {
+    async fn range<F: Future<Output = ResponseBody>>(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+        forward: impl Fn(usize, Request) -> F,
+    ) -> ResponseBody {
         validate_range(prefix, after, limit)?;
         let end = prefix_end(prefix);
         let mut start = after.unwrap_or(prefix);
@@ -162,15 +164,16 @@ impl<'a> Router<'a> {
                 entries: batch,
                 next,
                 ..
-            } = self.forward(
+            } = forward(
                 index,
-                &Request::Scan {
+                Request::Scan {
                     start: start.to_vec(),
                     exclusive,
                     end: stop.map(<[u8]>::to_vec),
                     limit: remaining.max(1),
                 },
-            )?
+            )
+            .await?
             else {
                 return Err(Error::Unavailable);
             };
@@ -197,4 +200,19 @@ impl<'a> Router<'a> {
         };
         Ok(Reply::ShardedRange { entries, next })
     }
+}
+
+fn forward(root: &Path, tablet: u64, request: &Request) -> ResponseBody {
+    let path = shard_endpoint(root, tablet);
+    let mut stream = local_rpc::connect(&path).map_err(|_| Error::Unavailable)?;
+    let lost = match request {
+        Request::Put { .. }
+        | Request::Delete { .. }
+        | Request::Txn { .. }
+        | Request::Snapshot
+        | Request::Compact => Error::OutcomeUnknown,
+        _ => Error::Unavailable,
+    };
+    local_rpc::send(&mut stream, request).map_err(|_| lost)?;
+    local_rpc::receive(&mut stream).map_err(|_| lost)?
 }

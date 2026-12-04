@@ -16,6 +16,228 @@ fn reserve(ip: &str) -> TcpListener {
     TcpListener::bind((ip, 0)).unwrap()
 }
 
+#[test]
+fn kv_grpc_routes_and_recovers_across_owner_transfer() {
+    use fusedb::kv::grpc::{CallError, Client, wire};
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = reserve("127.0.0.1");
+    let new = reserve("127.0.0.1");
+    let pg = reserve("127.0.0.1");
+    let old_addr = old.local_addr().unwrap();
+    let new_addr = new.local_addr().unwrap();
+    let pg_addr = pg.local_addr().unwrap();
+    drop((old, new, pg));
+    let mut cluster = Cluster::start_all_with(
+        dir.path().join("cluster"),
+        false,
+        &[
+            "--kv",
+            &old_addr.to_string(),
+            "100",
+            "--kv-split",
+            "m",
+            "101",
+            "--kv-snapshot-entries",
+            "2",
+            "--pg",
+            &pg_addr.to_string(),
+        ],
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        async fn ready(address: SocketAddr) -> Client {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Ok(client) = Client::connect(address).await
+                        && client.get(b"m".to_vec()).await.is_ok()
+                    {
+                        return client;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("KV owner did not start")
+        }
+
+        let old = ready(old_addr).await;
+        let (sql, connection) = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let config = format!("host=127.0.0.1 port={} user=fusedb", pg_addr.port());
+                if let Ok(connection) = tokio_postgres::connect(&config, NoTls).await {
+                    break connection;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let sql_task = tokio::spawn(connection);
+        sql.simple_query("CREATE TABLE kv_colocated (id UINT64 PRIMARY KEY)")
+            .await
+            .unwrap();
+
+        let left = b"a\0\xff".to_vec();
+        let boundary = b"m".to_vec();
+        let right = b"z".to_vec();
+        let value = b"\xff\0".to_vec();
+        assert!(old.get(left.clone()).await.unwrap().entry.is_none());
+        // ID 1 can be used independently on both tablets.
+        assert_eq!(
+            old.put(1, left.clone(), value.clone())
+                .await
+                .unwrap()
+                .revision,
+            1
+        );
+        assert_eq!(
+            old.put(1, boundary.clone(), value.clone())
+                .await
+                .unwrap()
+                .revision,
+            1
+        );
+        let txn = Txn {
+            compares: vec![Compare {
+                key: boundary.clone(),
+                mod_revision: 1,
+            }],
+            success: vec![Mutation::Put {
+                key: right.clone(),
+                value: value.clone(),
+            }],
+            failure: vec![Mutation::Delete {
+                key: boundary.clone(),
+            }],
+        };
+        let committed = old.txn(2, txn.clone()).await.unwrap();
+        assert_eq!(
+            committed,
+            TxnResult {
+                succeeded: true,
+                revision: 2,
+                changed: 1
+            }
+        );
+        let cross = Txn {
+            compares: vec![Compare {
+                key: left.clone(),
+                mod_revision: 1,
+            }],
+            ..txn.clone()
+        };
+        assert!(matches!(
+            old.txn(3, cross).await,
+            Err(CallError::Kv(kv::Error::CrossShardTransaction))
+        ));
+        assert!(matches!(
+            old.range(Vec::new(), None, 0).await,
+            Err(CallError::Kv(kv::Error::InvalidInput))
+        ));
+        let channel = Endpoint::from_shared(format!("http://{old_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let missing_id = wire::key_value_client::KeyValueClient::new(channel)
+            .put(wire::PutRequest {
+                request_id: None,
+                key: left.clone(),
+                value: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing_id.code(), tonic::Code::InvalidArgument);
+
+        let first = old.range(Vec::new(), None, 2).await.unwrap();
+        assert!(first.revision.is_none());
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| &entry.key)
+                .collect::<Vec<_>>(),
+            [&left, &boundary]
+        );
+        assert_eq!(first.next.as_ref(), Some(&boundary));
+        let second = old.range(Vec::new(), first.next, 2).await.unwrap();
+        assert_eq!(second.entries[0].key, right);
+        assert!(second.next.is_none());
+
+        let (leader, _) = cluster.leader();
+        eventually(
+            || match local::call(
+                &cluster.root,
+                leader,
+                &Request::TabletRecovery { tablet: 101 },
+            ) {
+                Ok(Response::TabletRecovery {
+                    snapshot_key: Some(3),
+                    ..
+                }) => Some(()),
+                _ => None,
+            },
+            "KV owner did not publish its snapshot",
+        );
+        cluster.stop(Member::Two);
+        cluster.start_with(
+            Member::Two,
+            &[
+                "--kv",
+                &new_addr.to_string(),
+                "100",
+                "--kv-split",
+                "m",
+                "101",
+            ],
+        );
+        let new = ready(new_addr).await;
+        let stale = old.get(left.clone()).await;
+        assert!(
+            matches!(stale, Err(CallError::Kv(kv::Error::StaleEpoch { .. }))),
+            "old owner: {stale:?}"
+        );
+        assert_eq!(
+            new.get(left.clone()).await.unwrap().entry.unwrap().value,
+            value
+        );
+        assert_eq!(new.txn(2, txn).await.unwrap(), committed);
+        assert!(matches!(
+            new.put(2, right.clone(), vec![1]).await,
+            Err(CallError::Kv(kv::Error::RequestConflict))
+        ));
+        assert_eq!(new.delete(3, right.clone()).await.unwrap().changed, 1);
+        assert!(new.get(right).await.unwrap().entry.is_none());
+        sql.simple_query("INSERT INTO kv_colocated VALUES (1)")
+            .await
+            .unwrap();
+
+        let child = cluster.children[slot(Member::Two)].as_mut().unwrap();
+        // SAFETY: the PID belongs to the child process we just started.
+        assert_eq!(
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("KV node did not stop with an open gRPC channel");
+        drop(sql);
+        sql_task.await.unwrap().unwrap();
+    });
+}
+
 pub(super) fn free_pg_address() -> SocketAddr {
     reserve("127.0.0.1").local_addr().unwrap()
 }

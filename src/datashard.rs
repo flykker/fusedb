@@ -5,7 +5,7 @@ pub mod pg;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use local::serve_on;
+pub(crate) use local::{CATALOG, serve_on};
 pub use local::{ServeOptions, call};
 
 pub const MAX_PAGE: usize = crate::kv::MAX_RANGE;

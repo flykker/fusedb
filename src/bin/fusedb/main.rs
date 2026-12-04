@@ -6,6 +6,7 @@ use std::{env, io};
 
 use fusedb::blobstorage::local::{self, Request, Response};
 use fusedb::blobstorage::{BlobKey, Member};
+use fusedb::kv::{grpc, local::Split};
 use fusedb::node;
 
 mod datashard;
@@ -16,6 +17,7 @@ const USAGE: &str = "usage: fusedb COMMAND ROOT ...\n\
     serve ROOT MEMBER [--pg ADDR:PORT] [--datashard-diagnostics] [--no-auto-gc] [--rpc-workers N]\n\
         [--snapshot-entries N] [--cache-mib N] [--compaction-mib-per-sec N]\n\
         [--no-read-batch] [--auto-split-mib N] [--cross-shard-writes]\n\
+        [--kv ADDR:PORT FIRST_TABLET [--kv-split KEY TABLET]... [--kv-snapshot-entries N]]\n\
     datashard split ROOT REQUEST_ID TABLE KEY\n\
     kv COMMAND ROOT INSTANCE ...\n\
     status|metrics|raft-checkpoint ROOT MEMBER\n\
@@ -65,6 +67,8 @@ fn run() -> io::Result<()> {
     let request = match (command.as_str(), args) {
         ("serve", mut options) => {
             let mut config = node::Options::default();
+            let mut kv_splits = Vec::new();
+            let mut kv_snapshot_entries = None;
             while !options.is_empty() {
                 options = match options {
                     [flag, rest @ ..] if flag == "--no-auto-gc" => {
@@ -77,6 +81,24 @@ fn run() -> io::Result<()> {
                     }
                     [flag, addr, rest @ ..] if flag == "--pg" => {
                         config.postgres = Some(addr.parse().map_err(|_| input(USAGE))?);
+                        rest
+                    }
+                    [flag, addr, tablet, rest @ ..] if flag == "--kv" && config.kv.is_none() => {
+                        config.kv = Some(grpc::Options::new(
+                            addr.parse().map_err(|_| input(USAGE))?,
+                            number(tablet)?,
+                        ));
+                        rest
+                    }
+                    [flag, key, tablet, rest @ ..] if flag == "--kv-split" => {
+                        kv_splits.push(Split {
+                            start: key.as_bytes().to_vec(),
+                            tablet: number(tablet)?,
+                        });
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--kv-snapshot-entries" => {
+                        kv_snapshot_entries = Some(number(count)?);
                         rest
                     }
                     [flag, rest @ ..] if flag == "--datashard-diagnostics" => {
@@ -110,6 +132,14 @@ fn run() -> io::Result<()> {
                     }
                     _ => return Err(input(USAGE)),
                 };
+            }
+            if let Some(kv) = &mut config.kv {
+                kv.splits = kv_splits;
+                if let Some(entries) = kv_snapshot_entries {
+                    kv.snapshot_entries = entries;
+                }
+            } else if !kv_splits.is_empty() || kv_snapshot_entries.is_some() {
+                return Err(input(USAGE));
             }
             install_shutdown_handlers()?;
             return node::serve_until(root, member, config, &SHUTDOWN);
