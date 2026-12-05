@@ -158,6 +158,122 @@ the current value. After that process is killed, the replacement owner
 returns both current and historical values with their original revisions
 and the original results for both retried request IDs.
 
+## Disk checkpoint staging and mixed-load latency
+
+The synchronous disk checkpoint baseline used 16 clients, two shards and
+fresh three-member groups for each 12-second phase. All enabled phases
+retired the first journal record. All disabled phases retained it.
+
+| Pair order | Maintenance | Ops/s | Ack Txn/s | Get p99 (ms) | Range p99 (ms) | Txn p99 (ms) | Syncs/Ack Txn |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off → on | Off | 29.4 | 7.29 | 1075.66 | 1253.81 | 1126.95 | 1.900 |
+| Off → on | On | 30.6 | 7.76 | 1463.14 | 1613.26 | 1625.84 | 2.146 |
+| On → off | On | 30.8 | 7.69 | 1456.39 | 1527.41 | 1545.53 | 2.221 |
+| On → off | Off | 30.8 | 7.77 | 998.66 | 1128.02 | 1125.81 | 1.916 |
+
+A separate instrumented synchronous pair observed 2.147 and 1.935 VDisk
+syncs per acknowledged transaction with maintenance on and off respectively.
+In the enabled phase the checkpoint stage histograms contained four samples
+each. Their p99 bucket upper bounds were 0.512 ms for state capture,
+1048.576 ms for reads, packing and manifest serialization, 131.072 ms for
+replicated staging, and 16.384 ms for publication. The log2 histograms report
+bucket bounds. With so few samples, these percentiles represent the maximum
+observed bucket. VDisk sync p99 was below 8.192 ms in both phases.
+The sync ratio uses the per-member counter deltas sampled before driver
+startup and immediately before the stop signal, divided by the timed phase's
+acknowledged transactions. It includes checkpoint writes and initialization
+traffic and can exclude requests completing during the final drain.
+
+The background checkpoint path captures the shard state, stages the blocks
+and manifest on a scoped worker, and publishes from the shard owner. The
+owner can serve requests while staging is in progress. Publication remaps
+references in the live index and history while retaining the newer journal
+tail. The same epoch and base manifest checks protect staging and publication.
+
+The extended release integration test pauses the first `StageSst` request,
+acknowledges a third write while the checkpoint covers the first two writes,
+and drops the committed publication response. It confirms that the covered
+journal is retired and physically collected, that the third journal entry
+survives, and that both owners can read the expected current and historical
+values. The replacement owner also returns the original results for all three
+request IDs. All four KV gRPC integration tests passed with background staging.
+
+The background implementation was measured with the same workload and fresh
+groups in both orders.
+
+| Pair order | Maintenance | Ops/s | Ack Txn/s | Get p99 (ms) | Range p99 (ms) | Txn p99 (ms) | Syncs/Ack Txn |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off → on | Off | 31.6 | 8.157 | 956.63 | 1096.08 | 891.62 | 1.880 |
+| Off → on | On | 36.8 | 8.987 | 792.30 | 973.32 | 838.20 | 2.173 |
+| On → off | On | 40.3 | 10.227 | 722.61 | 846.83 | 690.62 | 2.103 |
+| On → off | Off | 32.5 | 8.320 | 1220.60 | 1312.75 | 1013.19 | 1.980 |
+
+With maintenance enabled, transaction p99 fell by 48% and 55% relative to
+the synchronous runs in the respective orders. Within the new pairs,
+enabling maintenance lowered p99 by 6% and 32%. The throughput and latency
+figures are observations from short runs on the same shared local host.
+Both enabled phases retired the first journal entry during measurement.
+All 438 acknowledged transactions were verified, 29 failed attempts were
+retried and eight acknowledged requests were replayed. No ambiguous results
+were reported.
+
+| Background stage p99 upper bound (ms) | Off → on, enabled | On → off, enabled |
+| --- | ---: | ---: |
+| Capture | 0.512 | 0.512 |
+| Reads and packing | 1048.576 | 1048.576 |
+| Replicated staging | 131.072 | 262.144 |
+| Publication | 16.384 | 65.536 |
+| Shard queue | 1048.576 | 1048.576 |
+| VDisk sync | 8.192 | 8.192 |
+
+Each checkpoint stage histogram has six samples per enabled phase. The shard
+queue includes accepted work that reaches the shard worker. Its p99 bucket
+upper bound in the disabled phases was 1048.576 and 2097.152 ms respectively.
+
+```sh
+cargo build --locked --release --bin fusedb --example kv_grpc_load --example kv_capacity
+python3 -B scripts/kv_grpc_local.py ./kv-background-off-first --clients 16 --seconds 12 --maintenance-only
+python3 -B scripts/kv_grpc_local.py ./kv-background-on-first --clients 16 --seconds 12 --order on-first --maintenance-only
+python3 -B scripts/kv_capacity.py ./kv-churn --tablets 1 --mib-per-tablet 80 --churn-rounds 9
+```
+
+The churn driver keeps one key per 16-key batch unchanged, overwrites eight
+keys per batch, and alternately deletes and recreates seven. It runs paged
+physical GC on each member after checkpoint progress, with automatic GC
+disabled for the measurements. After owner transfer it scans the live key
+set and checks payloads, revisions, and absence of deleted keys, then retries
+every acknowledged transaction using the original ID and mutations.
+The unchanged keys deliberately retain references to their original blocks.
+Physical allocation therefore includes partially live blocks, retained
+history, the journal tail and metadata as well as the current values.
+
+The ten-round run used one shard, three local members, 1,280 keys and 64 KiB
+values. It acknowledged 800 transactions containing 580 MiB of value writes
+in total (excluding replicated copies and metadata).
+
+| Round | Live values (MiB) | Head / checkpoint | Tail entries | Before GC (MiB) | After GC (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 80 | 80 / 70 | 10 | 301.2 | 161.7 |
+| 1 | 45 | 160 / 160 | 0 | 342.4 | 242.8 |
+| 2 | 80 | 240 / 240 | 0 | 543.8 | 320.3 |
+| 3 | 45 | 320 / 309 | 11 | 470.1 | 277.1 |
+| 4 | 80 | 400 / 399 | 1 | 587.3 | 324.5 |
+| 5 | 45 | 480 / 476 | 4 | 483.1 | 266.7 |
+| 6 | 80 | 560 / 560 | 0 | 571.7 | 326.5 |
+| 7 | 45 | 640 / 628 | 12 | 475.4 | 285.5 |
+| 8 | 80 | 720 / 707 | 13 | 574.2 | 341.5 |
+| 9 | 45 | 800 / 800 | 0 | 526.4 | 265.2 |
+
+After killing the owner and moving the shard to another member, the first
+successful read took 1.510 s including retries. The full scan verified all
+720 remaining keys and their revisions, and the absence of 560 deleted keys.
+Replaying all 800 acknowledged transactions returned their original results
+without advancing revision 800. The scan and replays finished in 39.430 s.
+After transfer and another GC pass, the group occupied 265.2 MiB and the
+checkpoint covered the full journal head. The allocation fell after every
+GC pass. Partially live blocks still cause space amplification, and longer
+runs are needed to characterize metadata growth from retained request IDs.
+
 ## Local KV capacity check with legacy inline snapshots
 
 Run the legacy server binary with the current verification driver to reproduce

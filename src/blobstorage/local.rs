@@ -1,6 +1,6 @@
 //! A fixed three-member group over isolated TCP.
 
-mod metrics;
+pub(crate) mod metrics;
 mod network;
 mod server;
 

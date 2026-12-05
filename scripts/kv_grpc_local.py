@@ -2,6 +2,8 @@
 """Run KV gRPC load and failover against a fresh three-process FuseDB group."""
 
 import argparse
+import ast
+import math
 import os
 from pathlib import Path
 import re
@@ -39,9 +41,11 @@ class Cluster:
             check=check,
         )
 
-    def start(self, member, endpoint=None, snapshots=0):
+    def start(self, member, endpoint=None, snapshots=0, automatic_gc=True):
         assert member not in self.members
         args = [self.binary, "serve", self.root, str(member)]
+        if not automatic_gc:
+            args.append("--no-auto-gc")
         if endpoint:
             args += ["--kv", endpoint, "100", "--kv-split", "kvbench/m", "101",
                      "--kv-snapshot-entries", str(snapshots)]
@@ -148,6 +152,32 @@ def compacted(cluster, leader):
     raise RuntimeError(f"journal probe on member {leader}: {result.stderr!r}")
 
 
+def report_metrics(cluster, acknowledged):
+    names = ("vdisk_sync_data", "kv_checkpoint_capture", "kv_checkpoint_pack",
+             "kv_checkpoint_stage", "kv_checkpoint_publish", "kv_shard_queue")
+    histograms = {name: [0] * 32 for name in names}
+    for member in cluster.members:
+        def read(phase):
+            text = (cluster.directory / f"{phase}-metrics-{member}.txt").read_text()
+            return dict(ast.literal_eval(text.split("latency: ", 1)[1].split(", failures:", 1)[0]))
+
+        before, after = read("before"), read("after")
+        for name, buckets in histograms.items():
+            for i, (start, end) in enumerate(zip(before.get(name, buckets), after.get(name, buckets))):
+                buckets[i] += end - start
+    print(f"vdisk_syncs_per_ack_txn={sum(histograms['vdisk_sync_data']) / acknowledged:.3f}", flush=True)
+    for name, buckets in histograms.items():
+        count = sum(buckets)
+        if count:
+            rank = math.ceil(count * 0.99)
+            for i, entries in enumerate(buckets):
+                rank -= entries
+                if rank <= 0:
+                    upper = (1 << i) if i != 31 else "unbounded"
+                    print(f"stage={name} samples={count} p99_bucket_upper_us={upper}", flush=True)
+                    break
+
+
 def maintenance(cluster, driver, clients, seconds, name, snapshots):
     leader = start_all(cluster)
     owner = next(member for member in cluster.members if member != leader)
@@ -160,7 +190,14 @@ def maintenance(cluster, driver, clients, seconds, name, snapshots):
     after = cluster.leader()
     before_verification = compacted(cluster, after)
     cluster.metrics("after")
-    cluster.finish(path, old)
+    text = cluster.finish(path, old)
+    summary = re.search(rf"^summary phase={name} duration_s=([\d.]+) ", text, re.M)
+    writes = re.search(rf"^op phase={name} op=txn ok=(\d+) ", text, re.M)
+    if summary is None or writes is None or not int(writes[1]):
+        raise RuntimeError("no acknowledged transactions in maintenance phase")
+    acknowledged = int(writes[1])
+    print(f"ack_txn_per_s={acknowledged / float(summary[1]):.3f}", flush=True)
+    report_metrics(cluster, acknowledged)
     print(f"maintenance={name} journal_key_1_retired={before_verification}", flush=True)
     if before_verification != (snapshots != 0):
         raise RuntimeError("checkpoint/compaction did not match the benchmark mode")
@@ -223,10 +260,12 @@ def main():
     parser.add_argument("--clients", type=int, default=16)
     parser.add_argument("--seconds", type=int, default=12, help="duration per healthy phase")
     parser.add_argument("--order", choices=("off-first", "on-first"), default="off-first")
+    parser.add_argument("--server", type=Path, help="override the fusedb server binary")
+    parser.add_argument("--maintenance-only", action="store_true", help="skip the separate failover run")
     args = parser.parse_args()
     if not 1 <= args.clients <= 256 or not 4 <= args.seconds <= 30:
         parser.error("clients must be 1..256 and seconds 4..30")
-    binary = args.bin_dir.resolve() / "fusedb"
+    binary = args.server.resolve() if args.server else args.bin_dir.resolve() / "fusedb"
     driver = args.bin_dir.resolve() / "examples" / "kv_grpc_load"
     if not binary.is_file() or not driver.is_file():
         parser.error("build fusedb and the kv_grpc_load example first")
@@ -234,7 +273,9 @@ def main():
     if args.order == "on-first":
         scenarios.reverse()
     args.directory.mkdir()
-    for name, snapshots in scenarios + [("faults", None)]:
+    if not args.maintenance_only:
+        scenarios.append(("faults", None))
+    for name, snapshots in scenarios:
         directory = args.directory.resolve() / name
         directory.mkdir()
         cluster = Cluster(binary, directory)

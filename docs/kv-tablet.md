@@ -333,8 +333,15 @@ The owner stages two synced copies of each new block and of the manifest.
 It then uses a single Raft command to switch the manifest and retire the
 covered journal and unreferenced blocks. Recovery loads the manifest and
 replays the journal tail. `Get`, `Range`, and historical reads fetch value
-bytes as needed. Checkpoints run on the tablet worker and can delay queued
-requests. A manifest fits in one VDisk record, up to 128 MiB minus the header.
+bytes as needed. The shard worker captures the index and history, then a
+background worker reads, packs, and stages the referenced data. Only one
+checkpoint per shard can stage at a time. Requests continue during staging.
+The shard worker publishes the checkpoint and updates references in its
+current index and history, preserving mutations in the journal tail. After
+an ambiguous publication it restores the committed manifest and replays that
+tail before serving the next request. Capture and publication can still delay
+queued requests. A manifest fits in one VDisk record, up to 128 MiB minus the
+header.
 Its size depends on metadata, including request IDs, rather than live value
 bytes. The publication lists fewer than 100,000 value blocks. A point read
 fetches the full backing blob. A range page can reuse a fetched blob for
@@ -343,7 +350,9 @@ successive values in that blob.
 This follows YDB KeyValue's separation of the key index from value blobs.
 YDB writes value blobs before updating individual index records through its
 flat executor. FuseDB uses the existing Raft-backed SST publication protocol
-to move values out of the journal at checkpoint time.
+to move values out of the journal at checkpoint time. It follows YDB's
+separation of blob I/O from committing reference updates. FuseDB captures a
+journal prefix while YDB's KV path commits reference updates per request.
 [YDB value references](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/keyvalue/keyvalue_state.cpp#L1216-L1255) ·
 [YDB index recovery](https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/keyvalue/keyvalue_flat_impl.h#L97-L120)
 

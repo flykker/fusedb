@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
@@ -18,6 +19,7 @@ use crate::local_rpc;
 
 use super::{Error, Journal, LeaseCommand, Mutation, Reply, Request, State, Txn};
 
+pub(crate) use disk::{CheckpointJob, PreparedCheckpoint};
 pub(crate) use router::Routes;
 pub use router::{Split, serve_router};
 pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
@@ -170,6 +172,7 @@ fn endpoint(root: &Path, instance: &str) -> io::Result<PathBuf> {
     Ok(root.join(format!("kv-{instance}.addr")))
 }
 
+#[derive(Clone)]
 pub(crate) struct Storage {
     pub(crate) client: storage::Client,
     leader: Cell<Option<Member>>,
@@ -303,6 +306,16 @@ impl Storage {
         })
     }
 
+    fn check_owner(&self, tablet: u64, epoch: u64) -> Result<Recovery, Error> {
+        let recovery = self.recovery(tablet)?;
+        if recovery.epoch != epoch {
+            return Err(Error::StaleEpoch {
+                current: recovery.epoch,
+            });
+        }
+        Ok(recovery)
+    }
+
     pub(crate) fn retire_tablet(&self, tablet: u64) -> Result<(), Error> {
         match self.request(&BlobRequest::RetireTablet { tablet })? {
             Response::TabletRetired => Ok(()),
@@ -373,12 +386,7 @@ impl Tablet {
     }
 
     fn recovery(&self) -> Result<Recovery, Error> {
-        let recovery = self.storage.recovery(self.tablet)?;
-        if recovery.epoch != self.epoch {
-            return Err(Error::StaleEpoch {
-                current: recovery.epoch,
-            });
-        }
+        let recovery = self.storage.check_owner(self.tablet, self.epoch)?;
         if self.state.last_key > recovery.head {
             return Err(Error::CorruptJournal);
         }
@@ -464,6 +472,20 @@ impl Tablet {
             self.snapshot()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn checkpoint_job(&mut self, entries: u64) -> Result<Option<CheckpointJob>, Error> {
+        self.refresh()?;
+        if let Some(key) = self.uncompacted_snapshot() {
+            self.compact(key)?;
+        } else if self.snapshot_due(entries) && self.state.last_key != 0 {
+            return Ok(Some(CheckpointJob::capture(self)));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn publish_checkpoint(&mut self, checkpoint: PreparedCheckpoint) -> ResponseBody {
+        disk::publish(self, checkpoint)
     }
 
     pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
@@ -653,8 +675,18 @@ impl Tablet {
     }
 
     fn snapshot(&mut self) -> ResponseBody {
-        if self.disk.is_some() {
-            return disk::snapshot(self);
+        if let Some(disk) = &self.disk {
+            if self.state.last_key == 0 {
+                return Err(Error::SnapshotRequired);
+            }
+            if let Some(checkpoint) = disk.checkpoint.filter(|c| c.through == self.state.last_key) {
+                return Ok(Reply::Snapshot {
+                    key: checkpoint.manifest,
+                    revision: self.state.revision,
+                });
+            }
+            let prepared = CheckpointJob::capture(self).prepare(&AtomicBool::new(false))?;
+            return self.publish_checkpoint(prepared);
         }
         let sequence = self.state.last_key.checked_add(1).ok_or(Error::Exhausted)?;
         let key = BlobKey {

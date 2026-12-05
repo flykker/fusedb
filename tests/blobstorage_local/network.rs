@@ -126,11 +126,16 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
         .build()
         .unwrap();
     let (committed, published) = mpsc::channel();
+    let (staging, stage_entered) = mpsc::channel();
+    let (resume_stage, paused_stage) = tokio::sync::oneshot::channel();
     let mut routes = cluster.addresses;
     routes[slot(leader)][3] = publish_proxy(
         &runtime,
         routes[slot(leader)][3],
-        PublishFault::DropCheckpointReply(committed),
+        PublishFault::DropCheckpointReply {
+            committed,
+            pause_stage: std::sync::Mutex::new(Some((staging, paused_stage))),
+        },
     );
     TcpCluster::write_routes(&cluster.node(owner).root, &routes);
 
@@ -165,7 +170,8 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
     );
     let old = runtime.block_on(ready(address));
     let first = vec![17; 64 * 1024];
-    let last = vec![29; 64 * 1024];
+    let second = vec![29; 64 * 1024];
+    let last = vec![42; 64 * 1024];
     let original = runtime
         .block_on(old.put(1, key.clone(), first.clone()))
         .unwrap();
@@ -204,14 +210,22 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
         assert_eq!(payload_page(target), journal[4096 - 24..8192 - 24]);
     }
     let update = runtime
-        .block_on(old.put(2, key.clone(), last.clone()))
+        .block_on(old.put(2, key.clone(), second.clone()))
         .unwrap();
+    stage_entered.recv_timeout(Duration::from_secs(20)).unwrap();
+    // Progress while checkpoint I/O is paused. This moves one captured value
+    // into the live history and leaves the latest value in the journal tail.
+    let tail = runtime
+        .block_on(old.put(3, key.clone(), last.clone()))
+        .unwrap();
+    resume_stage.send(()).unwrap();
     let checkpoint = published
         .recv_timeout(Duration::from_secs(20))
         .expect("PublishSst did not commit through the proxy");
     assert_eq!(checkpoint.through, 2);
     assert_eq!(storage.get(leader, 1), Response::Data(None));
     assert_eq!(storage.get(leader, 2), Response::Data(None));
+    assert!(matches!(storage.get(leader, 3), Response::Data(Some(_))));
     for target in Member::ALL {
         assert_eq!(
             storage.call(
@@ -234,7 +248,15 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
     runtime.block_on(async {
         let current = old.get(key.clone()).await.unwrap().entry.unwrap();
         assert_eq!(current.value, last);
-        assert_eq!(current.mod_revision, update.revision);
+        assert_eq!(current.mod_revision, tail.revision);
+        let previous = old
+            .get_at(key.clone(), update.revision)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(previous.value, second);
+        assert_eq!(previous.mod_revision, update.revision);
     });
     cluster.stop(owner);
     let replacement = Member::ALL
@@ -261,7 +283,7 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
         let new = ready(address).await;
         let current = new.get(key.clone()).await.unwrap().entry.unwrap();
         assert_eq!(current.value, last);
-        assert_eq!(current.mod_revision, update.revision);
+        assert_eq!(current.mod_revision, tail.revision);
         let historical = new
             .get_at(key.clone(), original.revision)
             .await
@@ -270,8 +292,17 @@ fn kv_grpc_recovers_committed_checkpoint_after_lost_reply_and_physical_gc() {
             .unwrap();
         assert_eq!(historical.value, first);
         assert_eq!(historical.mod_revision, original.revision);
+        let previous = new
+            .get_at(key.clone(), update.revision)
+            .await
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(previous.value, second);
+        assert_eq!(previous.mod_revision, update.revision);
         assert_eq!(new.put(1, key.clone(), first).await.unwrap(), original);
-        assert_eq!(new.put(2, key.clone(), last).await.unwrap(), update);
+        assert_eq!(new.put(2, key.clone(), second).await.unwrap(), update);
+        assert_eq!(new.put(3, key.clone(), last).await.unwrap(), tail);
     });
 }
 
@@ -762,8 +793,13 @@ enum PublishFault {
         blocked: Arc<AtomicBool>,
         intercepted: mpsc::Sender<(u64, u64)>,
     },
-    DropCheckpointReply(mpsc::Sender<fusedb::blobstorage::SstCheckpoint>),
+    DropCheckpointReply {
+        committed: mpsc::Sender<fusedb::blobstorage::SstCheckpoint>,
+        pause_stage: std::sync::Mutex<Option<StagePause>>,
+    },
 }
+
+type StagePause = (mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
 struct PublishProxy {
     target: Channel,
@@ -824,7 +860,11 @@ impl wire::blob_storage_server::BlobStorage for PublishProxy {
         &self,
         request: RpcRequest<Streaming<wire::Frame>>,
     ) -> Result<RpcResponse<Self::ClientStream>, Status> {
-        let PublishFault::DropCheckpointReply(committed) = &self.fault else {
+        let PublishFault::DropCheckpointReply {
+            committed,
+            pause_stage,
+        } = &self.fault
+        else {
             return Err(Status::unimplemented("test proxies only the Raft lane"));
         };
         let mut request = request.into_inner();
@@ -834,7 +874,17 @@ impl wire::blob_storage_server::BlobStorage for PublishProxy {
             bytes.extend_from_slice(&frame.payload);
             frames.push(frame);
         }
-        let publish = matches!(postcard::from_bytes(&bytes), Ok(Request::PublishSst { .. }));
+        let decoded = postcard::from_bytes(&bytes);
+        if matches!(decoded, Ok(Request::StageSst { .. })) {
+            let pause = pause_stage.lock().unwrap().take();
+            if let Some((staging, resume)) = pause {
+                staging
+                    .send(())
+                    .map_err(|_| Status::cancelled("test ended"))?;
+                resume.await.map_err(|_| Status::cancelled("test ended"))?;
+            }
+        }
+        let publish = matches!(decoded, Ok(Request::PublishSst { .. }));
         let mut response = wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
             .client(tokio_stream::iter(frames))
             .await?;

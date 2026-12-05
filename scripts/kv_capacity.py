@@ -3,17 +3,102 @@
 
 import argparse
 from pathlib import Path
+import re
 import stat
 import subprocess
 import time
 
-from kv_grpc_local import Cluster, endpoints
+from kv_grpc_local import Cluster, endpoints, wait_for
 
 
 TABLET = 100
 THRESHOLD = 16
 KEYS_PER_MIB = 16
 MIB_PER_SHARD = 80
+
+
+def allocated_bytes(root):
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            # Segment GC may unlink a file during the walk.
+            continue
+        if stat.S_ISREG(info.st_mode):
+            total += info.st_blocks * 512
+    return total
+
+
+def inspect(driver, cluster, shard):
+    result = subprocess.run([driver, "inspect", cluster.root, str(shard)],
+                            capture_output=True, text=True, timeout=30, check=True)
+    return dict(field.split("=") for field in result.stdout.split())
+
+
+def churn(binary, driver, directory, mib, rounds):
+    cluster = Cluster(binary, directory)
+    old, new = endpoints()
+    keys = mib * KEYS_PER_MIB
+
+    def start_owner(member, endpoint, entries):
+        with (directory / f"member-{member}.log").open("ab") as log:
+            cluster.members[member] = subprocess.Popen(
+                [binary, "serve", cluster.root, str(member), "--no-auto-gc", "--kv", endpoint, str(TABLET),
+                 "--kv-snapshot-entries", str(entries)], stdout=log, stderr=log,
+            )
+
+    def load(mode, endpoint, round_number):
+        subprocess.run([driver, mode, endpoint, str(keys), str(round_number)],
+                       check=True, timeout=1800)
+
+    def settled(expected_head):
+        state = inspect(driver, cluster, TABLET)
+        if (int(state["head"]) == expected_head and state["format"] == "disk"
+                and state["retired"] == "true" and expected_head - int(state["snapshot"]) < THRESHOLD):
+            return state
+        return None
+
+    def collect_retired():
+        leader = cluster.leader()
+        for member in cluster.members:
+            cursor = []
+            while True:
+                reply = cluster.run("gc", leader, member, *cursor).stdout.strip()
+                page = re.fullmatch(r"GarbageCollected \{ processed: \d+, next: (None|Some\((\d+)\)) \}", reply)
+                if page is None:
+                    raise RuntimeError(f"unexpected GC response for member {member}: {reply}")
+                if page[2] is None:
+                    break
+                cursor = [page[2]]
+
+    try:
+        cluster.start(2, automatic_gc=False)
+        cluster.start(3, automatic_gc=False)
+        start_owner(1, old, THRESHOLD)
+        for round_number in range(rounds + 1):
+            load("churn", old, round_number)
+            head = (round_number + 1) * mib
+            state = wait_for(lambda: settled(head), f"checkpoint lag at round {round_number}", 120)
+            before_gc = allocated_bytes(cluster.root)
+            collect_retired()
+            print(f"round={round_number} head={head} checkpoint={state['snapshot']} "
+                  f"tail={head - int(state['snapshot'])} before_gc_bytes={before_gc} "
+                  f"after_gc_bytes={allocated_bytes(cluster.root)}",
+                  flush=True)
+        cluster.stop(1)
+        cluster.stop(2)
+        cluster.start(1, automatic_gc=False)
+        # Read the recovered checkpoint and tail before the new owner can compact it.
+        start_owner(2, new, 0)
+        load("churn-verify", new, rounds)
+        state = inspect(driver, cluster, TABLET)
+        before_gc = allocated_bytes(cluster.root)
+        collect_retired()
+        print(f"after_transfer={state} before_gc_bytes={before_gc} "
+              f"after_gc_bytes={allocated_bytes(cluster.root)}", flush=True)
+    finally:
+        cluster.close()
 
 
 def run(binary, driver, directory, tablets, mib, legacy, checkpoints):
@@ -39,18 +124,11 @@ def run(binary, driver, directory, tablets, mib, legacy, checkpoints):
         subprocess.run([driver, mode, endpoint, str(start * KEYS_PER_MIB),
                         str(end * KEYS_PER_MIB), str(keys_per_tablet)], check=True, timeout=3600)
 
-    def inspect(tablet):
-        result = subprocess.run([driver, "inspect", cluster.root, str(tablet)],
-                                capture_output=True, text=True, timeout=30)
-        if result.returncode:
-            raise RuntimeError(f"tablet {tablet}: {result.stderr.strip()}")
-        return dict(field.split("=") for field in result.stdout.split())
-
     def sample(target, settled):
         begin = time.monotonic()
         deadline = begin + (30 if legacy else 180)
         while True:
-            state = [inspect(tablet) for tablet in range(TABLET, TABLET + tablets)]
+            state = [inspect(driver, cluster, shard) for shard in range(TABLET, TABLET + tablets)]
             expected_format = "legacy" if legacy else "disk"
             current = all(item["format"] == expected_format and item["retired"] == "true" and
                           int(item["head"]) - int(item["snapshot"]) < threshold for item in state)
@@ -70,15 +148,7 @@ def run(binary, driver, directory, tablets, mib, legacy, checkpoints):
             key, _, value = line.partition(":")
             if key in ("VmRSS", "VmHWM"):
                 memory[key] = int(value.split()[0])
-        disk_bytes = 0
-        for path in cluster.root.rglob("*"):
-            try:
-                info = path.stat()
-            except FileNotFoundError:
-                # Segment GC may unlink a file during the walk.
-                continue
-            if stat.S_ISREG(info.st_mode):
-                disk_bytes += info.st_blocks * 512
+        disk_bytes = allocated_bytes(cluster.root)
         print(f"target_mib={target} phase={phase} owner_rss_kib={memory['VmRSS']} "
               f"owner_peak_rss_kib={memory['VmHWM']} cluster_allocated_bytes={disk_bytes}",
               flush=True)
@@ -119,6 +189,7 @@ def main():
     parser.add_argument("--checkpoints-mib", type=int, nargs="+", default=[],
                         help="intermediate sizes to measure on a single disk-backed tablet")
     parser.add_argument("--legacy", action="store_true", help="expect the old inline snapshot format")
+    parser.add_argument("--churn-rounds", type=int, help="overwrite and delete or recreate keys on one shard")
     args = parser.parse_args()
     if len(set(args.tablets)) != len(args.tablets):
         parser.error("tablet counts must be distinct")
@@ -129,12 +200,19 @@ def main():
                                 not 0 < args.checkpoints_mib[0] <= args.checkpoints_mib[-1] <
                                 (args.mib_per_tablet or 160)):
         parser.error("intermediate sizes must increase from zero to the final size on one disk tablet")
+    if args.churn_rounds is not None and (args.tablets != [1] or args.legacy or args.checkpoints_mib
+                                         or not 1 <= args.churn_rounds <= 1000
+                                         or (args.mib_per_tablet or 160) < THRESHOLD):
+        parser.error("churn requires a single disk-backed shard of at least 16 MiB and 1..1000 rounds")
     directory = args.directory.resolve()
     binary = args.server.resolve() if args.server else args.bin_dir.resolve() / "fusedb"
     driver = args.bin_dir.resolve() / "examples" / "kv_capacity"
     if not binary.is_file() or not driver.is_file():
         parser.error("build fusedb and the kv_capacity example first")
     directory.mkdir()
+    if args.churn_rounds is not None:
+        churn(binary, driver, directory, args.mib_per_tablet or 160, args.churn_rounds)
+        return
     for tablets in args.tablets:
         print(f"tablets={tablets}", flush=True)
         run(binary, driver, directory / f"tablets-{tablets}", tablets, args.mib_per_tablet,

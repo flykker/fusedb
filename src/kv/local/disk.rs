@@ -1,11 +1,14 @@
 //! KV value blocks published with the existing BlobStorage SST protocol.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::{BlobRequest, Response, ResponseBody, Tablet};
-use crate::blobstorage::{MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
+use super::{BlobRequest, Response, Storage, Tablet};
+use crate::blobstorage::local::metrics::Timer;
+use crate::blobstorage::{BlobKey, MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
 use crate::kv::{
     BaseState, Error, Journal, LeaseCommand, Mutation, Payload, Reply, State, history, lease,
 };
@@ -29,18 +32,40 @@ enum Manifest {
 }
 
 pub(super) struct Reader<'a> {
-    owner: &'a Tablet,
+    storage: &'a Storage,
+    tablet: u64,
+    epoch: u64,
     journal: Option<(u64, Journal)>,
     block: Option<(u64, Vec<u8>)>,
 }
 
 impl<'a> Reader<'a> {
     pub(super) fn new(owner: &'a Tablet) -> Self {
+        Self::for_shard(&owner.storage, owner.tablet, owner.epoch)
+    }
+
+    fn for_shard(storage: &'a Storage, tablet: u64, epoch: u64) -> Self {
         Self {
-            owner,
+            storage,
+            tablet,
+            epoch,
             journal: None,
             block: None,
         }
+    }
+
+    fn fetch(&self, key: u64) -> Result<Vec<u8>, Error> {
+        let reply = self.storage.request(&BlobRequest::Get {
+            key: BlobKey {
+                tablet: self.tablet,
+                key,
+            },
+        });
+        if let Ok(Response::Data(Some(bytes))) = reply {
+            return Ok(bytes);
+        }
+        self.storage.check_owner(self.tablet, self.epoch)?;
+        reply.and(Err(Error::CorruptJournal))
     }
 
     pub(super) fn read(&mut self, payload: &Payload) -> Result<Vec<u8>, Error> {
@@ -52,7 +77,7 @@ impl<'a> Reader<'a> {
                 len,
             } => {
                 if self.journal.as_ref().is_none_or(|(id, _)| *id != sequence) {
-                    let bytes = self.owner.fetch(sequence)?;
+                    let bytes = self.fetch(sequence)?;
                     let (journal, []) = postcard::take_from_bytes::<Journal>(&bytes)
                         .map_err(|_| Error::CorruptJournal)?
                     else {
@@ -80,7 +105,7 @@ impl<'a> Reader<'a> {
             }
             Payload::Block { id, offset, len } => {
                 if self.block.as_ref().is_none_or(|(key, _)| *key != id) {
-                    let bytes = self.owner.fetch(id)?;
+                    let bytes = self.fetch(id)?;
                     if bytes.len() > BLOCK_BYTES {
                         return Err(Error::CorruptJournal);
                     }
@@ -155,157 +180,190 @@ fn values(state: &State) -> impl Iterator<Item = &crate::kv::Value<Payload>> {
         .chain(state.history.iter().flat_map(|history| history.values()))
 }
 
-pub(super) fn snapshot(owner: &mut Tablet) -> ResponseBody {
-    let previous = owner.disk.as_ref().unwrap().checkpoint;
-    let through = owner.state.last_key;
-    if through == 0 {
-        return Err(Error::SnapshotRequired);
+pub(crate) struct CheckpointJob {
+    storage: Storage,
+    tablet: u64,
+    epoch: u64,
+    base: Option<u64>,
+    state: State,
+}
+
+pub(crate) struct PreparedCheckpoint {
+    base: Option<u64>,
+    epoch: u64,
+    checkpoint: SstCheckpoint,
+    revision: u64,
+    blocks: Vec<u64>,
+    locations: BTreeMap<Payload, Payload>,
+}
+
+impl CheckpointJob {
+    pub(super) fn capture(owner: &Tablet) -> Self {
+        let start = Instant::now();
+        let job = Self {
+            storage: owner.storage.clone(),
+            tablet: owner.tablet,
+            epoch: owner.epoch,
+            base: owner.disk.as_ref().unwrap().checkpoint.map(|c| c.manifest),
+            state: owner.state.clone(),
+        };
+        Timer::KvCheckpointCapture.record(start);
+        job
     }
-    if let Some(checkpoint) = previous.filter(|checkpoint| checkpoint.through == through) {
-        return Ok(Reply::Snapshot {
-            key: checkpoint.manifest,
-            revision: owner.state.revision,
-        });
-    }
-    let base = previous.map(|checkpoint| checkpoint.manifest);
-    let mut packed = BTreeMap::new();
-    let mut blocks = BTreeSet::new();
-    let mut pending = Vec::new();
-    let mut bytes = Vec::with_capacity(BLOCK_BYTES);
-    let mut reader = Reader::new(owner);
-    // Order journal references by sequence so multiple values from one commit
-    // share a fetch. Reuse locations shared by the live index and history.
-    let payloads: BTreeSet<_> = values(&owner.state).map(|value| &value.bytes).collect();
-    for payload in payloads {
-        match payload {
-            Payload::Block { id, .. } => {
-                blocks.insert(*id);
-            }
-            _ if payload.len() != 0 => {
-                if bytes.len() + payload.len() > BLOCK_BYTES {
-                    flush(
-                        owner,
-                        base,
-                        &mut bytes,
-                        &mut pending,
-                        &mut packed,
-                        &mut blocks,
+
+    pub(crate) fn prepare(mut self, stopping: &AtomicBool) -> Result<PreparedCheckpoint, Error> {
+        let start = Instant::now();
+        let mut staging = Duration::ZERO;
+        let mut locations = BTreeMap::new();
+        let mut blocks = BTreeSet::new();
+        let mut pending = Vec::new();
+        let mut bytes = Vec::with_capacity(BLOCK_BYTES);
+        let mut reader = Reader::for_shard(&self.storage, self.tablet, self.epoch);
+        {
+            let mut flush = |bytes: &mut Vec<u8>, pending: &mut Vec<(&Payload, u32)>| {
+                if !bytes.is_empty() {
+                    let id = self.stage(
+                        std::mem::replace(bytes, Vec::with_capacity(BLOCK_BYTES)),
+                        &mut staging,
+                        stopping,
                     )?;
+                    blocks.insert(id);
+                    for (payload, offset) in pending.drain(..) {
+                        locations.insert(
+                            payload.clone(),
+                            Payload::Block {
+                                id,
+                                offset,
+                                len: payload.len() as u32,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            };
+            // Fetch each journal record once, even if both the index and history refer to it.
+            let payloads: BTreeSet<_> = values(&self.state).map(|value| &value.bytes).collect();
+            for payload in payloads
+                .iter()
+                .copied()
+                .filter(|p| !matches!(p, Payload::Block { .. }) && p.len() != 0)
+            {
+                if bytes.len() + payload.len() > BLOCK_BYTES {
+                    flush(&mut bytes, &mut pending)?;
                 }
                 pending.push((payload, bytes.len() as u32));
                 bytes.extend(reader.read(payload)?);
             }
-            _ => (),
+            flush(&mut bytes, &mut pending)?;
+            blocks.extend(payloads.into_iter().filter_map(|payload| match payload {
+                Payload::Block { id, .. } => Some(*id),
+                _ => None,
+            }));
+        }
+        if blocks.len() >= MAX_SST_BLOCKS {
+            return Err(Error::SnapshotTooLarge);
+        }
+        replace_locations(&mut self.state, &locations);
+        let through = self.state.last_key;
+        let revision = self.state.revision;
+        let manifest = Manifest::V1 {
+            tablet: self.tablet,
+            base: std::mem::take(&mut self.state.base),
+            history: self.state.history.take().unwrap(),
+            leases: std::mem::take(&mut self.state.leases),
+        };
+        let size = postcard::experimental::serialized_size(&manifest)
+            .map_err(|_| Error::SnapshotTooLarge)?;
+        if size as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64 {
+            return Err(Error::SnapshotTooLarge);
+        }
+        let bytes = postcard::to_allocvec(&manifest).map_err(|_| Error::SnapshotTooLarge)?;
+        let packing = start.elapsed().saturating_sub(staging);
+        let manifest = self.stage(bytes, &mut staging, stopping)?;
+        Timer::KvCheckpointPack.record_duration(packing);
+        Timer::KvCheckpointStage.record_duration(staging);
+        Ok(PreparedCheckpoint {
+            base: self.base,
+            epoch: self.epoch,
+            checkpoint: SstCheckpoint { through, manifest },
+            revision,
+            blocks: blocks.into_iter().collect(),
+            locations,
+        })
+    }
+
+    fn stage(
+        &self,
+        bytes: Vec<u8>,
+        staging: &mut Duration,
+        stopping: &AtomicBool,
+    ) -> Result<u64, Error> {
+        if stopping.load(Ordering::Relaxed) {
+            return Err(Error::Unavailable);
+        }
+        let start = Instant::now();
+        let reply = self.storage.request(&BlobRequest::StageSst {
+            tablet: self.tablet,
+            epoch: self.epoch,
+            base: self.base,
+            bytes,
+        });
+        *staging += start.elapsed();
+        match reply? {
+            Response::SstStaged(key) if key >= SST_BIT => Ok(key),
+            _ => Err(Error::OutcomeUnknown),
         }
     }
-    flush(
-        owner,
-        base,
-        &mut bytes,
-        &mut pending,
-        &mut packed,
-        &mut blocks,
-    )?;
-    if blocks.len() >= MAX_SST_BLOCKS {
-        return Err(Error::SnapshotTooLarge);
-    }
-    let mut next = owner.state.clone();
-    for value in next
+}
+
+fn replace_locations(state: &mut State, locations: &BTreeMap<Payload, Payload>) {
+    for value in state
         .base
         .keys
         .values_mut()
-        .chain(next.history.iter_mut().flat_map(|h| h.values_mut()))
+        .chain(state.history.iter_mut().flat_map(|h| h.values_mut()))
     {
-        if let Some(location) = packed.get(&value.bytes) {
+        if let Some(location) = locations.get(&value.bytes) {
             value.bytes = location.clone();
         }
     }
-    let manifest = Manifest::V1 {
-        tablet: owner.tablet,
-        base: next.base,
-        history: next.history.unwrap(),
-        leases: next.leases,
-    };
-    let size =
-        postcard::experimental::serialized_size(&manifest).map_err(|_| Error::SnapshotTooLarge)?;
-    if size as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64 {
-        return Err(Error::SnapshotTooLarge);
+}
+
+pub(super) fn publish(owner: &mut Tablet, prepared: PreparedCheckpoint) -> Result<Reply, Error> {
+    let PreparedCheckpoint {
+        base,
+        epoch,
+        checkpoint,
+        revision,
+        blocks,
+        locations,
+    } = prepared;
+    if owner.epoch != epoch || owner.disk.as_ref().unwrap().checkpoint.map(|c| c.manifest) != base {
+        return Err(Error::OutcomeUnknown);
     }
-    let bytes = postcard::to_allocvec(&manifest).map_err(|_| Error::SnapshotTooLarge)?;
-    let checkpoint = SstCheckpoint {
-        through,
-        manifest: stage(owner, base, bytes)?,
-    };
     owner.reconcile = true;
-    match owner.storage.request(&BlobRequest::PublishSst {
+    let publish = Instant::now();
+    let response = owner.storage.request(&BlobRequest::PublishSst {
         tablet: owner.tablet,
         epoch: owner.epoch,
         base,
         checkpoint,
-        blocks: blocks.into_iter().collect(),
-    })? {
+        blocks,
+    });
+    Timer::KvCheckpointPublish.record(publish);
+    match response? {
         Response::SstPublished(published) if published == checkpoint => {
-            let Manifest::V1 {
-                base,
-                history,
-                leases,
-                ..
-            } = manifest;
-            owner.state = State {
-                base,
-                history: Some(history),
-                leases,
-                journal_values: true,
-            };
+            // A write during staging can move an old value into history. Replace
+            // every matching location, leaving newer journal entries and revisions intact.
+            replace_locations(&mut owner.state, &locations);
             owner.disk.as_mut().unwrap().checkpoint = Some(checkpoint);
             owner.snapshot_key = None;
             owner.reconcile = false;
             Ok(Reply::Snapshot {
                 key: checkpoint.manifest,
-                revision: owner.state.revision,
+                revision,
             })
         }
-        _ => Err(Error::OutcomeUnknown),
-    }
-}
-
-fn flush<'a>(
-    owner: &Tablet,
-    base: Option<u64>,
-    bytes: &mut Vec<u8>,
-    pending: &mut Vec<(&'a Payload, u32)>,
-    packed: &mut BTreeMap<&'a Payload, Payload>,
-    blocks: &mut BTreeSet<u64>,
-) -> Result<(), Error> {
-    if !bytes.is_empty() {
-        let id = stage(
-            owner,
-            base,
-            std::mem::replace(bytes, Vec::with_capacity(BLOCK_BYTES)),
-        )?;
-        blocks.insert(id);
-        for (payload, offset) in pending.drain(..) {
-            packed.insert(
-                payload,
-                Payload::Block {
-                    id,
-                    offset,
-                    len: payload.len() as u32,
-                },
-            );
-        }
-    }
-    Ok(())
-}
-
-fn stage(owner: &Tablet, base: Option<u64>, bytes: Vec<u8>) -> Result<u64, Error> {
-    match owner.storage.request(&BlobRequest::StageSst {
-        tablet: owner.tablet,
-        epoch: owner.epoch,
-        base,
-        bytes,
-    })? {
-        Response::SstStaged(key) if key >= SST_BIT => Ok(key),
         _ => Err(Error::OutcomeUnknown),
     }
 }

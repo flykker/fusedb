@@ -64,6 +64,123 @@ async fn write_batch(client: &Client, index: usize) -> io::Result<TxnResult> {
     retry(async || client.txn(index as u64 + 1, txn.clone()).await).await
 }
 
+fn churn_mutation(round: usize, index: usize, keys: usize) -> Option<Mutation> {
+    match (round, index % BATCH) {
+        (0, _) => Some(Mutation::Put {
+            key: key(index),
+            value: value(index),
+        }),
+        (_, 0) => None,
+        (_, slot) if slot >= 9 && !round.is_multiple_of(2) => {
+            Some(Mutation::Delete { key: key(index) })
+        }
+        _ => Some(Mutation::Put {
+            key: key(index),
+            value: value(round * keys + index),
+        }),
+    }
+}
+
+async fn churn_batch(client: &Client, round: usize, index: usize, keys: usize) -> io::Result<()> {
+    let txn = Txn {
+        success: (index..index + BATCH)
+            .filter_map(|i| churn_mutation(round, i, keys))
+            .collect(),
+        ..Txn::default()
+    };
+    let id = (round * keys + index + 1) as u64;
+    let result = retry(async || client.txn(id, txn.clone()).await).await?;
+    if !result.succeeded
+        || result.changed != txn.success.len()
+        || result.revision != (id - 1) / BATCH as u64 + 1
+    {
+        return Err(io::Error::other(format!("churn request {id}: {result:?}")));
+    }
+    Ok(())
+}
+
+async fn churn(mode: &str, address: SocketAddr, keys: usize, round: usize) -> io::Result<()> {
+    let client = Client::connect_lazy(address).map_err(io::Error::other)?;
+    let begin = Instant::now();
+    let deleted = !round.is_multiple_of(2);
+    let live = keys / BATCH * if deleted { 9 } else { BATCH };
+    let head = ((round + 1) * keys / BATCH) as u64;
+    if mode == "churn" {
+        for index in (0..keys).step_by(BATCH) {
+            churn_batch(&client, round, index, keys).await?;
+        }
+    } else {
+        let first = retry(async || client.get(key(0)).await).await?;
+        check(
+            0,
+            1,
+            &first
+                .entry
+                .ok_or_else(|| io::Error::other("missing first key"))?,
+        )?;
+        println!("ready_seconds={:.3}", begin.elapsed().as_secs_f64());
+        let mut expected = (0..keys).filter(|index| !deleted || index % BATCH < 9);
+        let mut after = None;
+        let mut checked = 0;
+        loop {
+            let page = retry(async || client.range(b"capacity/".to_vec(), after.clone(), 16).await)
+                .await?;
+            if page.revision != Some(head) {
+                return Err(io::Error::other(format!(
+                    "scan at revision {:?}, expected {head}",
+                    page.revision
+                )));
+            }
+            for entry in &page.entries {
+                let index = expected
+                    .next()
+                    .ok_or_else(|| io::Error::other("unexpected extra key"))?;
+                let generation = if index % BATCH == 0 { 0 } else { round };
+                let revision = ((generation * keys + index) / BATCH + 1) as u64;
+                if entry.key != key(index)
+                    || entry.value != value(generation * keys + index)
+                    || entry.mod_revision != revision
+                {
+                    return Err(io::Error::other(format!(
+                        "value or revision mismatch at {index}"
+                    )));
+                }
+                checked += 1;
+            }
+            match page.next {
+                Some(cursor) if !page.entries.is_empty() && Some(&cursor) != after.as_ref() => {
+                    after = Some(cursor)
+                }
+                Some(_) => return Err(io::Error::other("range cursor did not advance")),
+                None => break,
+            }
+        }
+        if checked != live || expected.next().is_some() {
+            return Err(io::Error::other(format!(
+                "verified {checked} of {live} keys"
+            )));
+        }
+        for generation in 0..=round {
+            for index in (0..keys).step_by(BATCH) {
+                churn_batch(&client, generation, index, keys).await?;
+            }
+        }
+        let last = retry(async || client.get(key(keys - 1)).await).await?;
+        if last.revision != head || last.entry.is_none() != deleted {
+            return Err(io::Error::other(
+                "replaying a transaction modified the shard",
+            ));
+        }
+        println!("verified_keys={checked} replayed_acknowledged={head}");
+    }
+    println!(
+        "mode={mode} round={round} head={head} live_keys={live} value_bytes={} seconds={:.3}",
+        live * VALUE_BYTES,
+        begin.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 async fn run(
     mode: &str,
     address: SocketAddr,
@@ -202,6 +319,20 @@ fn main() -> io::Result<()> {
         && mode == "inspect"
     {
         return inspect(Path::new(root), tablet.parse().map_err(io::Error::other)?);
+    }
+    if let [mode, address, keys, round] = args.as_slice()
+        && matches!(mode.as_str(), "churn" | "churn-verify")
+    {
+        let address = address.parse().map_err(io::Error::other)?;
+        let keys: usize = keys.parse().map_err(io::Error::other)?;
+        let round: usize = round.parse().map_err(io::Error::other)?;
+        if keys == 0 || !keys.is_multiple_of(BATCH) || keys > 100_000_000 || round > 1000 {
+            return Err(io::Error::other("invalid churn size or round"));
+        }
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(churn(mode, address, keys, round));
     }
     let [mode, address, start, end, keys_per_tablet] = args.as_slice() else {
         return Err(io::Error::other(

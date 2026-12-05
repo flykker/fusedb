@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 const BUCKETS: usize = 32;
 
 #[derive(Clone, Copy)]
-pub(super) enum Timer {
+pub(crate) enum Timer {
     RaftQueue,
     Prepare,
     ReplicaLock,
@@ -17,10 +17,15 @@ pub(super) enum Timer {
     ReplicaQueue,
     BatchRecords,
     BatchBytes,
+    KvCheckpointCapture,
+    KvCheckpointPack,
+    KvCheckpointStage,
+    KvCheckpointPublish,
+    KvShardQueue,
 }
 
 impl Timer {
-    const NAMES: [&str; 10] = [
+    const NAMES: [&str; 15] = [
         "raft_queue",
         "put_prepare",
         "vdisk_lock",
@@ -31,10 +36,19 @@ impl Timer {
         "vdisk_queue",
         "vdisk_batch_records",
         "vdisk_batch_bytes",
+        "kv_checkpoint_capture",
+        "kv_checkpoint_pack",
+        "kv_checkpoint_stage",
+        "kv_checkpoint_publish",
+        "kv_shard_queue",
     ];
 
-    pub(super) fn record(self, start: Instant) {
-        let micros = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    pub(crate) fn record(self, start: Instant) {
+        self.record_duration(start.elapsed());
+    }
+
+    pub(crate) fn record_duration(self, duration: Duration) {
+        let micros = duration.as_micros().min(u64::MAX as u128) as u64;
         self.record_value(micros);
     }
 

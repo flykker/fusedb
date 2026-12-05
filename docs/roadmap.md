@@ -103,6 +103,9 @@ reports successful syncs without making them durable.
   for one KV tablet. Preserve the window across snapshots and owner transfer.
 - [x] Add [durable KV leases](kv-tablet.md#leases) with renewal, revocation,
   leased puts, and automatic expiration.
+- [x] Store KV checkpoint values in replicated disk blocks and prepare
+  checkpoints in the background. Verify journal-tail recovery, physical GC
+  under overwrites and deletes, and owner transfer. [Local measurements](kv-grpc-load.md#disk-checkpoint-staging-and-mixed-load-latency).
 - [ ] Evaluate etcd wire compatibility for the KV API.
 - [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
   and single-shard transactions that survive owner replacement.

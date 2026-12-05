@@ -12,9 +12,10 @@ use tonic::transport::Server;
 use tonic::{Request as RpcRequest, Response, Status};
 
 use crate::blobstorage::local as storage;
+use crate::blobstorage::local::metrics::Timer;
 use crate::kv::local::{
-    LEASE_POLL_INTERVAL, MAINTENANCE_INTERVAL, OVERSIZED_RETRY_INTERVAL, RETRY_INTERVAL,
-    ResponseBody, Routes, Tablet,
+    LEASE_POLL_INTERVAL, MAINTENANCE_INTERVAL, OVERSIZED_RETRY_INTERVAL, PreparedCheckpoint,
+    RETRY_INTERVAL, ResponseBody, Routes, Tablet,
 };
 use crate::kv::{
     Error, Event, LeaseCommand, Mutation, Reply, Request, Txn, valid_key, validate_range,
@@ -139,20 +140,45 @@ fn open_tablet(
 struct Work {
     request: Request,
     reply: oneshot::Sender<ResponseBody>,
+    queued_at: Instant,
 }
 
 fn run_tablet(
-    mut owner: Tablet,
+    owner: Tablet,
     receive: mpsc::Receiver<Work>,
     snapshot_entries: u64,
     shutdown: &AtomicBool,
 ) {
+    let stop_checkpoint = AtomicBool::new(false);
+    thread::scope(|scope| {
+        run_tablet_loop(
+            owner,
+            receive,
+            snapshot_entries,
+            shutdown,
+            scope,
+            &stop_checkpoint,
+        );
+        stop_checkpoint.store(true, Ordering::Relaxed);
+    });
+}
+
+fn run_tablet_loop<'scope, 'env>(
+    mut owner: Tablet,
+    receive: mpsc::Receiver<Work>,
+    snapshot_entries: u64,
+    shutdown: &AtomicBool,
+    scope: &'scope thread::Scope<'scope, 'env>,
+    stop_checkpoint: &'env AtomicBool,
+) {
+    let mut checkpoint: Option<thread::ScopedJoinHandle<'_, Result<PreparedCheckpoint, Error>>> =
+        None;
     let mut next_maintenance = Instant::now();
     let mut automatic = snapshot_entries != 0;
     let mut next_expiration = Instant::now();
     let mut expire = true;
     while !shutdown.load(Ordering::Relaxed) {
-        let due = automatic && owner.maintenance_due(snapshot_entries);
+        let due = automatic && checkpoint.is_none() && owner.maintenance_due(snapshot_entries);
         let wait = if due {
             POLL_INTERVAL.min(next_maintenance.saturating_duration_since(Instant::now()))
         } else {
@@ -160,16 +186,16 @@ fn run_tablet(
         };
         match receive.recv_timeout(wait) {
             Ok(work) if !work.reply.is_closed() && !shutdown.load(Ordering::Relaxed) => {
+                Timer::KvShardQueue.record(work.queued_at);
                 let _ = work.reply.send(owner.handle(work.request));
             }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if expire
-            && !shutdown.load(Ordering::Relaxed)
-            && owner.leases_need_attention()
-            && Instant::now() >= next_expiration
-        {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if expire && owner.leases_need_attention() && Instant::now() >= next_expiration {
             let delay = match owner.maintain_leases() {
                 Ok(()) => LEASE_POLL_INTERVAL,
                 Err(Error::StaleEpoch { .. }) => {
@@ -181,12 +207,40 @@ fn run_tablet(
             };
             next_expiration = Instant::now() + delay;
         }
-        if automatic
-            && !shutdown.load(Ordering::Relaxed)
+        let result = if checkpoint
+            .as_ref()
+            .is_some_and(thread::ScopedJoinHandle::is_finished)
+        {
+            let prepared = checkpoint.take().unwrap().join().unwrap();
+            Some(
+                prepared
+                    .and_then(|prepared| owner.publish_checkpoint(prepared))
+                    .map(|_| ()),
+            )
+        } else if automatic
+            && checkpoint.is_none()
             && Instant::now() >= next_maintenance
             && owner.maintenance_due(snapshot_entries)
         {
-            let delay = match owner.maintain(snapshot_entries) {
+            match owner.checkpoint_job(snapshot_entries) {
+                Ok(Some(job)) => match thread::Builder::new()
+                    .name("kv-checkpoint".into())
+                    .spawn_scoped(scope, move || job.prepare(stop_checkpoint))
+                {
+                    Ok(worker) => {
+                        checkpoint = Some(worker);
+                        None
+                    }
+                    Err(_) => Some(Err(Error::Unavailable)),
+                },
+                Ok(None) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            }
+        } else {
+            None
+        };
+        if let Some(result) = result {
+            let delay = match result {
                 Ok(()) => MAINTENANCE_INTERVAL,
                 Err(Error::StaleEpoch { .. }) => {
                     automatic = false;
@@ -286,7 +340,11 @@ impl TabletCalls {
         };
         let (reply, receive) = oneshot::channel();
         self.workers[index]
-            .try_send(Work { request, reply })
+            .try_send(Work {
+                request,
+                reply,
+                queued_at: Instant::now(),
+            })
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => Error::Overloaded,
                 mpsc::TrySendError::Disconnected(_) => Error::Unavailable,
@@ -629,6 +687,7 @@ mod tests {
         left.try_send(Work {
             request: Request::Get { key: b"a".to_vec() },
             reply,
+            queued_at: Instant::now(),
         })
         .unwrap();
         let (_stop, stopped) = watch::channel(false);
