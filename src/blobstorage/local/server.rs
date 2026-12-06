@@ -14,23 +14,26 @@ use protobuf::Message as _;
 use raft::StateRole;
 use raft::prelude::{Message, MessageType};
 
-use super::metrics::Timer;
+use super::metrics::{Failure, Timer};
 use super::network::{self, Addresses, Lane};
 use super::{CLIENT_TIMEOUT, Response, member_path};
-use crate::blobstorage::raft_node::{Node, encode, other, validate_snapshot_header};
-use crate::blobstorage::{Blob, BlobKey, Command, Member, Rejection, Reply, SstCheckpoint};
+use crate::blobstorage::raft_node::{Node, decode_snapshot, encode, other};
+use crate::blobstorage::{
+    Blob, BlobKey, Command, Member, Metadata, Rejection, Reply, SstCheckpoint,
+};
 use crate::invalid_data;
-pub(super) use client::Client;
+pub(super) use client::{Client, PeerRequest, PeerResponse};
 
 const TICK: Duration = Duration::from_millis(50);
 const RAFT_TIMEOUT: Duration = Duration::from_millis(250);
 const OP_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_QUEUE: usize = 32;
+const CLIENT_QUEUE: usize = 32;
 const PEER_RPC_WORKERS: usize = 16;
 const WRITE_LOCKS: usize = 64;
 type WriteLocks = [Mutex<()>; WRITE_LOCKS];
 
-enum Event {
+enum Control {
     Raft(Box<Message>),
     SnapshotDelivery {
         to: u64,
@@ -38,7 +41,21 @@ enum Event {
         index: u64,
         delivered: bool,
     },
-    Client(Operation, SyncSender<Result<Answer, Response>>, Instant),
+}
+
+type SnapshotMessage = (Box<Message>, Metadata);
+
+struct ClientEvent {
+    operation: Operation,
+    response: SyncSender<Result<Answer, Response>>,
+    enqueued: Instant,
+    claimed: Arc<AtomicBool>,
+}
+
+struct Inbox {
+    control: Receiver<Control>,
+    snapshots: Receiver<SnapshotMessage>,
+    clients: Receiver<ClientEvent>,
 }
 
 enum Operation {
@@ -103,7 +120,7 @@ enum Wait {
     },
     Read {
         context: [u8; 8],
-        submitted: bool,
+        submitted_at: Option<Instant>,
         index: Option<u64>,
         query: Query,
     },
@@ -130,20 +147,52 @@ pub(super) fn serve(
         workers,
         replica_batch,
     } = options;
+    let check_migration = || {
+        if root
+            .join(crate::blobstorage::journal::MIGRATING)
+            .try_exists()?
+        {
+            return Err(crate::invalid_input("journal migration did not finish"));
+        }
+        Ok(())
+    };
+    check_migration()?;
+    let placement = crate::blobstorage::journal::Placement::read(root)?;
+    for replica in placement.members() {
+        addresses.get(replica, Lane::Peer)?;
+    }
+    if member == Member::Four && !placement.members().any(|node| node == member) {
+        return Err(crate::invalid_input(
+            "member 4 requires explicit journal placement",
+        ));
+    }
+    let journal = Arc::new(crate::blobstorage::journal::Replica::open_placed(
+        &member_path(root, member),
+        member,
+        placement,
+    )?);
+    check_migration()?;
+    if member == Member::Four {
+        return serve_journal_only(addresses, journal, workers, shutdown, companion);
+    }
     let (node, disk) = Node::open_local(&member_path(root, member), member)?;
     let disk = Arc::new(Mutex::new(disk));
     let (writer, run_writer) = replica::open();
     let write_locks = Arc::new(std::array::from_fn(|_| Mutex::new(())));
-    let (events, inbox) = mpsc::sync_channel(PEER_QUEUE);
+    let (control, control_inbox) = mpsc::sync_channel(PEER_QUEUE);
     let (snapshots, snapshot_inbox) = mpsc::sync_channel(1);
+    let (events, client_inbox) = mpsc::sync_channel(CLIENT_QUEUE);
+    let raft_thread = thread::current();
     let client = client::Client {
         addresses: addresses.clone(),
         member,
         disk: disk.clone(),
         writer: writer.clone(),
-        events: events.clone(),
+        events,
+        raft_thread: raft_thread.clone(),
         write_locks,
         slots: Arc::new(tokio::sync::Semaphore::new(workers)),
+        peers: Arc::default(),
     };
     let mut listeners = Vec::new();
     {
@@ -151,34 +200,44 @@ pub(super) fn serve(
             (Lane::Raft, PEER_QUEUE, RAFT_TIMEOUT),
             (Lane::Snapshot, 1, network::BULK_TIMEOUT),
         ] {
-            let events = events.clone();
+            let control = control.clone();
             let snapshots = snapshots.clone();
+            let raft_thread = raft_thread.clone();
             listeners.push(network::listen(
-                addresses.get(member, lane),
+                addresses.get(member, lane)?,
                 lane,
                 count,
                 timeout,
                 move |bytes| {
                     let message = decode_raft(member, &bytes, lane == Lane::Snapshot)?;
                     if lane == Lane::Snapshot {
-                        snapshots.try_send(message).map_err(other)?;
+                        let metadata = validate_incoming_snapshot(&message).inspect_err(|_| {
+                            Failure::InvalidSnapshot.increment();
+                        })?;
+                        snapshots.try_send((message, metadata)).map_err(other)?;
                     } else {
-                        events.try_send(Event::Raft(message)).map_err(other)?;
+                        control.try_send(Control::Raft(message)).map_err(|error| {
+                            if matches!(error, mpsc::TrySendError::Full(_)) {
+                                Failure::RaftControlFull.increment();
+                            }
+                            other(error)
+                        })?;
                     }
+                    raft_thread.unpark();
                     Ok(Vec::new())
                 },
             )?);
         }
         listeners.push(network::listen(
-            addresses.get(member, Lane::Peer),
+            addresses.get(member, Lane::Peer)?,
             Lane::Peer,
             PEER_RPC_WORKERS,
             network::BULK_TIMEOUT,
-            client::peer_handler(disk.clone(), writer),
+            client::peer_handler(disk.clone(), writer, journal.clone()),
         )?);
         let client = client.clone();
         listeners.push(network::listen_with_slots(
-            addresses.get(member, Lane::Client),
+            addresses.get(member, Lane::Client)?,
             Lane::Client,
             client.slots.clone(),
             CLIENT_TIMEOUT,
@@ -190,10 +249,12 @@ pub(super) fn serve(
         let addresses = &addresses;
         let replica_disk = &disk;
         scope.spawn(move || run_writer(replica_disk, replica_batch, shutdown));
+        scope.spawn(|| gc::punch_journal(&journal, shutdown));
         if automatic_gc {
             let rpc = super::Client {
                 addresses: addresses.clone(),
                 local: Some(client.clone()),
+                journal: Some(journal.clone()),
             };
             let disk = &disk;
             scope.spawn(move || gc::sweep_orphans(disk, rpc, member, shutdown));
@@ -202,6 +263,7 @@ pub(super) fn serve(
             let client = super::Client {
                 addresses: addresses.clone(),
                 local: Some(client),
+                journal: Some(journal.clone()),
             };
             scope.spawn(move || {
                 let _stop = StopOnExit(shutdown);
@@ -212,7 +274,8 @@ pub(super) fn serve(
         for peer in Member::ALL.into_iter().filter(|&peer| peer != member) {
             let sender = |capacity| {
                 let (tx, rx) = mpsc::sync_channel::<Outbound>(capacity);
-                let events = events.clone();
+                let control = control.clone();
+                let raft_thread = raft_thread.clone();
                 scope.spawn(move || {
                     while !shutdown.load(Ordering::Relaxed) {
                         let Ok(message) = rx.recv() else { break };
@@ -225,17 +288,19 @@ pub(super) fn serve(
                         let delivered =
                             network::send_raft(addresses, peer, message.bytes, snapshot, timeout)
                                 .is_ok();
-                        if let Some((term, index)) = message.snapshot
-                            && events
-                                .send(Event::SnapshotDelivery {
+                        if let Some((term, index)) = message.snapshot {
+                            if control
+                                .send(Control::SnapshotDelivery {
                                     to: peer.raft_id(),
                                     term,
                                     index,
                                     delivered,
                                 })
                                 .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                            raft_thread.unpark();
                         }
                     }
                 });
@@ -257,8 +322,11 @@ pub(super) fn serve(
         });
         let result = run_raft(
             node,
-            inbox,
-            snapshot_inbox,
+            Inbox {
+                control: control_inbox,
+                snapshots: snapshot_inbox,
+                clients: client_inbox,
+            },
             &outbound,
             collection.as_mut(),
             workers,
@@ -273,26 +341,82 @@ pub(super) fn serve(
     })
 }
 
+fn serve_journal_only(
+    addresses: Arc<Addresses>,
+    journal: Arc<crate::blobstorage::journal::Replica>,
+    workers: usize,
+    shutdown: &AtomicBool,
+    companion: Option<impl FnOnce(super::Client, &AtomicBool) -> io::Result<()> + Send>,
+) -> io::Result<()> {
+    let member = journal.member();
+    let replica = journal.clone();
+    let _peer = network::listen(
+        addresses.get(member, Lane::Peer)?,
+        Lane::Peer,
+        PEER_RPC_WORKERS,
+        network::BULK_TIMEOUT,
+        network::handler(move |request| match request {
+            PeerRequest::PlacedTabletJournal(group, request) => {
+                PeerResponse::TabletJournal(replica.respond_remote(Some(group), request))
+            }
+            _ => PeerResponse::Unavailable,
+        }),
+    )?;
+    let _client = network::listen(
+        addresses.get(member, Lane::Client)?,
+        Lane::Client,
+        workers,
+        CLIENT_TIMEOUT,
+        network::handler(|request| match request {
+            super::Request::Metrics => Response::Metrics(super::Metrics::snapshot()),
+            _ => Response::InvalidInput,
+        }),
+    )?;
+    thread::scope(|scope| {
+        scope.spawn(|| gc::punch_journal(&journal, shutdown));
+        let _stop = StopOnExit(shutdown);
+        if let Some(serve) = companion {
+            serve(
+                super::Client {
+                    addresses,
+                    local: None,
+                    journal: Some(journal.clone()),
+                },
+                shutdown,
+            )
+        } else {
+            while !shutdown.load(Ordering::Relaxed) {
+                thread::park_timeout(TICK);
+            }
+            Ok(())
+        }
+    })
+}
+
 fn decode_raft(member: Member, bytes: &[u8], snapshot: bool) -> io::Result<Box<Message>> {
     let message = Message::parse_from_bytes(bytes).map_err(other)?;
     let is_snapshot = message.get_msg_type() == MessageType::MsgSnapshot;
     if message.to != member.raft_id()
         || message.from == message.to
-        || Member::from_id(message.from).is_none()
+        || !Member::from_id(message.from).is_some_and(|peer| Member::ALL.contains(&peer))
         || snapshot != is_snapshot
     {
         return Err(invalid_data("invalid Raft route or lane"));
     }
-    if is_snapshot {
-        validate_snapshot_header(message.get_snapshot())?;
-    }
     Ok(Box::new(message))
+}
+
+fn validate_incoming_snapshot(message: &Message) -> io::Result<Metadata> {
+    let snapshot = message.get_snapshot();
+    if snapshot.get_metadata().term > message.term {
+        return Err(invalid_data("Raft snapshot term exceeds sender term"));
+    }
+    decode_snapshot(snapshot)
 }
 
 fn run_raft(
     mut node: Node<()>,
-    inbox: Receiver<Event>,
-    snapshots: Receiver<Box<Message>>,
+    inbox: Inbox,
     outbound: &[Peer],
     mut collection: Option<&mut gc::Scheduler>,
     workers: usize,
@@ -301,6 +425,8 @@ fn run_raft(
     let mut next_tick = Instant::now() + TICK;
     let mut read_id = 0_u64;
     let mut pending: Vec<Pending> = Vec::with_capacity(workers);
+    let mut prefer_client = false;
+    let mut prefer_snapshot = true;
     while !shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_tick {
@@ -356,7 +482,7 @@ fn run_raft(
                         context,
                         index,
                         query,
-                        ..
+                        submitted_at,
                     } => {
                         if let Some(read) = output
                             .reads
@@ -364,6 +490,9 @@ fn run_raft(
                             .find(|read| read.request_ctx == *context)
                         {
                             *index = Some(read.index);
+                            if let Some(started) = submitted_at.take() {
+                                Timer::RaftReadIndex.record(started);
+                            }
                         }
                         index.filter(|&i| node.applied() >= i).map(|_| match query {
                             Query::Key(key) => Answer::Lookup(node.metadata.get(*key)),
@@ -418,7 +547,10 @@ fn run_raft(
         let mut submitted_reads = false;
         pending.retain_mut(|request| {
             let Wait::Read {
-                context, submitted, ..
+                context,
+                index,
+                submitted_at,
+                ..
             } = &mut request.wait
             else {
                 return true;
@@ -428,11 +560,12 @@ fn run_raft(
                 let _ = request.response.send(Err(Response::NotLeader { leader }));
                 return false;
             }
-            if !*submitted && node.raft.raft.commit_to_current_term() {
+            if index.is_none() && submitted_at.is_none() && node.raft.raft.commit_to_current_term()
+            {
                 // raft-rs drops ReadIndex requests before the leader's first
                 // current-term commit. Keep the request pending until then.
+                *submitted_at = Some(Instant::now());
                 node.raft.read_index(context.to_vec());
-                *submitted = true;
                 submitted_reads = true;
             }
             true
@@ -440,38 +573,237 @@ fn run_raft(
         if submitted_reads {
             continue;
         }
-        if let Ok(snapshot) = snapshots.try_recv() {
-            let _ = node.raft.step(*snapshot);
-            continue;
-        }
-        match inbox.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
-            Ok(Event::Raft(message)) => {
-                let _ = node.raft.step(*message);
+        // Alternate when both sides have work. Every step returns through
+        // Ready and ticks before taking another event.
+        let client = if prefer_client {
+            inbox.clients.try_recv().ok()
+        } else {
+            None
+        };
+        if client.is_none() {
+            if prefer_snapshot && let Ok((message, metadata)) = inbox.snapshots.try_recv() {
+                node.step_snapshot(*message, metadata);
+                prefer_snapshot = false;
+                prefer_client = true;
+                continue;
             }
-            Ok(Event::SnapshotDelivery {
-                to,
-                term,
-                index,
-                delivered,
-            }) => {
-                node.report_snapshot(to, term, index, delivered);
-            }
-            Ok(Event::Client(operation, response, enqueued)) => {
-                Timer::RaftQueue.record(enqueued);
-                if let Some(wait) = start(&mut node, &mut read_id, operation, &response)? {
-                    debug_assert!(pending.len() < workers);
-                    pending.push(Pending {
-                        deadline: Instant::now() + OP_TIMEOUT,
-                        response,
-                        wait,
-                    });
+            if let Ok(control) = inbox.control.try_recv() {
+                match control {
+                    Control::Raft(message) => {
+                        let _ = node.raft.step(*message);
+                    }
+                    Control::SnapshotDelivery {
+                        to,
+                        term,
+                        index,
+                        delivered,
+                    } => {
+                        node.report_snapshot(to, term, index, delivered);
+                    }
                 }
+                prefer_snapshot = true;
+                prefer_client = true;
+                continue;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => (),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            if !prefer_snapshot && let Ok((message, metadata)) = inbox.snapshots.try_recv() {
+                node.step_snapshot(*message, metadata);
+                prefer_client = true;
+                continue;
+            }
+        }
+        if let Some(client) = client.or_else(|| inbox.clients.try_recv().ok()) {
+            prefer_client = false;
+            admit_client(client, &mut node, &mut read_id, &mut pending, workers)?;
+        } else {
+            thread::park_timeout(next_tick.saturating_duration_since(Instant::now()));
         }
     }
     Ok(())
+}
+
+fn admit_client(
+    client: ClientEvent,
+    node: &mut Node<()>,
+    read_id: &mut u64,
+    pending: &mut Vec<Pending>,
+    workers: usize,
+) -> io::Result<()> {
+    let ClientEvent {
+        operation,
+        response,
+        enqueued,
+        claimed,
+    } = client;
+    Timer::RaftQueue.record(enqueued);
+    let deadline = enqueued + OP_TIMEOUT;
+    if Instant::now() >= deadline {
+        Failure::RaftQueueExpired.increment();
+        let _ = response.send(Err(Response::Unavailable));
+    } else if pending.len() >= workers && operation.may_wait() {
+        Failure::RaftPendingFull.increment();
+        let _ = response.send(Err(Response::Unavailable));
+    } else if !claimed.swap(true, Ordering::Relaxed) {
+        if let Some(wait) = start(node, read_id, operation, &response)? {
+            pending.push(Pending {
+                deadline,
+                response,
+                wait,
+            });
+        }
+    } else {
+        Failure::RaftQueueExpired.increment();
+    }
+    Ok(())
+}
+
+impl Operation {
+    fn may_wait(&self) -> bool {
+        matches!(
+            self,
+            Self::PreparePut { .. } | Self::Propose(_) | Self::RetireUnpublished(_) | Self::Read(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(
+        operation: Operation,
+        enqueued: Instant,
+        claimed: bool,
+    ) -> (ClientEvent, Receiver<Result<Answer, Response>>) {
+        let (response, replies) = mpsc::sync_channel(1);
+        let client = ClientEvent {
+            operation,
+            response,
+            enqueued,
+            claimed: Arc::new(AtomicBool::new(claimed)),
+        };
+        (client, replies)
+    }
+
+    fn open_node() -> (tempfile::TempDir, Node<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let member = Member::One;
+        drop(Node::open(dir.path(), member, true).unwrap());
+        let (node, _) = Node::open_local(dir.path(), member).unwrap();
+        (dir, node)
+    }
+
+    #[test]
+    fn expired_and_cancelled_proposals_do_not_enter_raft() {
+        let (_dir, mut node) = open_node();
+        node.raft.raft.become_candidate();
+        node.raft.raft.become_leader();
+        let before = node.raft.raft.raft_log.last_index();
+        let mut read_id = 0;
+        let mut pending = Vec::new();
+        for (enqueued, cancelled) in [(Instant::now() - OP_TIMEOUT, false), (Instant::now(), true)]
+        {
+            let (client, rx) = event(
+                Operation::RetireUnpublished(vec![(1 << 62) | 1]),
+                enqueued,
+                cancelled,
+            );
+            admit_client(client, &mut node, &mut read_id, &mut pending, 1).unwrap();
+            if cancelled {
+                assert!(rx.try_recv().is_err());
+            } else {
+                assert!(matches!(rx.try_recv(), Ok(Err(Response::Unavailable))));
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(node.raft.raft.raft_log.last_index(), before);
+    }
+
+    #[test]
+    fn caps_pending_reads_and_still_answers_status() {
+        let (_dir, mut node) = open_node();
+        node.raft.raft.become_candidate();
+        node.raft.raft.become_leader();
+        let mut read_id = 0;
+        let mut pending = Vec::new();
+        let (first, _first_reply) = event(
+            Operation::Read(Query::TabletHead(100)),
+            Instant::now(),
+            false,
+        );
+        let (second, second_reply) = event(
+            Operation::Read(Query::TabletHead(101)),
+            Instant::now(),
+            false,
+        );
+        let (status, status_reply) = event(Operation::Status, Instant::now(), false);
+        for client in [first, second, status] {
+            admit_client(client, &mut node, &mut read_id, &mut pending, 1).unwrap();
+        }
+        assert_eq!(read_id, 1);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            second_reply.try_recv(),
+            Ok(Err(Response::Unavailable))
+        ));
+        assert!(matches!(
+            status_reply.try_recv(),
+            Ok(Ok(Answer::Status {
+                leader: Some(Member::One),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn full_client_queue_still_admits_a_raft_heartbeat() {
+        let (_dir, node) = open_node();
+        let (control, control_inbox) = mpsc::sync_channel(PEER_QUEUE);
+        let (_snapshots, snapshots) = mpsc::sync_channel(1);
+        let (clients, client_inbox) = mpsc::sync_channel(CLIENT_QUEUE);
+        let (status, reply) = event(Operation::Status, Instant::now(), false);
+        assert!(clients.try_send(status).is_ok());
+        for _ in 1..CLIENT_QUEUE {
+            let (client, _) = event(Operation::Status, Instant::now(), false);
+            assert!(clients.try_send(client).is_ok());
+        }
+        let (extra, _) = event(Operation::Status, Instant::now(), false);
+        assert!(matches!(
+            clients.try_send(extra),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        let term = node.raft.raft.term + 1;
+        let mut heartbeat = Message::default();
+        heartbeat.set_msg_type(MessageType::MsgHeartbeat);
+        heartbeat.from = Member::Two.raft_id();
+        heartbeat.to = Member::One.raft_id();
+        heartbeat.term = term;
+        assert!(control.try_send(Control::Raft(Box::new(heartbeat))).is_ok());
+        let shutdown = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let raft = scope.spawn(|| {
+                run_raft(
+                    node,
+                    Inbox {
+                        control: control_inbox,
+                        snapshots,
+                        clients: client_inbox,
+                    },
+                    &[],
+                    None,
+                    1,
+                    &shutdown,
+                )
+            });
+            let answer = reply.recv_timeout(OP_TIMEOUT);
+            shutdown.store(true, Ordering::Relaxed);
+            raft.thread().unpark();
+            raft.join().unwrap().unwrap();
+            answer
+        });
+        assert!(
+            matches!(result, Ok(Ok(Answer::Status { leader: Some(Member::Two), term: observed })) if observed == term)
+        );
+    }
 }
 
 fn start(
@@ -538,7 +870,7 @@ fn start(
                 let context = read_id.to_le_bytes();
                 return Ok(Some(Wait::Read {
                     context,
-                    submitted: false,
+                    submitted_at: None,
                     index: None,
                     query,
                 }));

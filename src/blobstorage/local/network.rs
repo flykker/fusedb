@@ -12,7 +12,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tokio_stream::Stream;
-use tokio_stream::wrappers::TcpListenerStream;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint, Server};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -33,6 +33,8 @@ const CHUNK: usize = 64 * 1024;
 // entry. PublishSst can carry up to 100,000 encoded physical IDs.
 pub(super) const MAX_CONTROL: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(750);
 pub(super) const BULK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CACHED_CHANNELS: usize = 64;
 
@@ -45,7 +47,7 @@ pub(super) enum Lane {
 }
 
 #[derive(Clone)]
-pub(super) struct Addresses([[SocketAddr; 4]; 3]);
+pub(super) struct Addresses([Option<[SocketAddr; 4]>; 4]);
 
 impl Addresses {
     pub(super) fn read(root: &Path) -> io::Result<Self> {
@@ -59,7 +61,7 @@ impl Addresses {
                 path.display()
             ))
         };
-        let mut members = [None; 3];
+        let mut members = [None; 4];
         let mut seen = HashSet::new();
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -95,14 +97,16 @@ impl Addresses {
                 return Err(invalid());
             }
         }
-        match members {
-            [Some(one), Some(two), Some(three)] => Ok(Self([one, two, three])),
-            _ => Err(invalid()),
+        if members[..3].iter().any(Option::is_none) {
+            return Err(invalid());
         }
+        Ok(Self(members))
     }
 
-    pub(super) fn get(&self, member: Member, lane: Lane) -> SocketAddr {
-        self.0[member.raft_id() as usize - 1][lane as usize]
+    pub(super) fn get(&self, member: Member, lane: Lane) -> io::Result<SocketAddr> {
+        self.0[member.raft_id() as usize - 1]
+            .map(|row| row[lane as usize])
+            .ok_or_else(|| invalid_input("member has no configured endpoints"))
     }
 }
 
@@ -124,13 +128,61 @@ fn connection(address: SocketAddr) -> BlobStorageClient<Channel> {
         channels.clear();
     }
     let channel = channels.entry(address).or_insert_with(|| {
+        // A stopped VM can leave an established TCP connection open on the
+        // caller. Bound detection of a dead connection independently of RPC deadlines.
         Endpoint::from_shared(format!("http://{address}"))
             .expect("address is a SocketAddr")
             .connect_timeout(CONNECT_TIMEOUT)
             .tcp_nodelay(true)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
             .connect_lazy()
     });
     BlobStorageClient::new(channel.clone()).max_decoding_message_size(CHUNK + 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_detects_a_blackholed_established_connection() {
+        let port = || TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = port();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        let target = port().local_addr().unwrap();
+        let lane = Lane::Client;
+        let timeout = Duration::from_secs(15);
+        let _service = listen(target, lane, 1, timeout, Ok).unwrap();
+        let (pause, paused) = tokio::sync::oneshot::channel();
+        let (confirm, stopped) = std::sync::mpsc::channel();
+        let forwarding = runtime().unwrap().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(proxy).unwrap();
+            let (mut caller, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+            tokio::select! {
+                result = tokio::io::copy_bidirectional(&mut caller, &mut server) => {
+                    panic!("proxy disconnected: {result:?}");
+                }
+                _ = paused => (),
+            }
+            // Keep the sockets and listener open. There is no TCP FIN/RST.
+            confirm.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop((caller, server, listener));
+        });
+        let addresses = Addresses([Some([proxy_address; 4]); 4]);
+        let ping = || exchange::<_, u8>(&addresses, Member::One, lane, &42_u8, timeout);
+        assert_eq!(ping().unwrap(), 42);
+        pause.send(()).unwrap();
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(ping().is_err());
+        forwarding.abort();
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }
 
 pub(super) fn send_raft(
@@ -142,7 +194,7 @@ pub(super) fn send_raft(
 ) -> io::Result<()> {
     let lane = if snapshot { Lane::Snapshot } else { Lane::Raft };
     call(
-        addresses.get(member, lane),
+        addresses.get(member, lane)?,
         timeout,
         move |mut client| async move {
             if snapshot {
@@ -166,9 +218,19 @@ pub(super) fn exchange<T: Serialize, R: DeserializeOwned>(
     value: &T,
     timeout: Duration,
 ) -> io::Result<R> {
+    start_exchange(addresses, member, lane, value, timeout)?.wait()
+}
+
+pub(super) fn start_exchange<T: Serialize, R: DeserializeOwned>(
+    addresses: &Addresses,
+    member: Member,
+    lane: Lane,
+    value: &T,
+    timeout: Duration,
+) -> io::Result<Exchange<R>> {
     let bytes = serialize(value)?;
-    let response = call(
-        addresses.get(member, lane),
+    start_call(
+        addresses.get(member, lane)?,
         timeout,
         move |mut client| async move {
             let request = with_timeout(frames(bytes), timeout);
@@ -179,8 +241,34 @@ pub(super) fn exchange<T: Serialize, R: DeserializeOwned>(
             };
             assemble(stream.into_inner()).await
         },
-    )?;
-    deserialize(&response)
+    )
+    .map(|reply| Exchange {
+        reply,
+        decode: deserialize::<R>,
+    })
+}
+
+pub(super) struct Exchange<R> {
+    reply: Rpc<Vec<u8>>,
+    decode: fn(&[u8]) -> io::Result<R>,
+}
+
+impl<R> Exchange<R> {
+    pub(super) fn wait(self) -> io::Result<R> {
+        (self.decode)(&self.reply.wait()?)
+    }
+}
+
+struct Rpc<R>(std::sync::mpsc::Receiver<Result<Result<R, Status>, tokio::time::error::Elapsed>>);
+
+impl<R> Rpc<R> {
+    fn wait(self) -> io::Result<R> {
+        self.0
+            .recv()
+            .map_err(io::Error::other)?
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BlobStorage RPC deadline"))?
+            .map_err(io::Error::other)
+    }
 }
 
 fn call<R: Send + 'static, F>(
@@ -191,6 +279,17 @@ fn call<R: Send + 'static, F>(
 where
     F: Future<Output = Result<R, Status>> + Send + 'static,
 {
+    start_call(address, timeout, operation)?.wait()
+}
+
+fn start_call<R: Send + 'static, F>(
+    address: SocketAddr,
+    timeout: Duration,
+    operation: impl FnOnce(BlobStorageClient<Channel>) -> F + Send + 'static,
+) -> io::Result<Rpc<R>>
+where
+    F: Future<Output = Result<R, Status>> + Send + 'static,
+{
     // Allow synchronous API users to call from outside or inside a Tokio task.
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let runtime = runtime()?;
@@ -198,11 +297,7 @@ where
         let result = tokio::time::timeout(timeout, operation(connection(address))).await;
         let _ = send.send(result);
     });
-    receive
-        .recv()
-        .map_err(io::Error::other)?
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "BlobStorage RPC deadline"))?
-        .map_err(io::Error::other)
+    Ok(Rpc(receive))
 }
 
 fn with_timeout<T>(body: T, timeout: Duration) -> Request<T> {
@@ -458,7 +553,9 @@ pub(super) fn listen_with_slots(
     listener.set_nonblocking(true)?;
     let runtime = runtime()?;
     let _context = runtime.enter();
-    let incoming = TcpListenerStream::new(tokio::net::TcpListener::from_std(listener)?);
+    // Server::tcp_nodelay is ignored for a caller-provided incoming stream.
+    let incoming =
+        TcpIncoming::from(tokio::net::TcpListener::from_std(listener)?).with_nodelay(Some(true));
     let service = Service {
         lane,
         slots,
@@ -470,7 +567,6 @@ pub(super) fn listen_with_slots(
     Ok(Listener(runtime.spawn(async move {
         Server::builder()
             .timeout(timeout)
-            .tcp_nodelay(true)
             .add_service(BlobStorageServer::new(service).max_decoding_message_size(
                 if lane == Lane::Raft {
                     MAX_CONTROL + 16

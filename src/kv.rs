@@ -10,6 +10,7 @@ use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE};
 
 pub mod grpc;
 mod history;
+pub(crate) mod journal;
 mod lease;
 pub mod local;
 
@@ -180,6 +181,17 @@ enum Journal {
         now_ms: u64,
         command: LeaseCommand,
     },
+    PrepareSstTxn {
+        attempt: u64,
+        request_id: u64,
+        txn: Txn,
+        result: TxnResult,
+    },
+    FinishSstTxn {
+        attempt: u64,
+        commit: bool,
+    },
+    AdvanceSstCheckpoint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,7 +213,15 @@ struct State {
     base: BaseState<Payload>,
     history: Option<history::History<Payload>>,
     leases: lease::Leases,
-    journal_values: bool,
+    values: ValueStorage,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ValueStorage {
+    #[default]
+    Inline,
+    RaftJournal,
+    QuorumJournal,
 }
 
 // Field order is part of Snapshot::V1's encoding.
@@ -262,15 +282,31 @@ struct Value<P = Vec<u8>> {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Payload {
     Inline(Vec<u8>),
-    Journal { sequence: u64, slot: u8, len: u32 },
-    Block { id: u64, offset: u32, len: u32 },
+    Journal {
+        sequence: u64,
+        slot: u8,
+        len: u32,
+    },
+    Block {
+        id: u64,
+        offset: u32,
+        len: u32,
+    },
+    DirectJournal {
+        sequence: u64,
+        slot: u8,
+        len: u32,
+        sha256: [u8; 32],
+    },
 }
 
 impl Payload {
     fn len(&self) -> usize {
         match self {
             Self::Inline(bytes) => bytes.len(),
-            Self::Journal { len, .. } | Self::Block { len, .. } => *len as usize,
+            Self::Journal { len, .. }
+            | Self::Block { len, .. }
+            | Self::DirectJournal { len, .. } => *len as usize,
         }
     }
 
@@ -393,7 +429,7 @@ impl State {
     }
 
     fn checkpoint(&self, tablet: u64) -> Result<Vec<u8>, Error> {
-        debug_assert!(!self.journal_values);
+        debug_assert!(matches!(self.values, ValueStorage::Inline));
         let base = self.base.clone().map(Payload::into_inline);
         let history = self.history.clone().map(|h| h.map(Payload::into_inline));
         let snapshot = match &history {
@@ -436,7 +472,7 @@ impl State {
             base: base.map(Payload::Inline),
             history: history.map(|history| history.map(Payload::Inline)),
             leases,
-            journal_values: false,
+            values: ValueStorage::Inline,
         };
         state.validate_checkpoint()?;
         state.last_key = key;
@@ -573,14 +609,21 @@ impl State {
                 Mutation::Put { key, value } => (
                     key,
                     Some(Value {
-                        bytes: if self.journal_values && !value.is_empty() {
-                            Payload::Journal {
+                        bytes: match self.values {
+                            ValueStorage::QuorumJournal if value.len() > journal::INLINE_BYTES => {
+                                Payload::DirectJournal {
+                                    sequence,
+                                    slot: slot as u8,
+                                    len: value.len() as u32,
+                                    sha256: Content::of(&value).sha256,
+                                }
+                            }
+                            ValueStorage::RaftJournal if !value.is_empty() => Payload::Journal {
                                 sequence,
                                 slot: slot as u8,
                                 len: value.len() as u32,
-                            }
-                        } else {
-                            Payload::Inline(value)
+                            },
+                            _ => Payload::Inline(value),
                         },
                         mod_revision: revision,
                     }),
@@ -633,6 +676,11 @@ impl State {
                 command,
             } => {
                 return self.replay_lease(key, request_id, now_ms, command);
+            }
+            Journal::PrepareSstTxn { .. }
+            | Journal::FinishSstTxn { .. }
+            | Journal::AdvanceSstCheckpoint => {
+                return Err(Error::CorruptJournal);
             }
         };
         if self.requests.contains_key(&request_id) || self.leases.requests.contains_key(&request_id)

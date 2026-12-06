@@ -7,12 +7,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, oneshot, watch};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request as RpcRequest, Response, Status};
 
+use crate::blobstorage::Member;
 use crate::blobstorage::local as storage;
 use crate::blobstorage::local::metrics::Timer;
+use crate::kv::journal::Owner as JournalOwner;
 use crate::kv::local::{
     LEASE_POLL_INTERVAL, MAINTENANCE_INTERVAL, OVERSIZED_RETRY_INTERVAL, PreparedCheckpoint,
     RETRY_INTERVAL, ResponseBody, Routes, Tablet,
@@ -21,7 +24,7 @@ use crate::kv::{
     Error, Event, LeaseCommand, Mutation, Reply, Request, Txn, valid_key, validate_range,
 };
 
-use super::{MAX_MESSAGE, Options, TIMEOUT, status, wire};
+use super::{JournalRepair, MAX_MESSAGE, Options, TIMEOUT, status, wire};
 use wire::key_value_server::{KeyValue, KeyValueServer};
 
 const MAX_IN_FLIGHT: usize = 64;
@@ -34,6 +37,9 @@ pub(crate) struct Bound {
     listener: TcpListener,
     routes: Routes,
     snapshot_entries: u64,
+    cache_blocks: usize,
+    quorum_journal: bool,
+    standby_tablets: Vec<u64>,
 }
 
 impl Bound {
@@ -43,7 +49,26 @@ impl Bound {
                 "KV gRPC requires a concrete unicast address",
             ));
         }
+        if options.quorum_journal && options.cache_blocks != 0 {
+            return Err(crate::invalid_input(
+                "the quorum journal requires zero KV cache blocks",
+            ));
+        }
         let routes = Routes::new(options.first_tablet, options.splits)?;
+        if options
+            .standby_tablets
+            .iter()
+            .enumerate()
+            .any(|(index, tablet)| {
+                !options.quorum_journal
+                    || !routes.tablets().any(|id| id == *tablet)
+                    || options.standby_tablets[..index].contains(tablet)
+            })
+        {
+            return Err(crate::invalid_input(
+                "standby tablets require distinct direct journal routes",
+            ));
+        }
         if routes
             .tablets()
             .any(|id| !(1..crate::datashard::CATALOG).contains(&id))
@@ -56,6 +81,9 @@ impl Bound {
             listener,
             routes,
             snapshot_entries: options.snapshot_entries,
+            cache_blocks: options.cache_blocks,
+            quorum_journal: options.quorum_journal,
+            standby_tablets: options.standby_tablets,
         })
     }
 
@@ -65,16 +93,63 @@ impl Bound {
             let result = (|| {
                 let (started, readiness) = mpsc::channel();
                 let mut workers = Vec::new();
+                if self.quorum_journal
+                    && self
+                        .routes
+                        .tablets()
+                        .any(|tablet| storage.journal_members(tablet).is_none())
+                {
+                    return Err(crate::invalid_input(
+                        "KV routes require a local journal replica",
+                    ));
+                }
                 for tablet in self.routes.tablets() {
                     let (send, receive) = mpsc::sync_channel(TABLET_QUEUE);
                     let started = started.clone();
                     let storage = storage.clone();
                     let stop_startup = &stop_startup;
                     let snapshot_entries = self.snapshot_entries;
+                    let cache_blocks = self.cache_blocks;
+                    let quorum_journal = self.quorum_journal;
+                    let standby = self.standby_tablets.contains(&tablet);
                     thread::Builder::new()
                         .name(format!("kv-{tablet}"))
                         .spawn_scoped(owners, move || {
-                            match open_tablet(storage, tablet, shutdown, stop_startup) {
+                            if quorum_journal {
+                                if standby {
+                                    if started.send(Ok(())).is_ok() {
+                                        run_standby(
+                                            storage,
+                                            tablet,
+                                            receive,
+                                            snapshot_entries,
+                                            shutdown,
+                                            stop_startup,
+                                        );
+                                    }
+                                    return;
+                                }
+                                match open_journal(storage, tablet, shutdown, stop_startup) {
+                                    Ok(owner) => {
+                                        if started.send(Ok(())).is_ok() {
+                                            drop(started);
+                                            run_journal(
+                                                owner,
+                                                receive,
+                                                None,
+                                                snapshot_entries,
+                                                shutdown,
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = started.send(Err(error));
+                                    }
+                                }
+                                return;
+                            }
+                            match open_tablet(storage, tablet, cache_blocks, shutdown, stop_startup)
+                            {
                                 Ok(owner) => {
                                     if started.send(Ok(())).is_ok() {
                                         drop(started);
@@ -95,7 +170,13 @@ impl Bound {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(serve_grpc(self.listener, self.routes, workers, shutdown))
+                runtime.block_on(serve_grpc(
+                    self.listener,
+                    self.routes,
+                    workers,
+                    self.quorum_journal,
+                    shutdown,
+                ))
             })();
             stop_startup.store(true, Ordering::Relaxed);
             match result {
@@ -114,12 +195,13 @@ impl Bound {
 fn open_tablet(
     storage: storage::Client,
     tablet: u64,
+    cache_blocks: usize,
     shutdown: &AtomicBool,
     stop: &AtomicBool,
 ) -> io::Result<Tablet> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-        match Tablet::open_kv(storage.clone(), tablet) {
+        match Tablet::open_kv(storage.clone(), tablet, cache_blocks) {
             Ok(owner) => return Ok(owner),
             Err(Error::Unavailable | Error::OutcomeUnknown) if Instant::now() < deadline => {
                 thread::sleep(MAINTENANCE_INTERVAL);
@@ -137,10 +219,131 @@ fn open_tablet(
     ))
 }
 
-struct Work {
+enum Work {
+    Kv(KvWork),
+    Repair {
+        target: Member,
+        after: Option<u64>,
+        audit: bool,
+        reply: oneshot::Sender<Result<JournalRepair, Error>>,
+    },
+}
+
+struct KvWork {
     request: Request,
     reply: oneshot::Sender<ResponseBody>,
     queued_at: Instant,
+}
+
+fn open_journal(
+    storage: storage::Client,
+    tablet: u64,
+    shutdown: &AtomicBool,
+    stop: &AtomicBool,
+) -> io::Result<JournalOwner> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut observed = 0;
+    while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        match JournalOwner::open(storage.clone(), tablet, observed) {
+            Ok(owner) => return Ok(owner),
+            Err(Error::StaleEpoch { current }) if Instant::now() < deadline => {
+                observed = observed.max(current);
+            }
+            Err(Error::Unavailable | Error::OutcomeUnknown) if Instant::now() < deadline => {
+                thread::sleep(MAINTENANCE_INTERVAL);
+            }
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "opening quorum journal for tablet {tablet}: {error:?}"
+                )));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "KV startup stopped",
+    ))
+}
+
+fn run_standby(
+    storage: storage::Client,
+    tablet: u64,
+    receive: mpsc::Receiver<Work>,
+    snapshot_entries: u64,
+    shutdown: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    while !shutdown.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        match receive.recv_timeout(POLL_INTERVAL) {
+            Ok(Work::Kv(work)) if !work.reply.is_closed() => {
+                match open_journal(storage.clone(), tablet, shutdown, stop) {
+                    Ok(owner) => {
+                        run_journal(
+                            owner,
+                            receive,
+                            Some(Work::Kv(work)),
+                            snapshot_entries,
+                            shutdown,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        let _ = work.reply.send(Err(Error::Unavailable));
+                    }
+                }
+            }
+            Ok(Work::Repair { reply, .. }) => {
+                let _ = reply.send(Err(Error::Unavailable));
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn run_journal(
+    mut owner: JournalOwner,
+    receive: mpsc::Receiver<Work>,
+    mut first: Option<Work>,
+    snapshot_entries: u64,
+    shutdown: &AtomicBool,
+) {
+    let mut next_expiration = Instant::now();
+    let mut next_maintenance = Instant::now();
+    while !shutdown.load(Ordering::Relaxed) {
+        let wait = next_expiration.saturating_duration_since(Instant::now());
+        match first.take().map_or_else(|| receive.recv_timeout(wait), Ok) {
+            Ok(Work::Kv(work)) if !work.reply.is_closed() && !shutdown.load(Ordering::Relaxed) => {
+                Timer::KvShardQueue.record(work.queued_at);
+                let _ = work.reply.send(owner.handle(work.request));
+            }
+            Ok(Work::Repair {
+                target,
+                after,
+                audit,
+                reply,
+            }) if !reply.is_closed() && !shutdown.load(Ordering::Relaxed) => {
+                let _ = reply.send(owner.repair_page(target, after, audit));
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => (),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if Instant::now() >= next_expiration && !shutdown.load(Ordering::Relaxed) {
+            owner.tick();
+            next_expiration = Instant::now() + LEASE_POLL_INTERVAL;
+        }
+        if snapshot_entries != 0
+            && Instant::now() >= next_maintenance
+            && !shutdown.load(Ordering::Relaxed)
+        {
+            let result = owner.maintain(snapshot_entries);
+            if let Err(error @ crate::kv::Error::CorruptJournal) = result {
+                eprintln!("KV journal maintenance: {error:?}");
+            }
+            next_maintenance = Instant::now() + MAINTENANCE_INTERVAL;
+        }
+    }
 }
 
 fn run_tablet(
@@ -185,7 +388,7 @@ fn run_tablet_loop<'scope, 'env>(
             POLL_INTERVAL
         };
         match receive.recv_timeout(wait) {
-            Ok(work) if !work.reply.is_closed() && !shutdown.load(Ordering::Relaxed) => {
+            Ok(Work::Kv(work)) if !work.reply.is_closed() && !shutdown.load(Ordering::Relaxed) => {
                 Timer::KvShardQueue.record(work.queued_at);
                 let _ = work.reply.send(owner.handle(work.request));
             }
@@ -258,11 +461,13 @@ async fn serve_grpc(
     listener: TcpListener,
     routes: Routes,
     workers: Vec<mpsc::SyncSender<Work>>,
+    quorum_journal: bool,
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
-    let incoming = TcpListenerStream::new(tokio::net::TcpListener::from_std(listener)?);
+    let incoming =
+        TcpIncoming::from(tokio::net::TcpListener::from_std(listener)?).with_nodelay(Some(true));
     let (stop, stopped) = watch::channel(false);
-    let service = KeyValueServer::new(Service::new(routes, workers, stopped))
+    let service = KeyValueServer::new(Service::new(routes, workers, stopped, quorum_journal))
         .max_decoding_message_size(MAX_MESSAGE)
         .max_encoding_message_size(MAX_MESSAGE);
     Server::builder()
@@ -284,6 +489,7 @@ struct Service {
     tablet_calls: Arc<TabletCalls>,
     watches: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
+    quorum_journal: bool,
 }
 
 struct TabletCalls {
@@ -297,6 +503,7 @@ impl Service {
         routes: Routes,
         workers: Vec<mpsc::SyncSender<Work>>,
         stopped: watch::Receiver<bool>,
+        quorum_journal: bool,
     ) -> Self {
         Self {
             tablet_calls: Arc::new(TabletCalls {
@@ -306,6 +513,7 @@ impl Service {
             }),
             watches: Arc::new(Semaphore::new(MAX_WATCHES)),
             stopped,
+            quorum_journal,
         }
     }
 
@@ -339,17 +547,24 @@ impl TabletCalls {
             _ => Error::Unavailable,
         };
         let (reply, receive) = oneshot::channel();
-        self.workers[index]
-            .try_send(Work {
+        self.enqueue(
+            index,
+            Work::Kv(KvWork {
                 request,
                 reply,
                 queued_at: Instant::now(),
-            })
+            }),
+        )?;
+        receive.await.map_err(|_| lost)?
+    }
+
+    fn enqueue(&self, index: usize, work: Work) -> Result<(), Error> {
+        self.workers[index]
+            .try_send(work)
             .map_err(|error| match error {
                 mpsc::TrySendError::Full(_) => Error::Overloaded,
                 mpsc::TrySendError::Disconnected(_) => Error::Unavailable,
-            })?;
-        receive.await.map_err(|_| lost)?
+            })
     }
 }
 
@@ -388,6 +603,51 @@ fn validate(request: &Request) -> Result<(), Error> {
 #[tonic::async_trait]
 impl KeyValue for Service {
     type WatchStream = ReceiverStream<Result<wire::WatchReply, Status>>;
+
+    async fn repair_journal(
+        &self,
+        request: RpcRequest<wire::RepairJournalRequest>,
+    ) -> Result<Response<wire::RepairJournalReply>, Status> {
+        if !self.quorum_journal {
+            return Err(Status::unimplemented("not a direct journal endpoint"));
+        }
+        let request = request.into_inner();
+        let target =
+            Member::from_id(request.target_member).ok_or_else(|| status(Error::InvalidInput))?;
+        let calls = &self.tablet_calls;
+        let index = calls
+            .routes
+            .tablets()
+            .position(|id| id == request.tablet)
+            .ok_or_else(|| status(Error::InvalidInput))?;
+        let _slot = calls
+            .slots
+            .try_acquire()
+            .map_err(|_| status(Error::Overloaded))?;
+        let (reply, receive) = oneshot::channel();
+        calls
+            .enqueue(
+                index,
+                Work::Repair {
+                    target,
+                    after: request.after_step,
+                    audit: request.audit_only,
+                    reply,
+                },
+            )
+            .map_err(status)?;
+        let result = receive
+            .await
+            .map_err(|_| status(Error::Unavailable))?
+            .map_err(status)?;
+        Ok(Response::new(wire::RepairJournalReply {
+            head: result.head,
+            checkpoint: result.checkpoint,
+            missing: result.missing,
+            copied: result.copied,
+            next_step: result.next,
+        }))
+    }
 
     async fn get(
         &self,
@@ -684,11 +944,11 @@ mod tests {
         let (left, left_work) = mpsc::sync_channel(1);
         let (right, right_work) = mpsc::sync_channel(1);
         let (reply, _receive) = oneshot::channel();
-        left.try_send(Work {
+        left.try_send(Work::Kv(KvWork {
             request: Request::Get { key: b"a".to_vec() },
             reply,
             queued_at: Instant::now(),
-        })
+        }))
         .unwrap();
         let (_stop, stopped) = watch::channel(false);
         let service = Service::new(
@@ -702,6 +962,7 @@ mod tests {
             .unwrap(),
             vec![left, right],
             stopped,
+            false,
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -721,7 +982,10 @@ mod tests {
 
         thread::scope(|scope| {
             scope.spawn(move || {
-                let work = right_work.recv_timeout(Duration::from_secs(1)).unwrap();
+                let Work::Kv(work) = right_work.recv_timeout(Duration::from_secs(1)).unwrap()
+                else {
+                    panic!("expected KV request")
+                };
                 assert!(matches!(&work.request, Request::Get { key } if key == b"z"));
                 work.reply
                     .send(Ok(Reply::Get {
@@ -741,8 +1005,11 @@ mod tests {
             );
         });
         assert!(matches!(
-            left_work.try_recv().unwrap().request,
-            Request::Get { .. }
+            left_work.try_recv().unwrap(),
+            Work::Kv(KvWork {
+                request: Request::Get { .. },
+                ..
+            })
         ));
         assert!(matches!(
             left_work.try_recv(),

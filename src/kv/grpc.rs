@@ -14,6 +14,15 @@ use super::{Compare, Entry, Error, Event, LeaseResult, Mutation, Txn, TxnResult,
 
 pub(crate) use server::Bound;
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct JournalRepair {
+    pub head: u64,
+    pub checkpoint: u64,
+    pub missing: u32,
+    pub copied: u32,
+    pub next: Option<u64>,
+}
+
 pub mod wire {
     tonic::include_proto!("fusedb.kv.v1");
 }
@@ -30,6 +39,13 @@ pub struct Options {
     pub first_tablet: u64,
     pub splits: Vec<super::local::Split>,
     pub snapshot_entries: u64,
+    /// Maximum number of immutable 1 MiB SST blocks cached per tablet.
+    pub cache_blocks: usize,
+    /// Run the direct quorum journal prototype for this tablet set.
+    pub quorum_journal: bool,
+    /// Begin journal ownership for these routes on first use. The caller
+    /// must direct traffic here only when deliberately transferring ownership.
+    pub standby_tablets: Vec<u64>,
 }
 
 impl Options {
@@ -39,6 +55,9 @@ impl Options {
             first_tablet,
             splits: Vec::new(),
             snapshot_entries: super::local::DEFAULT_SNAPSHOT_ENTRIES,
+            cache_blocks: 0,
+            quorum_journal: false,
+            standby_tablets: Vec::new(),
         }
     }
 }
@@ -187,6 +206,33 @@ impl Watch {
 pub struct Client(wire::key_value_client::KeyValueClient<Channel>);
 
 impl Client {
+    pub async fn repair_journal(
+        &self,
+        tablet: u64,
+        target: u64,
+        after: Option<u64>,
+        audit_only: bool,
+    ) -> Result<JournalRepair, CallError> {
+        let reply = self
+            .0
+            .clone()
+            .repair_journal(timed(wire::RepairJournalRequest {
+                tablet,
+                target_member: target,
+                after_step: after,
+                audit_only,
+            }))
+            .await?
+            .into_inner();
+        Ok(JournalRepair {
+            head: reply.head,
+            checkpoint: reply.checkpoint,
+            missing: reply.missing,
+            copied: reply.copied,
+            next: reply.next_step,
+        })
+    }
+
     pub async fn connect(address: SocketAddr) -> Result<Self, tonic::transport::Error> {
         Ok(Self::with_channel(
             Self::endpoint(address)?.connect().await?,

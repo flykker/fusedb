@@ -425,6 +425,7 @@ fn member_id(member: Member) -> u64 {
         Member::One => 1,
         Member::Two => 2,
         Member::Three => 3,
+        Member::Four => 4,
     }
 }
 

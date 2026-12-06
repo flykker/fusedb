@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, mpsc};
@@ -6,14 +7,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{
-    BlobRequest, Error, Journal, Reply, Request, Response, ResponseBody, State, Storage, Txn,
-};
-use crate::blobstorage::{BlobKey, Content, MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
+use super::{Error, Journal, Reply, Request, ResponseBody, Txn, sst_journal};
+use crate::blobstorage::{Content, MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
 use crate::datashard::{Maintenance, ReadPath};
 use crate::kv::{
     Entry, MAX_KEY, MAX_OPS, MAX_RANGE, MAX_VALUE, Mutation, TxnResult, Value, evaluate, valid_key,
 };
+use sst_journal::Reader;
 
 const BLOCK_BYTES: usize = 512 * 1024;
 const ROWS_PER_BLOCK: usize = 512;
@@ -37,8 +37,8 @@ pub(crate) struct BlockCache {
     limit: usize,
     bytes: usize,
     clock: u64,
-    entries: BTreeMap<u64, CachedBlock>,
-    lru: BTreeMap<u64, u64>,
+    entries: BTreeMap<(u64, u64), CachedBlock>,
+    lru: BTreeMap<u64, (u64, u64)>,
 }
 
 struct CachedBlock {
@@ -62,9 +62,7 @@ impl BlockCache {
         self.bytes
     }
 
-    // Block keys contain the group-wide Raft index, so they cannot alias
-    // between tablets or be reused on a later manifest.
-    fn get(&mut self, id: u64) -> Option<Arc<Vec<RowRecord>>> {
+    fn get(&mut self, id: (u64, u64)) -> Option<Arc<Vec<RowRecord>>> {
         let entry = self.entries.get_mut(&id)?;
         self.lru.remove(&entry.last_use);
         self.clock += 1;
@@ -73,7 +71,7 @@ impl BlockCache {
         Some(Arc::clone(&entry.rows))
     }
 
-    fn insert(&mut self, id: u64, rows: &Arc<Vec<RowRecord>>) {
+    fn insert(&mut self, id: (u64, u64), rows: &Arc<Vec<RowRecord>>) {
         let bytes = 256
             + rows.capacity() * std::mem::size_of::<RowRecord>()
             + rows
@@ -150,13 +148,6 @@ enum RequestBlock {
     V1(Vec<(u64, RequestRecord)>),
 }
 
-struct Recovery {
-    epoch: u64,
-    head: u64,
-    legacy: Option<u64>,
-    checkpoint: Option<SstCheckpoint>,
-}
-
 #[derive(Default)]
 struct Mem {
     rows: Rows,
@@ -187,15 +178,13 @@ enum Work {
 
 struct Prepared {
     checkpoint: SstCheckpoint,
-    base: Option<u64>,
     index: Index,
-    blocks: Vec<u64>,
+    pins: BTreeMap<u64, Content>,
 }
 
 pub(crate) struct SstTablet {
-    storage: Storage,
+    journal: sst_journal::Journal,
     tablet: u64,
-    epoch: u64,
     last_key: u64,
     revision: u64,
     checkpoint: Option<SstCheckpoint>,
@@ -206,6 +195,21 @@ pub(crate) struct SstTablet {
     cache: Arc<Mutex<BlockCache>>,
     options: SstOptions,
     inherited: Option<Inherited>,
+    prepared: Option<PreparedTxn>,
+}
+
+struct PreparedTxn {
+    attempt: u64,
+    request_id: u64,
+    fingerprint: Content,
+    txn: Txn,
+    result: TxnResult,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct PreparedResult {
+    pub(crate) fingerprint: Content,
+    pub(crate) result: TxnResult,
 }
 
 impl SstTablet {
@@ -215,12 +219,10 @@ impl SstTablet {
         cache: Arc<Mutex<BlockCache>>,
         options: SstOptions,
     ) -> Result<Self, Error> {
-        let storage = Storage::new(client);
-        let epoch = storage.claim(tablet, recover(&storage, tablet)?.epoch)?;
+        let (journal, members, head) = sst_journal::Journal::open(client, tablet)?;
         let mut owner = Self {
-            storage,
+            journal,
             tablet,
-            epoch,
             last_key: 0,
             revision: 0,
             checkpoint: None,
@@ -231,69 +233,126 @@ impl SstTablet {
             cache,
             options,
             inherited: None,
+            prepared: None,
         };
-        owner.sync()?;
+        owner.recover(members, head)?;
         Ok(owner)
     }
 
-    fn sync(&mut self) -> Result<(), Error> {
-        let recovery = recover(&self.storage, self.tablet)?;
-        if recovery.epoch != self.epoch {
-            return Err(Error::StaleEpoch {
-                current: recovery.epoch,
-            });
+    pub(crate) fn retire(
+        client: crate::blobstorage::local::Client,
+        tablet: u64,
+    ) -> Result<(), Error> {
+        sst_journal::Journal::retire(client, tablet)
+    }
+
+    fn recover(
+        &mut self,
+        members: [crate::blobstorage::Member; 2],
+        head: u64,
+    ) -> Result<(), Error> {
+        if let Some(checkpoint) = self.journal.checkpoint()? {
+            self.restore(checkpoint)?;
+            if !self
+                .journal
+                .validate_pins(self.index.blocks(), checkpoint.manifest)
+            {
+                return Err(Error::CorruptJournal);
+            }
+            self.journal.confirm_checkpoint()?;
         }
-        if self.last_key > recovery.head {
+        while self.last_key < head {
+            let first = self.last_key + 1;
+            let page = self.journal.page(members, first, head)?;
+            for (step, entry) in (first..).zip(page) {
+                let record = decode(&entry.bytes)?;
+                if step == head {
+                    self.journal.append(step, entry.bytes)?;
+                    self.journal.appended();
+                }
+                self.replay(step, record)?;
+            }
+        }
+        self.journal.barrier()
+    }
+
+    fn sync(&mut self) -> Result<(), Error> {
+        if let Some((step, bytes)) = self.journal.finish_pending()? {
+            let record = decode(bytes)?;
+            self.replay(step, record)?;
+            self.journal.appended();
+        }
+        self.journal.barrier()
+    }
+
+    fn replay(&mut self, sequence: u64, journal: Journal) -> Result<(), Error> {
+        if self.last_key.checked_add(1) != Some(sequence) {
             return Err(Error::CorruptJournal);
         }
-        if let Some(checkpoint) = recovery.checkpoint.filter(|c| Some(*c) != self.checkpoint) {
-            if self.flush.as_ref().is_some_and(|flush| matches!(&flush.work, Work::Ready(prepared) if prepared.checkpoint == checkpoint)) {
-                self.install()?;
-            } else if self.last_key == 0 {
-                self.restore(checkpoint)?;
-            } else {
-                return Err(Error::CorruptJournal);
+        match journal {
+            Journal::AdvanceSstCheckpoint if self.prepared.is_none() => {
+                self.last_key = sequence;
             }
-        }
-        if let Some(key) = recovery.legacy.filter(|&key| key > self.last_key) {
-            let state = State::restore(self.tablet, key, &fetch(&self.storage, self.tablet, key)?)?;
-            if state.history.is_some() {
-                return Err(Error::CorruptJournal);
-            }
-            self.last_key = key;
-            self.revision = state.revision;
-            self.requests = state.base.requests;
-            self.active.requests = self.requests.clone();
-            for (key, value) in state.base.keys {
-                self.active
-                    .set(key, Some(value.map(super::super::Payload::into_inline)));
-            }
-        }
-        while self.last_key < recovery.head {
-            let sequence = self.last_key + 1;
-            let Journal::V1 {
+            Journal::V1 {
                 request_id,
                 txn,
                 result,
-            } = decode(&fetch(&self.storage, self.tablet, sequence)?)?
-            else {
-                return Err(Error::CorruptJournal);
-            };
-            if self.requests.contains_key(&request_id) || txn.validate().is_err() {
-                return Err(Error::CorruptJournal);
+            } if self.prepared.is_none() => {
+                let fingerprint = self.verify(request_id, &txn, result)?;
+                self.apply(sequence, request_id, fingerprint, txn, result);
             }
-            if self.evaluate(&txn)? != result {
-                return Err(Error::CorruptJournal);
+            Journal::PrepareSstTxn {
+                attempt,
+                request_id,
+                txn,
+                result,
+            } if self.prepared.is_none() && attempt != 0 && request_id != 0 => {
+                let fingerprint = self.verify(request_id, &txn, result)?;
+                self.prepared = Some(PreparedTxn {
+                    attempt,
+                    request_id,
+                    fingerprint,
+                    txn,
+                    result,
+                });
+                self.last_key = sequence;
             }
-            let fingerprint = txn.fingerprint()?;
-            self.apply(sequence, request_id, fingerprint, txn, result);
+            Journal::FinishSstTxn { attempt, commit } => {
+                let prepared = self.prepared.as_ref().ok_or(Error::CorruptJournal)?;
+                if prepared.attempt != attempt || commit && !prepared.result.succeeded {
+                    return Err(Error::CorruptJournal);
+                }
+                let prepared = self.prepared.take().unwrap();
+                if commit {
+                    self.apply(
+                        sequence,
+                        prepared.request_id,
+                        prepared.fingerprint,
+                        prepared.txn,
+                        prepared.result,
+                    );
+                } else {
+                    self.last_key = sequence;
+                }
+            }
+            _ => return Err(Error::CorruptJournal),
         }
         Ok(())
     }
 
+    fn verify(&self, request_id: u64, txn: &Txn, result: TxnResult) -> Result<Content, Error> {
+        if self.requests.contains_key(&request_id)
+            || txn.validate().is_err()
+            || self.evaluate(txn)? != result
+        {
+            return Err(Error::CorruptJournal);
+        }
+        txn.fingerprint()
+    }
+
     fn restore(&mut self, checkpoint: SstCheckpoint) -> Result<(), Error> {
         let (tablet, through, revision, index, inherited) =
-            match decode(&fetch(&self.storage, self.tablet, checkpoint.manifest)?)? {
+            match decode(&self.journal.reader().fetch(checkpoint.manifest)?)? {
                 Manifest::V1 {
                     tablet,
                     through,
@@ -319,7 +378,7 @@ impl SstTablet {
         index.validate(checkpoint.manifest)?;
         let mut requests = Requests::new();
         for &id in &index.requests {
-            let RequestBlock::V1(records) = decode(&fetch(&self.storage, self.tablet, id)?)?;
+            let RequestBlock::V1(records) = decode(&self.journal.reader().fetch(id)?)?;
             if records.is_empty() || records.len() > REQUESTS_PER_BLOCK {
                 return Err(Error::CorruptJournal);
             }
@@ -346,8 +405,24 @@ impl SstTablet {
         Ok(())
     }
 
-    pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
+    pub(crate) fn open_schema(&mut self, key: &[u8]) -> Result<(u64, Option<Entry>), Error> {
         self.sync()?;
+        Ok((
+            self.revision,
+            self.lookup(key, |value| value.map(|v| v.entry(key)))?.0,
+        ))
+    }
+
+    fn sync_serving(&mut self) -> Result<(), Error> {
+        self.sync()?;
+        if self.prepared.is_some() {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
+        self.sync_serving()?;
         match request {
             Request::Get { key } if valid_key(&key) => Ok(Reply::Get {
                 revision: self.revision,
@@ -378,12 +453,12 @@ impl SstTablet {
     }
 
     pub(crate) fn profiled_get(&mut self, key: &[u8]) -> Result<(Option<Entry>, ReadPath), Error> {
-        self.sync()?;
+        self.sync_serving()?;
         self.lookup(key, |value| value.map(|v| v.entry(key)))
     }
 
     pub(crate) fn retry(&mut self, id: u64, txn: &Txn) -> Result<Option<TxnResult>, Error> {
-        self.sync()?;
+        self.sync_serving()?;
         let fingerprint = txn.fingerprint()?;
         Ok(self
             .requests
@@ -391,36 +466,75 @@ impl SstTablet {
             .and_then(|&(previous, result)| (previous == fingerprint).then_some(result)))
     }
 
-    pub(crate) fn prepare_append(
+    pub(crate) fn prepare_txn(
         &mut self,
+        attempt: u64,
         request_id: u64,
         txn: Txn,
-    ) -> Result<(crate::blobstorage::JournalAppend, TxnResult), Error> {
-        self.sync()?;
+    ) -> Result<PreparedResult, Error> {
+        self.sync_serving()?;
         txn.validate()?;
         if self.requests.contains_key(&request_id) {
             return Err(Error::RequestConflict);
         }
         let result = self.evaluate(&txn)?;
         self.check_write_watermark(&txn, result)?;
-        let sequence = self.next_sequence()?;
-        let journal = Journal::V1 {
+        // Reserve enough sequence space to also record the decision.
+        if self.next_sequence()? >= crate::blobstorage::journal::RETIRED_SST - 1 {
+            return Err(Error::Exhausted);
+        }
+        let fingerprint = txn.fingerprint()?;
+        self.append_coordination(Journal::PrepareSstTxn {
+            attempt,
             request_id,
             txn,
             result,
-        };
-        let bytes = postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?;
-        Ok((
-            crate::blobstorage::JournalAppend {
-                key: BlobKey {
-                    tablet: self.tablet,
-                    key: sequence,
-                },
-                epoch: self.epoch,
-                bytes,
-            },
+        })?;
+        Ok(PreparedResult {
+            fingerprint,
             result,
-        ))
+        })
+    }
+
+    pub(crate) fn finish_txn(
+        &mut self,
+        attempt: u64,
+        request_id: u64,
+        decision: Option<PreparedResult>,
+    ) -> Result<(), Error> {
+        self.sync()?;
+        if let Some(expected) = decision {
+            if self.prepared.is_none()
+                && self.requests.get(&request_id) == Some(&(expected.fingerprint, expected.result))
+            {
+                return Ok(());
+            }
+            let prepared = self.prepared.as_ref().ok_or(Error::CorruptJournal)?;
+            if (prepared.fingerprint, prepared.result) != (expected.fingerprint, expected.result) {
+                return Err(Error::CorruptJournal);
+            }
+        } else if self.prepared.is_none() {
+            // The owner queue orders Finish after Prepare. Sync resolves
+            // the only proposal that could still have an unknown outcome.
+            return Ok(());
+        }
+        if !self
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.attempt == attempt && p.request_id == request_id)
+        {
+            return Err(Error::CorruptJournal);
+        }
+        self.append_coordination(Journal::FinishSstTxn {
+            attempt,
+            commit: decision.is_some(),
+        })
+    }
+
+    fn append_coordination(&mut self, journal: Journal) -> Result<(), Error> {
+        let sequence = self.next_sequence()?;
+        self.append(sequence, &journal)?;
+        self.replay(sequence, journal)
     }
 
     pub(crate) fn finish_flush(&mut self) -> Result<(), Error> {
@@ -452,7 +566,8 @@ impl SstTablet {
         for run in self.index.runs.iter().rev() {
             let block = run.partition_point(|block| block.last.as_slice() < key);
             if let Some(block) = run.get(block).filter(|block| block.first.as_slice() <= key) {
-                let cached = self.cache.lock().expect("block cache lock").get(block.id);
+                let id = (self.tablet, block.id);
+                let cached = self.cache.lock().expect("block cache lock").get(id);
                 let records = if let Some(rows) = cached {
                     if path == ReadPath::Index {
                         path = ReadPath::Cache;
@@ -461,8 +576,7 @@ impl SstTablet {
                 } else {
                     path = ReadPath::Storage;
                     let rows = Arc::new(read_block(
-                        &self.storage,
-                        self.tablet,
+                        self.journal.reader(),
                         block,
                         self.revision,
                         None,
@@ -470,7 +584,7 @@ impl SstTablet {
                     self.cache
                         .lock()
                         .expect("block cache lock")
-                        .insert(block.id, &rows);
+                        .insert(id, &rows);
                     rows
                 };
                 if let Ok(i) =
@@ -527,9 +641,9 @@ impl SstTablet {
     }
 
     fn sources<'b>(&'b self, scan: Scan<'b>, budget: Option<&'b IoBudget>) -> Vec<Source<'b>> {
-        let mut sources =
-            self.index
-                .sources(&self.storage, self.tablet, self.revision, scan, budget);
+        let mut sources = self
+            .index
+            .sources(self.journal.reader(), self.revision, scan, budget);
         if let Some(flush) = &self.flush {
             sources.push(Source::mem(&flush.frozen, scan));
         }
@@ -545,7 +659,7 @@ impl SstTablet {
         end: &[u8],
         threshold: u64,
     ) -> Result<Option<Vec<u8>>, Error> {
-        self.sync()?;
+        self.sync_serving()?;
         let scan = Scan {
             start,
             exclusive: false,
@@ -579,7 +693,7 @@ impl SstTablet {
         start: &[u8],
         end: &[u8],
     ) -> Result<(), Error> {
-        self.sync()?;
+        self.sync_serving()?;
         if child.inherited.is_some() && child.last_key == 1 {
             return Ok(());
         }
@@ -591,14 +705,7 @@ impl SstTablet {
             return Err(Error::CorruptJournal);
         }
         let schema_request = *child.requests.get(&0).ok_or(Error::CorruptJournal)?;
-        let writer = Writer {
-            storage: Storage::new(child.storage.client.clone()),
-            tablet: child.tablet,
-            epoch: child.epoch,
-            base: None,
-            budget: (child.options.io_bytes_per_sec != 0)
-                .then(|| IoBudget::new(child.options.io_bytes_per_sec)),
-        };
+        let writer = child.writer(child.options.io_bytes_per_sec)?;
         // Stream the live row range, then add the child's schema key, which
         // sorts after the row keys. No older runs are reachable by the child.
         let schema = child
@@ -634,16 +741,7 @@ impl SstTablet {
         if let Some(budget) = &writer.budget {
             budget.wait();
         }
-        match child.storage.request(&BlobRequest::PublishSst {
-            tablet: child.tablet,
-            epoch: child.epoch,
-            base: None,
-            checkpoint: prepared.checkpoint,
-            blocks: prepared.blocks,
-        })? {
-            Response::SstPublished(checkpoint) if checkpoint == prepared.checkpoint => Ok(()),
-            _ => Err(Error::OutcomeUnknown),
-        }
+        child.journal.publish(prepared.checkpoint, &prepared.pins)
     }
 
     fn evaluate(&self, txn: &Txn) -> Result<TxnResult, Error> {
@@ -672,30 +770,25 @@ impl SstTablet {
             txn,
             result,
         };
-        let bytes = postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?;
-        match self.storage.request(&BlobRequest::Put {
-            key: BlobKey {
-                tablet: self.tablet,
-                key: sequence,
-            },
-            epoch: self.epoch,
-            bytes,
-        })? {
-            Response::Stored(_) => {
-                let Journal::V1 { txn, .. } = journal else {
-                    unreachable!("SST writes use the transaction journal format");
-                };
-                self.apply(sequence, request_id, fingerprint, txn, result);
-                Ok(Reply::Txn(result))
-            }
-            _ => Err(Error::OutcomeUnknown),
-        }
+        self.append(sequence, &journal)?;
+        let Journal::V1 { txn, .. } = journal else {
+            unreachable!("SST writes use the transaction journal format");
+        };
+        self.apply(sequence, request_id, fingerprint, txn, result);
+        Ok(Reply::Txn(result))
+    }
+
+    fn append(&mut self, sequence: u64, journal: &Journal) -> Result<(), Error> {
+        let bytes = postcard::to_allocvec(journal).map_err(|_| Error::InvalidInput)?;
+        self.journal.append(sequence, bytes)?;
+        self.journal.appended();
+        Ok(())
     }
 
     fn next_sequence(&self) -> Result<u64, Error> {
         self.last_key
             .checked_add(1)
-            .filter(|key| *key < SST_BIT)
+            .filter(|key| *key < crate::blobstorage::journal::RETIRED_SST)
             .ok_or(Error::Exhausted)
     }
 
@@ -751,16 +844,20 @@ impl SstTablet {
     }
 
     pub(crate) fn due(&self, entries: u64) -> bool {
-        entries != 0
-            && (self.last_key.saturating_sub(self.covered()) >= entries
-                || self.active.bytes >= FLUSH_BYTES)
+        self.journal.gc_pending()
+            || self.prepared.is_none()
+                && entries != 0
+                && (self.last_key.saturating_sub(self.covered()) >= entries
+                    || self.active.bytes >= FLUSH_BYTES)
     }
 
     pub(crate) fn maintenance(&mut self) -> Result<(), Error> {
         if self.busy() {
             self.finish(false)
+        } else if self.journal.gc_pending() {
+            self.journal.collect()
         } else {
-            self.sync()?;
+            self.sync_serving()?;
             self.start(
                 self.index.runs.len() >= MERGE_RUNS - 1,
                 self.options.io_bytes_per_sec,
@@ -785,21 +882,33 @@ impl SstTablet {
     fn flush_now(&mut self, merge: bool) -> Result<(), Error> {
         self.finish(true)?;
         if self.last_key > self.covered() || merge && self.index.runs.len() > 1 {
+            if self.last_key == self.covered() {
+                // Each checkpoint position has one immutable keep set.
+                self.append_coordination(Journal::AdvanceSstCheckpoint)?;
+            }
             self.start(merge || self.index.runs.len() >= MERGE_RUNS - 1, 0)?;
             self.finish(true)?;
         }
         Ok(())
     }
 
+    fn writer(&self, io_bytes_per_sec: u64) -> Result<Writer, Error> {
+        Ok(Writer {
+            reader: self.journal.reader().clone(),
+            blocks: RefCell::new(self.journal.writer()?),
+            tablet: self.tablet,
+            budget: (io_bytes_per_sec != 0).then(|| IoBudget::new(io_bytes_per_sec)),
+            pins: RefCell::new(BTreeMap::new()),
+        })
+    }
+
     fn start(&mut self, merge: bool, io_bytes_per_sec: u64) -> Result<(), Error> {
         debug_assert!(self.flush.is_none());
-        let client = self.storage.client.clone();
-        let (tablet, epoch) = (self.tablet, self.epoch);
+        let writer = self.writer(io_bytes_per_sec)?;
         let (through, revision) = (self.last_key, self.revision);
         if through == 0 {
             return Err(Error::SnapshotRequired);
         }
-        let base = self.checkpoint.map(|checkpoint| checkpoint.manifest);
         let index = self.index.clone();
         let inherited = self.inherited;
         let frozen = Arc::new(std::mem::take(&mut self.active));
@@ -808,13 +917,6 @@ impl SstTablet {
         let worker = thread::Builder::new()
             .name("sst-compaction".into())
             .spawn(move || {
-                let writer = Writer {
-                    storage: Storage::new(client),
-                    tablet,
-                    epoch,
-                    base,
-                    budget: (io_bytes_per_sec != 0).then(|| IoBudget::new(io_bytes_per_sec)),
-                };
                 let result = writer.prepare(index, through, revision, &input, merge, inherited);
                 drop(input);
                 let _ = send.send(result);
@@ -864,18 +966,8 @@ impl SstTablet {
         else {
             return Ok(());
         };
-        match self.storage.request(&BlobRequest::PublishSst {
-            tablet: self.tablet,
-            epoch: self.epoch,
-            base: prepared.base,
-            checkpoint: prepared.checkpoint,
-            blocks: prepared.blocks.clone(),
-        })? {
-            Response::SstPublished(checkpoint) if checkpoint == prepared.checkpoint => {
-                self.install()
-            }
-            _ => Err(Error::OutcomeUnknown),
-        }
+        self.journal.publish(prepared.checkpoint, &prepared.pins)?;
+        self.install()
     }
 
     fn install(&mut self) -> Result<(), Error> {
@@ -900,45 +992,6 @@ impl SstTablet {
             }
         }
         self.active.requests.extend(frozen.requests);
-    }
-}
-
-fn recover(storage: &Storage, tablet: u64) -> Result<Recovery, Error> {
-    let Response::SstRecovery {
-        epoch,
-        last_key,
-        snapshot_key: legacy,
-        checkpoint,
-        ..
-    } = storage.request(&BlobRequest::RecoverSst { tablet })?
-    else {
-        return Err(Error::CorruptJournal);
-    };
-    let head = last_key.unwrap_or(0);
-    if head >= SST_BIT
-        || last_key == Some(0)
-        || legacy.is_some_and(|key| key == 0 || key > head)
-        || checkpoint.is_some_and(|c| {
-            c.manifest < SST_BIT || c.through == 0 || c.through > head || legacy.is_some()
-        })
-    {
-        return Err(Error::CorruptJournal);
-    }
-    Ok(Recovery {
-        epoch,
-        head,
-        legacy,
-        checkpoint,
-    })
-}
-
-fn fetch(storage: &Storage, tablet: u64, key: u64) -> Result<Vec<u8>, Error> {
-    match storage.request(&BlobRequest::Get {
-        key: BlobKey { tablet, key },
-    })? {
-        Response::Data(Some(bytes)) => Ok(bytes),
-        Response::Data(None) => Err(Error::Unavailable),
-        _ => Err(Error::CorruptJournal),
     }
 }
 
@@ -984,8 +1037,7 @@ impl Index {
 
     fn sources<'a>(
         &'a self,
-        storage: &'a Storage,
-        tablet: u64,
+        reader: &'a Reader,
         revision: u64,
         scan: Scan<'a>,
         budget: Option<&'a IoBudget>,
@@ -997,8 +1049,7 @@ impl Index {
                 Source::Disk {
                     blocks: blocks[start..].iter(),
                     rows: Vec::new().into_iter().peekable(),
-                    storage,
-                    tablet,
+                    reader,
                     revision,
                     scan,
                     budget,
@@ -1009,8 +1060,7 @@ impl Index {
 }
 
 fn read_block(
-    storage: &Storage,
-    tablet: u64,
+    reader: &Reader,
     block: &Block,
     revision: u64,
     budget: Option<&IoBudget>,
@@ -1018,7 +1068,7 @@ fn read_block(
     if let Some(budget) = budget {
         budget.wait();
     }
-    let bytes = fetch(storage, tablet, block.id)?;
+    let bytes = reader.fetch(block.id)?;
     if let Some(budget) = budget {
         budget.consume(bytes.len());
     }
@@ -1057,8 +1107,7 @@ enum Source<'a> {
     Disk {
         blocks: std::slice::Iter<'a, Block>,
         rows: std::iter::Peekable<std::vec::IntoIter<RowRecord>>,
-        storage: &'a Storage,
-        tablet: u64,
+        reader: &'a Reader,
         revision: u64,
         scan: Scan<'a>,
         budget: Option<&'a IoBudget>,
@@ -1085,8 +1134,7 @@ impl<'a> Source<'a> {
             Self::Disk {
                 blocks,
                 rows,
-                storage,
-                tablet,
+                reader,
                 revision,
                 scan,
                 budget,
@@ -1098,7 +1146,7 @@ impl<'a> Source<'a> {
                     else {
                         return Ok(None);
                     };
-                    *rows = read_block(storage, *tablet, block, *revision, *budget)?
+                    *rows = read_block(reader, block, *revision, *budget)?
                         .into_iter()
                         .peekable();
                     while rows.peek().is_some_and(|(key, _)| scan.before(key)) {
@@ -1146,10 +1194,10 @@ fn next_row(sources: &mut [Source<'_>]) -> Result<Option<RowRecord>, Error> {
 }
 
 struct Writer {
-    storage: Storage,
+    reader: Reader,
+    blocks: RefCell<sst_journal::Writer>,
+    pins: RefCell<BTreeMap<u64, Content>>,
     tablet: u64,
-    epoch: u64,
-    base: Option<u64>,
     budget: Option<IoBudget>,
 }
 
@@ -1192,15 +1240,9 @@ impl Writer {
         if let Some(budget) = &self.budget {
             budget.consume(bytes.len());
         }
-        match self.storage.request(&BlobRequest::StageSst {
-            tablet: self.tablet,
-            epoch: self.epoch,
-            base: self.base,
-            bytes,
-        })? {
-            Response::SstStaged(id) if id >= SST_BIT => Ok(id),
-            _ => Err(Error::OutcomeUnknown),
-        }
+        let (id, content) = self.blocks.borrow_mut().stage(&bytes)?;
+        self.pins.borrow_mut().insert(id, content);
+        Ok(id)
     }
 
     fn prepare(
@@ -1218,13 +1260,7 @@ impl Writer {
             end: None,
         };
         let mut sources = if merge {
-            index.sources(
-                &self.storage,
-                self.tablet,
-                revision,
-                scan,
-                self.budget.as_ref(),
-            )
+            index.sources(&self.reader, revision, scan, self.budget.as_ref())
         } else {
             Vec::new()
         };
@@ -1291,11 +1327,20 @@ impl Writer {
             },
         })?;
         index.validate(manifest)?;
+        let mut pins = BTreeMap::new();
+        let staged = self.pins.borrow();
+        for id in blocks.into_iter().chain(std::iter::once(manifest)) {
+            let content = staged
+                .get(&id)
+                .copied()
+                .or_else(|| self.reader.pin(id))
+                .ok_or(Error::CorruptJournal)?;
+            pins.insert(id, content);
+        }
         Ok(Prepared {
             checkpoint: SstCheckpoint { manifest, through },
-            base: self.base,
             index,
-            blocks,
+            pins,
         })
     }
 

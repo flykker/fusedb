@@ -11,6 +11,24 @@ service KeyValue {
   rpc Txn(TxnRequest) returns (TxnReply);
   rpc Watch(WatchRequest) returns (stream WatchReply);
   rpc Lease(LeaseRequest) returns (LeaseReply);
+  rpc RepairJournal(RepairJournalRequest) returns (RepairJournalReply);
+}
+
+// Maintenance for a direct journal owned by this endpoint. Pause writes and
+// check that head and checkpoint stay constant across the entire audit.
+message RepairJournalRequest {
+  uint64 tablet = 1;
+  uint64 target_member = 2;
+  optional uint64 after_step = 3;
+  bool audit_only = 4;
+}
+
+message RepairJournalReply {
+  uint64 head = 1;
+  uint64 checkpoint = 2;
+  uint32 missing = 3;
+  uint32 copied = 4;
+  optional uint64 next_step = 5;
 }
 
 message Entry {

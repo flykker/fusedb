@@ -20,7 +20,7 @@ const TABLET: u64 = 42;
 
 struct Cluster {
     root: PathBuf,
-    children: [Option<Child>; 3],
+    children: [Option<Child>; 4],
     auto_gc: bool,
 }
 
@@ -37,7 +37,7 @@ impl Cluster {
         init(&root);
         let mut cluster = Self {
             root,
-            children: [None, None, None],
+            children: [None, None, None, None],
             auto_gc,
         };
         cluster.start_with(Member::One, first_options);
@@ -136,6 +136,7 @@ fn id(member: Member) -> &'static str {
         Member::One => "1",
         Member::Two => "2",
         Member::Three => "3",
+        Member::Four => "4",
     }
 }
 
@@ -440,35 +441,7 @@ fn datashard_recovers_catalog_schema_snapshot_and_atomic_row_batch() {
         seeded,
         Ok(ds::Reply::Transaction(TxnResult { changed: 1, .. }))
     ));
-    // An old DataShard used the same KV journal and full snapshot as this binary.
     cluster.stop(Member::One);
-    cluster.leader();
-    let legacy = KvProcess(
-        Command::new(env!("CARGO_BIN_EXE_fusedb"))
-            .arg("kv")
-            .arg("serve")
-            .arg(root)
-            .arg("legacy")
-            .arg(schema.partitions[0].tablet.to_string())
-            .arg("0")
-            .spawn()
-            .unwrap(),
-    );
-    assert_eq!(
-        eventually(
-            || kv::local::call(root, "legacy", &kv::Request::Snapshot).ok(),
-            "legacy owner unavailable"
-        ),
-        Ok(kv::Reply::Snapshot {
-            key: 3,
-            revision: 2
-        })
-    );
-    assert_eq!(
-        kv::local::call(root, "legacy", &kv::Request::Compact).unwrap(),
-        Ok(kv::Reply::Compacted { before: 3 })
-    );
-    drop(legacy);
     cluster.start_with(Member::One, &options);
     assert_eq!(open(&get(1)), Ok(ds::Reply::Row(Some(row(1, -10)))));
     assert_eq!(call(initial()), seeded);
@@ -572,7 +545,6 @@ fn datashard_sst_cache_preserves_the_owner_read_barrier() {
             "1",
         ],
     );
-    let (leader, _) = cluster.leader();
     let root = &cluster.root;
     let name = || "cached".to_string();
     let create = ds::Request::Create {
@@ -618,17 +590,12 @@ fn datashard_sst_cache_preserves_the_owner_read_barrier() {
     .unwrap();
     check(ds::ReadPath::Storage);
     check(ds::ReadPath::Cache);
-    assert_eq!(
-        cluster.call(
-            leader,
-            Request::Fence {
-                tablet: table.partitions[0].tablet,
-                expected_epoch: 1,
-                request_id: 77,
-            }
-        ),
-        Response::Fenced(2)
-    );
+    let tablet = table.partitions[0].tablet;
+    for member in [Member::Two, Member::Three] {
+        let (_, checkpoint) = network::block_journal(root, member, tablet, (2, 2)).unwrap();
+        // One of these replicas may have been behind the cached owner.
+        assert!(checkpoint <= 2);
+    }
     assert_eq!(
         call(get()),
         Err(ds::Error::Storage(kv::Error::StaleEpoch { current: 2 }))
@@ -797,17 +764,10 @@ fn automatic_split_routes_rows_after_restart() {
         table: table(),
         key: 11,
     };
-    let (leader, _) = cluster.leader();
-    let source = original.partitions[0].tablet;
     // A child is opened only after the automatic intent has been published.
     // Its paced import leaves the original source frozen for the manual call.
     eventually(
-        || match local::call(&root, leader, &Request::TabletHead { tablet: source + 1 }).ok()? {
-            Response::TabletHead {
-                last_key: Some(1), ..
-            } => Some(()),
-            _ => None,
-        },
+        || network::journal_entry(&root, Member::One, original.partitions[0].tablet + 1, 1),
         "automatic split did not open a child",
     );
     assert_eq!(
@@ -904,11 +864,7 @@ fn cross_shard_write_recovers_lost_reply_after_owner_restart() {
     );
 
     let retry = insert(4, &[3, 13]);
-    let (leader, _) = cluster.leader();
-    let head = |tablet| match local::call(&root, leader, &Request::TabletHead { tablet }).ok()? {
-        Response::TabletHead { last_key, .. } => last_key,
-        _ => None,
-    };
+    let head = |tablet| network::journal_head(&root, Member::One, tablet).map(|h| h.1);
     let before = layout
         .partitions
         .iter()
@@ -921,7 +877,7 @@ fn cross_shard_write_recovers_lost_reply_after_owner_restart() {
                 .partitions
                 .iter()
                 .zip(&before)
-                .all(|(p, &old)| head(p.tablet) == Some(old + 1))
+                .all(|(p, &old)| head(p.tablet) == Some(old + 2))
                 .then_some(())
         },
         "one-shot cross-shard append did not commit",
@@ -1131,6 +1087,20 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
         )
     };
     assert_eq!(call(failed_insert()), Err(ds::Error::DuplicateKey));
+    let checkpoint = |tablet| network::journal_checkpoint(root, member, tablet);
+    let (_, source_pins) = eventually(|| checkpoint(source), "source checkpoint missing");
+    let source_manifest = source_pins.last().unwrap().0;
+    let offline = Member::ALL
+        .into_iter()
+        .find(|&peer| peer != member)
+        .unwrap();
+    assert_eq!(
+        network::journal_checkpoint(root, offline, source)
+            .unwrap()
+            .1,
+        source_pins
+    );
+    cluster.stop(offline);
     let split = || ds::Request::Split {
         request_id: 50,
         table: name(),
@@ -1139,27 +1109,10 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
     assert_eq!(call(split()), Ok(ds::Reply::SplitPending { source }));
     let describe = || ds::Request::Describe { table: name() };
     let get = |key| ds::Request::Get { table: name(), key };
-    let checkpoint =
-        |tablet| match local::call(root, leader, &Request::RecoverSst { tablet }).unwrap() {
-            Response::SstRecovery { checkpoint, .. } => checkpoint,
-            reply => panic!("unexpected recovery reply: {reply:?}"),
-        };
-    let source_manifest = BlobKey {
-        tablet: source,
-        key: checkpoint(source).unwrap().manifest,
-    };
     let copied_left = eventually(|| checkpoint(left), "left split checkpoint missing");
     assert!(checkpoint(right).is_none());
     assert_eq!(call(describe()), Ok(ds::Reply::Table(original.clone())));
-    assert!(matches!(
-        cluster.call(
-            leader,
-            Request::Get {
-                key: source_manifest
-            }
-        ),
-        Response::Data(Some(_))
-    ));
+    assert!(network::journal_entry(root, member, source, source_manifest).is_some());
     assert_eq!(call(get(100)), Err(ds::Error::SplitInProgress));
     assert_eq!(call(get(u64::MAX)), Ok(ds::Reply::Row(Some(row(u64::MAX)))));
     // The new owner resumes the accepted operation without a repeat Split RPC.
@@ -1200,20 +1153,11 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
     assert_eq!(call(split()), Ok(ds::Reply::Table(updated.clone())));
     eventually(
         || {
-            (cluster.call(leader, Request::RecoverSst { tablet: source })
-                == Response::Rejected(Rejection::TabletRetired))
+            (checkpoint(source) == Some(((1 << 63) - 1, vec![]))
+                && network::journal_entry(root, member, source, source_manifest).is_none())
             .then_some(())
         },
         "catalog did not retire the split source",
-    );
-    assert_eq!(
-        cluster.call(
-            leader,
-            Request::Get {
-                key: source_manifest
-            }
-        ),
-        Response::Data(None)
     );
     assert_eq!(call(create), Ok(ds::Reply::Table(updated)));
     assert_eq!(call(crossing()), Ok(confirmed));
@@ -1258,6 +1202,22 @@ fn datashard_split_recovers_before_and_after_catalog_switch() {
     })
     .unwrap();
     assert_eq!(call(get(100)), Ok(ds::Reply::Row(None)));
+    // Only the durable catalog entry can schedule cleanup of the offline
+    // replica after restarting the SQL owner.
+    restart(&mut cluster);
+    eventually(
+        || (ds::call(root, &get(100)).ok() == Some(Ok(ds::Reply::Row(None)))).then_some(()),
+        "SQL did not recover while the retirement replica was offline",
+    );
+    cluster.start(offline);
+    eventually(
+        || {
+            (network::journal_checkpoint(root, offline, source) == Some(((1 << 63) - 1, vec![]))
+                && network::journal_entry(root, offline, source, source_manifest).is_none())
+            .then_some(())
+        },
+        "retirement did not catch up the returning replica",
+    );
 
     let second = ds::Request::Split {
         request_id: 51,
@@ -1645,18 +1605,9 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         }
     }
     assert!(70 * 32 * payload.len() > 128 * 1024 * 1024);
-    let checkpoint =
-        |member| match local::call(&root, member, &Request::RecoverSst { tablet }).unwrap() {
-            Response::SstRecovery {
-                checkpoint: Some(checkpoint),
-                staged_blocks,
-                ..
-            } => (checkpoint, staged_blocks),
-            response => panic!("unexpected recovery state: {response:?}"),
-        };
-    let (first, 0) = checkpoint(leader) else {
-        panic!("SST was not published")
-    };
+    let checkpoint = || network::journal_checkpoint(&root, member, tablet).unwrap();
+    let first = checkpoint();
+    let manifest = first.1.last().unwrap().0;
     let stat = || ds::Request::StorageStats {
         table: name(),
         key: 1,
@@ -1678,12 +1629,8 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     };
     let committed = call(tail());
     eventually(
-        || {
-            let (current, staged) = checkpoint(leader);
-            assert_eq!(current, first);
-            (staged > 0).then_some(())
-        },
-        "merge did not stage blocks",
+        || matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.flushing).then_some(()),
+        "merge did not start",
     );
     let during_merge = || ds::Request::Transact {
         request_id: 101,
@@ -1699,12 +1646,10 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         ds::Reply::Transaction(TxnResult { changed: 1, .. })
     ));
     assert!(
-        matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.flushing && stats.checkpoint_through == first.through)
+        matches!(call(stat()), ds::Reply::StorageStats(stats) if stats.flushing && stats.checkpoint_through == first.0)
     );
+    assert_eq!(checkpoint(), first);
     cluster.stop(member);
-    let (still, staged) = checkpoint(leader);
-    assert_eq!(still, first);
-    assert!(staged > 0);
 
     // Force a restart from persisted Raft metadata as well as a new tablet epoch.
     assert!(matches!(
@@ -1723,7 +1668,6 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
             "0",
         ],
     );
-    let (leader, _) = cluster.leader();
     let get = || ds::Request::Get {
         table: name(),
         key: 2,
@@ -1735,7 +1679,7 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
         ),
         ds::Reply::Row(Some(vec![Value::Uint64(2), Value::Text("new".into())]))
     );
-    assert_eq!(checkpoint(leader), (first, 0));
+    assert_eq!(checkpoint(), first);
     assert_eq!(call(tail()), committed);
     assert_eq!(call(during_merge()), concurrent_commit);
     assert_eq!(
@@ -1820,25 +1764,19 @@ fn datashard_sst_large_table_survives_interrupted_merge() {
     eventually_within(
         Duration::from_secs(120),
         || {
-            let (merged, staged) = checkpoint(leader);
-            (merged.manifest != first.manifest
-                && merged.through == first.through + 2
-                && staged == 0)
+            let (through, pins) = checkpoint();
+            (through == first.0 + 2 && pins.last().is_some_and(|pin| pin.0 != manifest))
                 .then_some(())
         },
         "full merge did not publish a checkpoint",
     );
-    assert_eq!(
-        cluster.call(
-            leader,
-            Request::Get {
-                key: BlobKey {
-                    tablet,
-                    key: first.manifest
-                }
-            }
-        ),
-        Response::Data(None)
+    eventually(
+        || {
+            network::journal_entry(&root, member, tablet, manifest)
+                .is_none()
+                .then_some(())
+        },
+        "old manifest was not collected",
     );
     restart(&mut cluster, "0");
     eventually(

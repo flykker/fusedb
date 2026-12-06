@@ -13,6 +13,20 @@ const BUSY_INTERVAL: Duration = Duration::from_millis(250);
 const ERROR_INTERVAL: Duration = Duration::from_secs(1);
 const ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
+pub(super) fn punch_journal(journal: &crate::blobstorage::journal::Replica, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) {
+        let interval = match journal.punch_retired() {
+            Ok(true) => PAGE_INTERVAL,
+            Ok(false) => BUSY_INTERVAL,
+            Err(error) => {
+                eprintln!("tablet journal collection: {error}");
+                ERROR_INTERVAL
+            }
+        };
+        std::thread::park_timeout(interval);
+    }
+}
+
 pub(super) fn sweep_orphans(disk: &Mutex<VDisk>, rpc: Client, local: Member, stop: &AtomicBool) {
     let mut leader = local;
     while !stop.load(Ordering::Relaxed) {
@@ -108,7 +122,7 @@ pub(super) struct Scheduler {
     completed: Receiver<ResultOfPage>,
     // The set only grows. At the end of a pass, a changed count means some
     // insertions could have landed behind the physical ID cursor.
-    observed_count: usize,
+    observed_count: u64,
     after: Option<u64>,
     in_flight: Option<u64>,
     finished: bool,
@@ -193,7 +207,7 @@ mod tests {
         let (results, completed) = mpsc::channel();
         let mut scheduler = Scheduler::new(jobs, completed);
         let mut metadata = Metadata::default();
-        metadata.retired.extend(10..=19);
+        metadata.retired = (10..=19).collect();
         let mut now = Instant::now();
 
         scheduler.poll(&metadata, now);

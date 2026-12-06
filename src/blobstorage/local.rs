@@ -1,4 +1,4 @@
-//! A fixed three-member group over isolated TCP.
+//! A fixed three-member Raft group and direct journal replicas over isolated TCP.
 
 pub(crate) mod metrics;
 mod network;
@@ -42,6 +42,9 @@ pub fn init(root: impl AsRef<Path>) -> io::Result<()> {
     }
     DirBuilder::new().mode(0o700).create(root)?;
     super::group::Group::create(root)?;
+    for member in Member::ALL {
+        super::journal::Replica::init(&member_path(root, member))?;
+    }
     let path = root.join("members.conf");
     fs::write(&path, config)?;
     File::open(path)?.sync_all()?;
@@ -49,13 +52,16 @@ pub fn init(root: impl AsRef<Path>) -> io::Result<()> {
     sync_parent(root)
 }
 
-/// Bootstrap only the local member of a three-host group.
+/// Bootstrap the local member. Member 4 hosts direct journals only.
 pub fn init_member(root: impl AsRef<Path>, member: Member) -> io::Result<()> {
     let root = root.as_ref();
     DirBuilder::new().mode(0o700).create(root)?;
     let path = member_path(root, member);
     fs::create_dir(&path)?;
-    drop(super::raft_node::Node::open(&path, member, true)?);
+    if Member::ALL.contains(&member) {
+        drop(super::raft_node::Node::open(&path, member, true)?);
+    }
+    super::journal::Replica::init(&path)?;
     File::open(root)?.sync_all()?;
     sync_parent(root)
 }
@@ -69,8 +75,16 @@ fn sync_parent(root: &Path) -> io::Result<()> {
     .sync_all()
 }
 
-fn member_path(root: &Path, member: Member) -> PathBuf {
+pub(super) fn member_path(root: &Path, member: Member) -> PathBuf {
     root.join(format!("member-{}", member.raft_id()))
+}
+
+/// Copy an offline three-member direct KV journal to a fresh local cluster.
+/// Supply the root of each source replica in member order (repeat a shared root).
+pub fn migrate_kv_journal(target: &Path, sources: [&Path; 3]) -> io::Result<()> {
+    let target = private_root(target)?;
+    endpoints(&target, Member::Four)?;
+    super::journal::migrate_kv(sources, &target)
 }
 
 /// Run one member until the process is stopped or a local Raft failure occurs.
@@ -133,13 +147,88 @@ pub(crate) fn serve_with_local(
 pub(crate) struct Client {
     addresses: Arc<Addresses>,
     local: Option<server::Client>,
+    journal: Option<Arc<super::journal::Replica>>,
 }
 
 impl Client {
+    pub(crate) fn start_journal_generation(
+        &self,
+        tablet: u64,
+        observed: u64,
+    ) -> io::Result<super::journal::Generation> {
+        self.journal
+            .as_ref()
+            .ok_or_else(|| io::Error::other("journal owner requires a local replica"))?
+            .start(tablet, observed)
+    }
+
+    pub(crate) fn journal_members(&self, tablet: u64) -> Option<(Member, [Member; 3], bool)> {
+        let replica = self.journal.as_ref()?;
+        Some((
+            replica.member(),
+            replica.members(tablet)?,
+            replica.configured_group(tablet).is_some(),
+        ))
+    }
+
+    pub(crate) fn journal_request(
+        &self,
+        member: Member,
+        request: super::journal::Request,
+    ) -> super::journal::Response {
+        if let Some(replica) = &self.journal
+            && member == replica.member()
+        {
+            return replica.respond(request);
+        }
+        self.start_remote_journal(member, request)()
+    }
+
+    pub(crate) fn start_remote_journal(
+        &self,
+        member: Member,
+        request: super::journal::Request,
+    ) -> impl FnOnce() -> super::journal::Response + use<> {
+        use super::journal::Request;
+        use super::journal::Response;
+        let maintenance = matches!(
+            request,
+            Request::InstallCheckpoint { .. }
+                | Request::Collect { .. }
+                | Request::Repair { .. }
+                | Request::Probe { .. }
+                | Request::ProbeCheckpoint { .. }
+        );
+        let group = self
+            .journal
+            .as_ref()
+            .and_then(|replica| replica.configured_group(request.tablet_generation().0));
+        let request = match group {
+            Some(group) => server::PeerRequest::PlacedTabletJournal(group, request),
+            None => server::PeerRequest::TabletJournal(request),
+        };
+        let exchange = network::start_exchange::<_, server::PeerResponse>(
+            &self.addresses,
+            member,
+            Lane::Peer,
+            &request,
+            Duration::from_secs(if maintenance { 3 } else { 1 }),
+        );
+        move || match exchange.and_then(network::Exchange::wait) {
+            Ok(server::PeerResponse::TabletJournal(reply)) => reply,
+            Err(error) if maintenance => {
+                eprintln!("tablet journal maintenance RPC to {member:?}: {error}");
+                Response::Unavailable
+            }
+            _ => Response::Unavailable,
+        }
+    }
+
     pub(crate) fn connect(root: &Path) -> io::Result<Self> {
         Ok(Self {
             addresses: Arc::new(Addresses::read(root)?),
             local: None,
+            journal: None,
         })
     }
 
@@ -233,7 +322,6 @@ pub enum Request {
         ids: Vec<u64>,
     },
     Metrics,
-    PublishAppends(Vec<super::JournalAppend>),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +377,6 @@ pub enum Response {
     TabletRetired,
     UnpublishedRetired,
     Metrics(Metrics),
-    AppendsPublished,
 }
 
 /// Send a single request to a member. Follow `NotLeader` or probe `Status`
@@ -301,8 +388,12 @@ pub fn call(root: impl AsRef<Path>, member: Member, request: &Request) -> io::Re
 /// Static endpoints for diagnostics, in RAFT, SNAPSHOT, PEER, CLIENT order.
 pub fn endpoints(root: impl AsRef<Path>, member: Member) -> io::Result<[SocketAddr; 4]> {
     let addresses = Addresses::read(root.as_ref())?;
-    Ok([Lane::Raft, Lane::Snapshot, Lane::Peer, Lane::Client]
-        .map(|lane| addresses.get(member, lane)))
+    Ok([
+        addresses.get(member, Lane::Raft)?,
+        addresses.get(member, Lane::Snapshot)?,
+        addresses.get(member, Lane::Peer)?,
+        addresses.get(member, Lane::Client)?,
+    ])
 }
 
 pub(crate) fn private_root(root: &Path) -> io::Result<PathBuf> {

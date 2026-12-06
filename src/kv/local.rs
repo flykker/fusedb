@@ -3,6 +3,7 @@
 mod disk;
 mod router;
 mod sst;
+mod sst_journal;
 
 use std::cell::Cell;
 use std::fs::File;
@@ -13,8 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::blobstorage::local::{self as storage, Request as BlobRequest, Response};
-use crate::blobstorage::{BlobKey, JournalAppend, Member, Rejection, SST_BIT, SstCheckpoint};
+use crate::blobstorage::local::{
+    self as storage, Request as BlobRequest, Response, metrics::Timer,
+};
+use crate::blobstorage::{BlobKey, Member, Rejection, SST_BIT, SstCheckpoint};
 use crate::local_rpc;
 
 use super::{Error, Journal, LeaseCommand, Mutation, Reply, Request, State, Txn};
@@ -22,7 +25,7 @@ use super::{Error, Journal, LeaseCommand, Mutation, Reply, Request, State, Txn};
 pub(crate) use disk::{CheckpointJob, PreparedCheckpoint};
 pub(crate) use router::Routes;
 pub use router::{Split, serve_router};
-pub(crate) use sst::{BlockCache, SstOptions, SstTablet};
+pub(crate) use sst::{BlockCache, PreparedResult, SstOptions, SstTablet};
 
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const LEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,17 +63,14 @@ pub fn serve_shard(root: impl AsRef<Path>, tablet: u64, snapshot_entries: u64) -
 }
 
 fn serve_tablet(root: &Path, path: &Path, tablet: u64, snapshot_entries: u64) -> io::Result<()> {
+    if tablet >= crate::datashard::CATALOG {
+        return Err(crate::invalid_input("tablet ID is reserved for DataShard"));
+    }
     // Check the socket path before claiming ownership. Clients may queue while
     // we replay, but no requests are processed until recovery has completed.
     let listener = local_rpc::Listener::bind(path)?;
-    // The diagnostic owner also opens legacy DataShard logs for SST migration.
-    // Keep those reserved IDs on the legacy snapshot format.
-    let mut owner = Tablet::open_mode(
-        storage::Client::connect(root)?,
-        tablet,
-        tablet < crate::datashard::CATALOG,
-    )
-    .map_err(|err| io::Error::other(format!("opening KV tablet {tablet}: {err:?}")))?;
+    let mut owner = Tablet::open_storage(storage::Client::connect(root)?, tablet, false)
+        .map_err(|err| io::Error::other(format!("opening KV tablet {tablet}: {err:?}")))?;
     let mut next_maintenance = Instant::now();
     let mut automatic = snapshot_entries != 0;
     let mut next_expiration = Instant::now();
@@ -193,12 +193,16 @@ impl Storage {
         }
     }
 
-    fn claim(&self, tablet: u64, expected_epoch: u64) -> Result<u64, Error> {
+    pub(crate) fn fence_id() -> Result<u64, Error> {
         let mut id = [0; 8];
         File::open("/dev/urandom")
             .and_then(|mut file| file.read_exact(&mut id))
             .map_err(|_| Error::Unavailable)?;
-        self.fence(tablet, expected_epoch, u64::from_le_bytes(id))
+        Ok(u64::from_le_bytes(id))
+    }
+
+    fn claim(&self, tablet: u64, expected_epoch: u64) -> Result<u64, Error> {
+        self.fence(tablet, expected_epoch, Self::fence_id()?)
     }
 
     fn fence(&self, tablet: u64, expected_epoch: u64, request_id: u64) -> Result<u64, Error> {
@@ -220,11 +224,9 @@ impl Storage {
             BlobRequest::Fence { .. }
                 | BlobRequest::Put { .. }
                 | BlobRequest::PutSnapshot { .. }
-                | BlobRequest::PublishAppends(_)
                 | BlobRequest::StageSst { .. }
                 | BlobRequest::PublishSst { .. }
                 | BlobRequest::CompactTablet { .. }
-                | BlobRequest::RetireTablet { .. }
         ) {
             Error::OutcomeUnknown
         } else {
@@ -259,9 +261,7 @@ impl Storage {
                         Response::Rejected(Rejection::Conflict)
                             if matches!(
                                 request,
-                                BlobRequest::Put { .. }
-                                    | BlobRequest::PutSnapshot { .. }
-                                    | BlobRequest::PublishAppends(_)
+                                BlobRequest::Put { .. } | BlobRequest::PutSnapshot { .. }
                             ) =>
                         {
                             Err(lost)
@@ -279,13 +279,16 @@ impl Storage {
     }
 
     fn recovery(&self, tablet: u64) -> Result<Recovery, Error> {
+        let started = Instant::now();
+        let reply = self.request(&BlobRequest::RecoverSst { tablet });
+        Timer::KvRecoverSst.record(started);
         let Response::SstRecovery {
             epoch,
             last_key,
             snapshot_key,
             checkpoint,
             ..
-        } = self.request(&BlobRequest::RecoverSst { tablet })?
+        } = reply?
         else {
             return Err(Error::CorruptJournal);
         };
@@ -315,20 +318,6 @@ impl Storage {
         }
         Ok(recovery)
     }
-
-    pub(crate) fn retire_tablet(&self, tablet: u64) -> Result<(), Error> {
-        match self.request(&BlobRequest::RetireTablet { tablet })? {
-            Response::TabletRetired => Ok(()),
-            _ => Err(Error::CorruptJournal),
-        }
-    }
-
-    fn publish_appends(&self, appends: Vec<JournalAppend>) -> Result<(), Error> {
-        match self.request(&BlobRequest::PublishAppends(appends))? {
-            Response::AppendsPublished => Ok(()),
-            _ => Err(Error::CorruptJournal),
-        }
-    }
 }
 
 pub(crate) struct Tablet {
@@ -339,29 +328,22 @@ pub(crate) struct Tablet {
     snapshot_key: Option<u64>,
     compacted_before: u64,
     reconcile: bool,
-    kv: bool,
     disk: Option<disk::Disk>,
+    block_cache: Option<disk::BlockCache>,
 }
 
 impl Tablet {
-    pub(crate) fn open(client: storage::Client, tablet: u64) -> Result<Self, Error> {
-        Self::open_mode(client, tablet, false)
-    }
-
-    pub(crate) fn open_kv(client: storage::Client, tablet: u64) -> Result<Self, Error> {
-        Self::open_storage(client, tablet, true, true)
-    }
-
-    fn open_mode(client: storage::Client, tablet: u64, kv: bool) -> Result<Self, Error> {
-        Self::open_storage(client, tablet, kv, false)
-    }
-
-    fn open_storage(
+    pub(crate) fn open_kv(
         client: storage::Client,
         tablet: u64,
-        kv: bool,
-        disk: bool,
+        cache_blocks: usize,
     ) -> Result<Self, Error> {
+        let mut owner = Self::open_storage(client, tablet, true)?;
+        owner.block_cache = (cache_blocks != 0).then(|| disk::BlockCache::new(cache_blocks));
+        Ok(owner)
+    }
+
+    fn open_storage(client: storage::Client, tablet: u64, disk: bool) -> Result<Self, Error> {
         let storage = Storage::new(client);
         let expected_epoch = storage.recovery(tablet)?.epoch;
         let epoch = storage.claim(tablet, expected_epoch)?;
@@ -373,12 +355,12 @@ impl Tablet {
             snapshot_key: None,
             compacted_before: 0,
             reconcile: false,
-            kv,
             disk: disk.then(disk::Disk::default),
+            block_cache: None,
         };
-        if kv {
-            owner.state.enable_history();
-            owner.state.journal_values = disk;
+        owner.state.enable_history();
+        if disk {
+            owner.state.values = super::ValueStorage::RaftJournal;
         }
         let recovery = owner.recovery()?;
         owner.sync(&recovery)?;
@@ -413,9 +395,6 @@ impl Tablet {
 
     fn sync(&mut self, recovery: &Recovery) -> Result<(), Error> {
         if let Some(checkpoint) = recovery.checkpoint {
-            if !self.kv {
-                return Err(Error::CorruptJournal);
-            }
             if self.disk.as_ref().and_then(|disk| disk.checkpoint) != Some(checkpoint) {
                 let (state, disk) = disk::restore(self, checkpoint)?;
                 self.state = state;
@@ -425,9 +404,9 @@ impl Tablet {
         if let Some(snapshot) = recovery.snapshot.filter(|&key| key > self.state.last_key) {
             let bytes = self.fetch(snapshot)?;
             self.state = State::restore(self.tablet, snapshot, &bytes)?;
-            if self.kv {
-                self.state.enable_history();
-                self.state.journal_values = self.disk.is_some();
+            self.state.enable_history();
+            if self.disk.is_some() {
+                self.state.values = super::ValueStorage::RaftJournal;
             }
         }
         while self.state.last_key < recovery.head {
@@ -490,15 +469,15 @@ impl Tablet {
 
     pub(crate) fn handle(&mut self, request: Request) -> ResponseBody {
         let recovery = self.refresh()?;
-        let mut reader = disk::Reader::new(self);
+        let (mut reader, state) = disk::Reader::after_refresh(self, recovery.checkpoint);
         let read = |payload: &super::Payload| reader.read(payload);
         match request {
-            Request::Get { key } => self.state.get(&key, read),
+            Request::Get { key } => state.get(&key, read),
             Request::Range {
                 prefix,
                 after,
                 limit,
-            } => self.state.range(&prefix, after.as_deref(), limit, read),
+            } => state.range(&prefix, after.as_deref(), limit, read),
             Request::Put {
                 request_id,
                 key,
@@ -518,19 +497,17 @@ impl Tablet {
                 },
             ),
             Request::Txn { request_id, txn } => self.commit(request_id, txn),
-            Request::GetAt { key, revision } => self.state.get_at(&key, revision, read),
+            Request::GetAt { key, revision } => state.get_at(&key, revision, read),
             Request::RangeAt {
                 prefix,
                 after,
                 limit,
                 revision,
-            } => self
-                .state
-                .range_at(&prefix, after.as_deref(), limit, revision, read),
+            } => state.range_at(&prefix, after.as_deref(), limit, revision, read),
             Request::WatchPage {
                 prefix,
                 after_revision,
-            } => self.state.watch_page(&prefix, after_revision, read),
+            } => state.watch_page(&prefix, after_revision, read),
             Request::Lease {
                 route_key,
                 request_id,
@@ -555,9 +532,7 @@ impl Tablet {
                 exclusive,
                 end,
                 limit,
-            } => self
-                .state
-                .scan(&start, exclusive, end.as_deref(), limit, read),
+            } => state.scan(&start, exclusive, end.as_deref(), limit, read),
             Request::SnapshotShard { .. } | Request::CompactShard { .. } => {
                 Err(Error::InvalidInput)
             }
@@ -565,99 +540,15 @@ impl Tablet {
     }
 
     fn refresh(&mut self) -> Result<Recovery, Error> {
-        let recovery = self.recovery()?;
+        let recovery = self.recovery();
+        if matches!(recovery, Err(Error::StaleEpoch { .. }))
+            && let Some(cache) = &mut self.block_cache
+        {
+            cache.set_scope(None);
+        }
+        let recovery = recovery?;
         self.sync(&recovery)?;
         Ok(recovery)
-    }
-
-    pub(crate) fn read_barrier(&mut self) -> Result<(), Error> {
-        self.refresh().map(|_| ())
-    }
-
-    pub(crate) fn fence_uncertain_append(
-        &mut self,
-        epoch: u64,
-        request_id: u64,
-    ) -> Result<(), Error> {
-        self.epoch = self.storage.fence(self.tablet, epoch, request_id)?;
-        self.read_barrier()
-    }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    pub(crate) fn timed_read_barrier(&mut self) -> Result<std::time::Duration, Error> {
-        let started = std::time::Instant::now();
-        let recovery = self.recovery()?;
-        let read_index = started.elapsed();
-        self.sync(&recovery)?;
-        Ok(read_index)
-    }
-
-    /// Read from the state observed by the last successful barrier or commit.
-    pub(crate) fn get_current(&self, key: &[u8]) -> Result<Option<super::Entry>, Error> {
-        match self.state.get(key, super::Payload::inline)? {
-            Reply::Get { entry, .. } => Ok(entry),
-            _ => unreachable!("state get returned a different reply"),
-        }
-    }
-
-    pub(crate) fn first_current(&self, prefix: &[u8]) -> Result<Option<super::Entry>, Error> {
-        match self.state.range(prefix, None, 1, super::Payload::inline)? {
-            Reply::Range { entries, .. } => Ok(entries.into_iter().next()),
-            _ => unreachable!("state range returned a different reply"),
-        }
-    }
-
-    /// The caller keeps its own durable operation ID in the transaction's keys.
-    pub(crate) fn internal_txn(&mut self, txn: Txn) -> ResponseBody {
-        self.refresh()?;
-        self.commit(self.internal_id()?, txn)
-    }
-
-    fn internal_id(&self) -> Result<u64, Error> {
-        let mut id = u64::MAX - self.state.last_key;
-        while self.state.requests.contains_key(&id) || self.state.leases.requests.contains_key(&id)
-        {
-            id = id.checked_sub(1).ok_or(Error::Exhausted)?;
-        }
-        Ok(id)
-    }
-
-    pub(crate) fn commit_appends(
-        &mut self,
-        txn: Txn,
-        mut appends: Vec<JournalAppend>,
-    ) -> Result<(), Error> {
-        // The caller already holds the catalog lock and performed a read
-        // barrier. PublishAppends checks that every encoded position is next.
-        let id = self.internal_id()?;
-        txn.validate()?;
-        let fingerprint = txn.fingerprint()?;
-        let result = self.state.evaluate(&txn)?;
-        let sequence = self.state.last_key.checked_add(1).ok_or(Error::Exhausted)?;
-        let journal = Journal::V1 {
-            request_id: id,
-            txn,
-            result,
-        };
-        appends.push(JournalAppend {
-            key: BlobKey {
-                tablet: self.tablet,
-                key: sequence,
-            },
-            epoch: self.epoch,
-            bytes: postcard::to_allocvec(&journal).map_err(|_| Error::InvalidInput)?,
-        });
-        self.reconcile = true;
-        self.storage.publish_appends(appends)?;
-        let Journal::V1 { txn, .. } = journal else {
-            unreachable!("catalog writes use the transaction journal format");
-        };
-        self.state.apply(sequence, id, fingerprint, txn, result);
-        self.reconcile = false;
-        Ok(())
     }
 
     fn compact(&mut self, snapshot_key: u64) -> ResponseBody {
@@ -759,7 +650,7 @@ impl Tablet {
     }
 
     pub(crate) fn leases_need_attention(&self) -> bool {
-        self.kv && (self.reconcile || self.state.leases.next().is_some())
+        self.reconcile || self.state.leases.next().is_some()
     }
 
     pub(crate) fn maintain_leases(&mut self) -> Result<(), Error> {
@@ -833,7 +724,7 @@ impl Tablet {
     }
 }
 
-fn unix_ms() -> Result<u64, Error> {
+pub(super) fn unix_ms() -> Result<u64, Error> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Unavailable)?;

@@ -8,9 +8,8 @@ const SHARD_QUEUE: usize = 3;
 
 pub(super) type Response = mpsc::Receiver<Result<Reply, Error>>;
 type OwnerQueue = (Target, mpsc::SyncSender<Command>);
-pub(super) type PreparedAppend = (
-    crate::blobstorage::JournalAppend,
-    kv::TxnResult,
+pub(super) type Prepared = (
+    kv::local::PreparedResult,
     crate::datashard::Maintenance,
     u64,
 );
@@ -28,10 +27,16 @@ pub(super) enum Operation {
     },
     Raw(kv::Request),
     Stats,
-    PrepareAppend {
+    Prepare {
+        attempt: u64,
         request_id: u64,
         txn: kv::Txn,
-        reply: mpsc::SyncSender<PreparedAppend>,
+        reply: mpsc::SyncSender<Prepared>,
+    },
+    Finish {
+        attempt: u64,
+        request_id: u64,
+        decision: Option<kv::local::PreparedResult>,
     },
     FindSplit {
         bytes: u64,
@@ -186,9 +191,7 @@ impl Owner {
                 io_bytes_per_sec: self.options.compaction_bytes_per_sec,
             },
         )?;
-        let (revision, stored) = read(tablet.handle(kv::Request::Get {
-            key: SHARD_SCHEMA.to_vec(),
-        }))?;
+        let (revision, stored) = tablet.open_schema(SHARD_SCHEMA)?;
         match stored {
             Some(stored) if target.matches(decode(&stored.value)?) => (),
             None if revision == 0 => {
@@ -329,15 +332,23 @@ impl Owner {
                     Reply::Transaction(result)
                 })
             }
-            Operation::PrepareAppend {
+            Operation::Prepare {
+                attempt,
                 request_id,
                 txn,
                 reply,
             } => {
-                let (append, result) = shard.prepare_append(request_id, txn)?;
-                let _ = reply.send((append, result, maintenance, timing.shard_queue_micros));
-                // Just a completion signal for the owner queue.
-                Ok(Reply::Transaction(result))
+                let prepared = shard.prepare_txn(attempt, request_id, txn)?;
+                let _ = reply.send((prepared, maintenance, timing.shard_queue_micros));
+                Ok(Reply::Transaction(prepared.result))
+            }
+            Operation::Finish {
+                attempt,
+                request_id,
+                decision,
+            } => {
+                shard.finish_txn(attempt, request_id, decision)?;
+                Ok(Reply::Table(table.clone()))
             }
             Operation::Stats => {
                 let (checkpoint_through, runs, row_blocks, memtable_bytes, flushing) =
@@ -370,8 +381,8 @@ impl Owner {
             Operation::Copy { left, right } => {
                 shard.finish_flush()?;
                 // An earlier caller may have lost its append reply. Fence
-                // the old epoch before capture so any late append either
-                // appears in recovery or is rejected by BlobStorage.
+                // the old generation before capture so recovery resolves
+                // any pending direct journal append before copying rows.
                 *shard = self.open(&self.target)?;
                 for child in [left, right] {
                     let start = row_key(child.start);

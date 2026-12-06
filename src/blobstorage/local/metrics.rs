@@ -22,10 +22,24 @@ pub(crate) enum Timer {
     KvCheckpointStage,
     KvCheckpointPublish,
     KvShardQueue,
+    RaftCheckpoint,
+    RaftReadIndex,
+    KvRecoverSst,
+    KvJournalFetch,
+    KvBlockFetch,
+    KvBlockFetchBytes,
+    RaftCheckpointEncode,
+    RaftCheckpointPersist,
+    RaftCheckpointInstall,
+    KvJournalBlock,
+    KvJournalRecover,
+    KvJournalReadBarrier,
+    KvJournalAccept,
+    KvJournalReplicaAccept,
 }
 
 impl Timer {
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 29] = [
         "raft_queue",
         "put_prepare",
         "vdisk_lock",
@@ -41,6 +55,20 @@ impl Timer {
         "kv_checkpoint_stage",
         "kv_checkpoint_publish",
         "kv_shard_queue",
+        "raft_checkpoint",
+        "raft_read_index",
+        "kv_recover_sst",
+        "kv_journal_fetch",
+        "kv_block_fetch",
+        "kv_block_fetch_bytes",
+        "raft_checkpoint_encode",
+        "raft_checkpoint_persist",
+        "raft_checkpoint_install",
+        "kv_journal_block",
+        "kv_journal_recover",
+        "kv_journal_read_barrier",
+        "kv_journal_accept",
+        "kv_journal_replica_accept",
     ];
 
     pub(crate) fn record(self, start: Instant) {
@@ -52,7 +80,7 @@ impl Timer {
         self.record_value(micros);
     }
 
-    fn record_value(self, value: u64) {
+    pub(crate) fn record_value(self, value: u64) {
         let index = (u64::BITS - value.leading_zeros()) as usize;
         TIMERS[self as usize][index.min(BUCKETS - 1)].fetch_add(1, Relaxed);
     }
@@ -74,10 +102,14 @@ pub(super) enum Failure {
     ReplicaQuorum,
     PublishUnknown,
     ReplicaQueueFull,
+    RaftControlFull,
+    RaftQueueExpired,
+    RaftPendingFull,
+    InvalidSnapshot,
 }
 
 impl Failure {
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 13] = [
         "client_busy",
         "peer_busy",
         "raft_queue_full",
@@ -87,6 +119,10 @@ impl Failure {
         "replica_quorum",
         "publish_unknown",
         "vdisk_queue_full",
+        "raft_control_full",
+        "raft_queue_expired",
+        "raft_pending_full",
+        "raft_invalid_snapshot",
     ];
 
     pub(super) fn increment(self) {
@@ -100,8 +136,8 @@ static FAILURES: [AtomicU64; Failure::NAMES.len()] =
     [const { AtomicU64::new(0) }; Failure::NAMES.len()];
 
 /// Process lifetime counters. Bucket zero covers 0. Bucket i covers
-/// [2^(i-1), 2^i), in microseconds except for `vdisk_batch_records` and
-/// `vdisk_batch_bytes`. The final bucket is open-ended.
+/// [2^(i-1), 2^i), in microseconds except for `vdisk_batch_records`,
+/// `vdisk_batch_bytes`, and `kv_block_fetch_bytes`. The final bucket is open-ended.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metrics {
     // The existing wire field also carries the named batch histograms.

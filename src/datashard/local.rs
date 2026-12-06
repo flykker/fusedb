@@ -1,3 +1,4 @@
+mod catalog;
 mod distributed;
 mod split;
 mod worker;
@@ -20,9 +21,10 @@ use super::{
 use crate::blobstorage::local as rpc;
 use crate::kv::{
     self,
-    local::{BlockCache, SstOptions, SstTablet, Tablet},
+    local::{BlockCache, SstOptions, SstTablet},
 };
 use crate::local_rpc;
+use catalog::CatalogTablet;
 
 pub(crate) const CATALOG: u64 = 1 << 63;
 const NEXT: &[u8] = b"next";
@@ -101,7 +103,7 @@ pub(crate) fn serve_on(
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        match Tablet::open(storage.clone(), CATALOG) {
+        match CatalogTablet::open(storage.clone()) {
             Ok(tablet) => break tablet,
             Err(
                 kv::Error::Unavailable | kv::Error::OutcomeUnknown | kv::Error::StaleEpoch { .. },
@@ -118,7 +120,7 @@ pub(crate) fn serve_on(
         next_maintenance: Instant::now(),
         snapshot_entries: options.snapshot_entries,
         batch: ReadBatch::default(),
-        uncertain_append: None,
+        uncertain_coordination: false,
     });
     let shards = worker::Shards::new(storage.clone(), options);
     let (split_wake, split_work) = mpsc::sync_channel(1);
@@ -160,12 +162,7 @@ pub(crate) fn serve_on(
         thread::Builder::new()
             .name("datashard-catalog".into())
             .spawn_scoped(scope, move || {
-                coordinator.coordinate(
-                    kv::local::Storage::new(storage),
-                    split_work,
-                    running,
-                    options.auto_split_bytes,
-                );
+                coordinator.coordinate(storage, split_work, running, options.auto_split_bytes);
             })?;
         let mut sessions = super::pg::Sessions::default();
         let result = (|| {
@@ -226,11 +223,11 @@ pub(super) struct Service {
 }
 
 struct Catalog {
-    catalog: Tablet,
+    catalog: CatalogTablet,
     next_maintenance: Instant,
     snapshot_entries: u64,
     batch: ReadBatch,
-    uncertain_append: Option<(u64, u64)>,
+    uncertain_coordination: bool,
 }
 
 #[derive(Default)]
@@ -264,10 +261,7 @@ impl ReadBatch {
 impl Service {
     fn lock_catalog(&self) -> Result<MutexGuard<'_, Catalog>, Error> {
         let mut lock = self.catalog.lock().map_err(|_| UNAVAILABLE)?;
-        if let Some((epoch, id)) = lock.uncertain_append {
-            lock.catalog.fence_uncertain_append(epoch, id)?;
-            lock.uncertain_append = None;
-        }
+        self.recover_distributed(&mut lock)?;
         Ok(lock)
     }
 
@@ -826,13 +820,6 @@ fn compare(key: Vec<u8>, mod_revision: u64) -> kv::Compare {
 
 fn store(key: Vec<u8>, value: Vec<u8>) -> kv::Mutation {
     kv::Mutation::Put { key, value }
-}
-
-fn read(response: kv::local::ResponseBody) -> Result<(u64, Option<kv::Entry>), Error> {
-    match response? {
-        kv::Reply::Get { revision, entry } => Ok((revision, entry)),
-        _ => Err(Error::CorruptMetadata),
-    }
 }
 
 fn write(response: kv::local::ResponseBody) -> Result<kv::TxnResult, Error> {

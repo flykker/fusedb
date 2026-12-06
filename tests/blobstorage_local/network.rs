@@ -1,12 +1,8 @@
 use super::*;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use protobuf::Message as _;
-use raft::eraftpb::{Message, MessageType};
 use tokio_postgres::NoTls;
 use tokio_postgres::types::Type as PgType;
 use tonic::transport::{Channel, Endpoint, Server};
@@ -15,6 +11,1244 @@ use tonic::{Request as RpcRequest, Response as RpcResponse, Status, Streaming};
 fn reserve(ip: &str) -> TcpListener {
     TcpListener::bind((ip, 0)).unwrap()
 }
+
+async fn journal_ready(addr: SocketAddr) -> kv::grpc::Client {
+    let client = kv::grpc::Client::connect_lazy(addr).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while client.get(b"key".to_vec()).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+}
+
+#[test]
+fn placed_journal_recovers_on_member_four_and_rejects_unassigned_disks() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = [Member::One, Member::Two, Member::Three, Member::Four];
+    let lanes = members.map(|_| std::array::from_fn::<_, 4, _>(|_| reserve("127.0.0.1")));
+    let addresses = lanes.each_ref().map(|row| {
+        row.each_ref()
+            .map(|listener| listener.local_addr().unwrap())
+    });
+    let mut nodes = members.map(|member| {
+        let root = dir.path().join(id(member));
+        local::init_member(&root, member).unwrap();
+        TcpCluster::write_routes(&root, &addresses);
+        std::fs::write(root.join("journal-placement.conf"), "42 1 2 4\n").unwrap();
+        Cluster {
+            root,
+            children: [None, None, None, None],
+            auto_gc: false,
+        }
+    });
+    let endpoints = [reserve("127.0.0.1"), reserve("127.0.0.1")];
+    let [initial, replacement] = endpoints
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    drop(lanes);
+    drop(endpoints);
+    nodes[0].start_with(
+        Member::One,
+        &["--kv", &initial.to_string(), "42", "--kv-quorum-journal"],
+    );
+    nodes[1].start(Member::Two);
+    nodes[2].start(Member::Three);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let key = b"key".to_vec();
+    let value = vec![42; 64 * 1024];
+    let saved = runtime.block_on(async {
+        let owner = journal_ready(initial).await;
+        let saved = owner.put(42, key.clone(), value.clone()).await.unwrap();
+        for audit in [false, true] {
+            assert!(matches!(
+                owner.repair_journal(42, 3, None, audit).await,
+                Err(kv::grpc::CallError::Kv(kv::Error::InvalidInput))
+            ));
+        }
+        saved
+    });
+    nodes[3].start_with(
+        Member::Four,
+        &[
+            "--kv",
+            &replacement.to_string(),
+            "42",
+            "--kv-quorum-journal",
+            "--kv-standby-tablet",
+            "42",
+        ],
+    );
+    eventually(
+        || local::call(&nodes[3].root, Member::Four, &Request::Metrics).ok(),
+        "member 4 did not start",
+    );
+    runtime.block_on(async {
+        let standby = kv::grpc::Client::connect_lazy(replacement).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match standby.repair_journal(42, 4, None, true).await {
+                    Err(kv::grpc::CallError::Kv(kv::Error::Unavailable)) => break,
+                    Err(kv::grpc::CallError::Rpc(status))
+                        if status.code() == tonic::Code::Unavailable => {}
+                    other => panic!("standby audit before takeover: {other:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let owner = journal_ready(initial).await;
+        let repair = owner.repair_journal(42, 4, None, false).await.unwrap();
+        assert_eq!((repair.copied, repair.next), (1, None));
+    });
+    nodes[0].stop(Member::One);
+    runtime.block_on(async {
+        let owner = journal_ready(replacement).await;
+        assert_eq!(
+            owner.get(key.clone()).await.unwrap().entry.unwrap().value,
+            value
+        );
+        assert_eq!(owner.put(42, key, value).await.unwrap(), saved);
+    });
+    nodes[3].stop(Member::Four);
+    let root = &nodes[3].root;
+    std::fs::write(root.join("journal-placement.conf"), "42 1 3 4\n").unwrap();
+    let failed = Command::new(env!("CARGO_BIN_EXE_fusedb"))
+        .arg("serve")
+        .arg(root)
+        .arg("4")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("journal placement differs from disk")
+    );
+}
+
+#[test]
+fn populated_kv_journal_migrates_to_four_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let target = dir.path().join("target");
+    let endpoints = [reserve("127.0.0.1"), reserve("127.0.0.1")];
+    let [old, new] = endpoints
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap());
+    drop(endpoints);
+    let mut source = Cluster::start_all_with(
+        source,
+        false,
+        &[
+            "--kv",
+            &old.to_string(),
+            "42",
+            "--kv-quorum-journal",
+            "--kv-split",
+            "b",
+            "43",
+            "--kv-split",
+            "c",
+            "44",
+            "--kv-split",
+            "d",
+            "45",
+            "--kv-snapshot-entries",
+            "4",
+        ],
+    );
+    local::init(&target).unwrap();
+    let fourth: [TcpListener; 4] = std::array::from_fn(|_| reserve("127.0.0.1"));
+    let mut routes: Vec<_> = Member::ALL
+        .into_iter()
+        .map(|member| local::endpoints(&target, member).unwrap())
+        .collect();
+    routes.push(fourth.each_ref().map(|socket| socket.local_addr().unwrap()));
+    TcpCluster::write_routes(&target, &routes);
+    let maps = [
+        (42, [1, 2, 3]),
+        (43, [1, 2, 4]),
+        (44, [1, 3, 4]),
+        (45, [2, 3, 4]),
+    ];
+    std::fs::write(
+        target.join("journal-placement.conf"),
+        "42 1 2 3\n43 1 2 4\n44 1 3 4\n45 2 3 4\n",
+    )
+    .unwrap();
+    drop(fourth);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bytes = |prefix, version| {
+        (0..64 * 1024)
+            .map(|i| (i as u8).wrapping_add(prefix).wrapping_mul(version))
+            .collect::<Vec<_>>()
+    };
+    let repair = |tablet, node, head| async move {
+        let client = kv::grpc::Client::connect_lazy(old).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match client.repair_journal(tablet, node, None, false).await {
+                    Ok(page) if page.checkpoint == 4 => {
+                        assert_eq!((page.head, page.next), (head, None));
+                        assert_eq!(page.missing, page.copied);
+                        break;
+                    }
+                    Ok(_) | Err(kv::grpc::CallError::Kv(kv::Error::Unavailable)) => (),
+                    Err(error) => panic!("journal check for {tablet}/{node}: {error:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    let saved = runtime.block_on(async {
+        let owner = journal_ready(old).await;
+        let mut saved = Vec::new();
+        for (prefix, (tablet, _)) in (b'a'..=b'd').zip(maps) {
+            let key = vec![prefix, b'0'];
+            let initial = owner.put(1, key.clone(), bytes(prefix, 1)).await.unwrap();
+            let lease = owner.grant_lease(2, key.clone(), 120_000).await.unwrap();
+            let attached = owner
+                .put_with_lease(3, key.clone(), bytes(prefix, 2), lease.lease_id)
+                .await
+                .unwrap();
+            owner
+                .put(4, vec![prefix, b'1'], vec![prefix])
+                .await
+                .unwrap();
+            for node in 1..=3 {
+                repair(tablet, node, 4).await;
+            }
+            owner
+                .put(5, vec![prefix, b'2'], bytes(prefix, 3))
+                .await
+                .unwrap();
+            for node in 1..=3 {
+                repair(tablet, node, 5).await;
+            }
+            saved.push((initial, lease, attached));
+        }
+        saved
+    });
+    let source_root = source.root.clone();
+    let migrate = || {
+        Command::new(env!("CARGO_BIN_EXE_fusedb"))
+            .arg("migrate-kv-journal")
+            .arg(&target)
+            .args([&source_root; 3])
+            .output()
+            .unwrap()
+    };
+    assert!(
+        !migrate().status.success(),
+        "migration opened a live source"
+    );
+    for member in Member::ALL {
+        source.stop(member);
+    }
+    let result = migrate();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let mut target = Cluster {
+        root: target,
+        children: [None, None, None, None],
+        auto_gc: false,
+    };
+    let start = |target: &mut Cluster, first_addr: SocketAddr| {
+        target.start_with(
+            Member::One,
+            &[
+                "--kv",
+                &first_addr.to_string(),
+                "42",
+                "--kv-quorum-journal",
+                "--kv-snapshot-entries",
+                "4",
+            ],
+        );
+        target.start(Member::Two);
+        target.start(Member::Three);
+        target.start_with(
+            Member::Four,
+            &[
+                "--kv",
+                &new.to_string(),
+                "43",
+                "--kv-quorum-journal",
+                "--kv-split",
+                "c",
+                "44",
+                "--kv-split",
+                "d",
+                "45",
+                "--kv-snapshot-entries",
+                "4",
+            ],
+        );
+    };
+    // The first tablet stays on the old three members. The other three are
+    // recovered by member 4, including after a full restart.
+    for run in 0..2 {
+        let first = reserve("127.0.0.1");
+        let first_addr = first.local_addr().unwrap();
+        drop(first);
+        start(&mut target, first_addr);
+        runtime.block_on(async {
+            for (index, ((tablet, nodes), (initial, lease, attached))) in
+                maps.into_iter().zip(&saved).enumerate()
+            {
+                let owner = journal_ready(if index == 0 { first_addr } else { new }).await;
+                let prefix = b'a' + index as u8;
+                let key = vec![prefix, b'0'];
+                assert_eq!(
+                    owner.get(key.clone()).await.unwrap().entry.unwrap().value,
+                    bytes(prefix, 2)
+                );
+                assert_eq!(
+                    owner
+                        .get_at(key.clone(), 1)
+                        .await
+                        .unwrap()
+                        .entry
+                        .unwrap()
+                        .value,
+                    bytes(prefix, 1)
+                );
+                assert_eq!(
+                    owner
+                        .get(vec![prefix, b'1'])
+                        .await
+                        .unwrap()
+                        .entry
+                        .unwrap()
+                        .value,
+                    vec![prefix]
+                );
+                assert_eq!(
+                    owner
+                        .get(vec![prefix, b'2'])
+                        .await
+                        .unwrap()
+                        .entry
+                        .unwrap()
+                        .value,
+                    bytes(prefix, 3)
+                );
+                assert_eq!(
+                    &owner.put(1, key.clone(), bytes(prefix, 1)).await.unwrap(),
+                    initial
+                );
+                assert_eq!(
+                    &owner.grant_lease(2, key.clone(), 120_000).await.unwrap(),
+                    lease
+                );
+                assert_eq!(
+                    &owner
+                        .put_with_lease(3, key, bytes(prefix, 2), lease.lease_id)
+                        .await
+                        .unwrap(),
+                    attached
+                );
+                if run == 1 {
+                    for node in nodes {
+                        let page = tokio::time::timeout(Duration::from_secs(15), async {
+                            loop {
+                                match owner.repair_journal(tablet, node, None, true).await {
+                                    Ok(page) => break page,
+                                    Err(kv::grpc::CallError::Kv(kv::Error::Unavailable)) => {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                    Err(error) => panic!("audit for {tablet}/{node}: {error:?}"),
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|_| panic!("audit for {tablet}/{node} timed out"));
+                        assert_eq!(
+                            (
+                                page.head,
+                                page.checkpoint,
+                                page.missing,
+                                page.copied,
+                                page.next
+                            ),
+                            (5, 4, 0, 0, None)
+                        );
+                    }
+                }
+            }
+        });
+        for member in [Member::One, Member::Two, Member::Three, Member::Four] {
+            target.stop(member);
+        }
+    }
+}
+
+#[test]
+fn quorum_journal_repairs_checkpoint_and_records_before_full_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = reserve("127.0.0.1");
+    let addr = first.local_addr().unwrap();
+    let endpoint = addr.to_string();
+    let options = [
+        "--kv",
+        &endpoint,
+        "42",
+        "--kv-quorum-journal",
+        "--kv-snapshot-entries",
+        "4",
+    ];
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    drop(first);
+    cluster.nodes[0].start_with(Member::One, &options);
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let key = b"key".to_vec();
+    let original = vec![7; 64 * 1024];
+    let newest = vec![9; 64 * 1024];
+    let (initial, lease, attached) = runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        let initial = owner.put(1, key.clone(), original.clone()).await.unwrap();
+        let lease = owner.grant_lease(2, key.clone(), 120_000).await.unwrap();
+        let attached = owner
+            .put_with_lease(3, key.clone(), newest.clone(), lease.lease_id)
+            .await
+            .unwrap();
+        owner.put(4, b"small".to_vec(), vec![4]).await.unwrap();
+        (initial, lease, attached)
+    });
+    cluster.start(Member::Three);
+
+    let snapshot = runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(page) = owner.repair_journal(42, 3, None, true).await
+                    && page.checkpoint >= 4
+                {
+                    assert_eq!((page.head, page.checkpoint), (4, 4));
+                    assert!(page.missing >= 3, "{page:?}");
+                    assert_eq!(page.copied, 0);
+                    break page.checkpoint;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap()
+    });
+    runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        owner.put(5, b"small".to_vec(), vec![5]).await.unwrap();
+        let page = owner.repair_journal(42, 3, None, false).await.unwrap();
+        assert_eq!(page.missing, page.copied);
+        assert!(page.copied >= 3 && page.next.is_none(), "{page:?}");
+    });
+    for member in Member::ALL {
+        cluster.stop(member);
+    }
+
+    // Recover from every pair, including both pairs with the repaired disk.
+    for (serving, peer, offline) in [
+        (Member::Three, Member::Two, Member::One),
+        (Member::One, Member::Three, Member::Two),
+        (Member::Two, Member::One, Member::Three),
+    ] {
+        cluster.start(peer);
+        let listener = reserve("127.0.0.1");
+        let recovered_addr = listener.local_addr().unwrap();
+        drop(listener);
+        cluster.nodes[serving as usize].start_with(
+            serving,
+            &[
+                "--kv",
+                &recovered_addr.to_string(),
+                "42",
+                "--kv-quorum-journal",
+                "--kv-snapshot-entries",
+                "4",
+            ],
+        );
+        let owner = runtime.block_on(journal_ready(recovered_addr));
+        cluster.start(offline);
+        runtime.block_on(async {
+            assert_eq!(
+                owner.get(key.clone()).await.unwrap().entry.unwrap().value,
+                newest
+            );
+            assert_eq!(
+                owner
+                    .get_at(key.clone(), 1)
+                    .await
+                    .unwrap()
+                    .entry
+                    .unwrap()
+                    .value,
+                original
+            );
+            assert_eq!(
+                owner.put(1, key.clone(), original.clone()).await.unwrap(),
+                initial
+            );
+            assert_eq!(
+                owner.grant_lease(2, key.clone(), 120_000).await.unwrap(),
+                lease
+            );
+            assert_eq!(
+                owner
+                    .put_with_lease(3, key.clone(), newest.clone(), lease.lease_id)
+                    .await
+                    .unwrap(),
+                attached
+            );
+            assert_eq!(
+                owner
+                    .get(b"small".to_vec())
+                    .await
+                    .unwrap()
+                    .entry
+                    .unwrap()
+                    .value,
+                vec![5]
+            );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                for target in 1..=3 {
+                    loop {
+                        match owner.repair_journal(42, target, None, true).await {
+                            Ok(page) => {
+                                assert_eq!(
+                                    (
+                                        page.head,
+                                        page.checkpoint,
+                                        page.missing,
+                                        page.copied,
+                                        page.next
+                                    ),
+                                    (5, snapshot, 0, 0, None)
+                                );
+                                break;
+                            }
+                            Err(kv::grpc::CallError::Kv(kv::Error::Unavailable)) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await
+                            }
+                            Err(error) => panic!("unexpected audit error: {error:?}"),
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        });
+        for member in Member::ALL {
+            cluster.stop(member);
+        }
+    }
+}
+
+#[test]
+fn quorum_journal_recovers_after_only_one_checkpoint_receipt() {
+    use kv::grpc::CallError;
+    use redb::ReadableDatabase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    let proxy_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (attempted, attempts) = mpsc::channel();
+    let mut routes = cluster.addresses;
+    routes[slot(Member::Two)][2] = publish_proxy(
+        &proxy_runtime,
+        routes[slot(Member::Two)][2],
+        PublishFault::RejectJournalCheckpoint { attempted },
+    );
+    TcpCluster::write_routes(&cluster.node(Member::One).root, &routes);
+
+    let first = reserve("127.0.0.1");
+    let second = reserve("127.0.0.2");
+    let first_addr = first.local_addr().unwrap();
+    let second_addr = second.local_addr().unwrap();
+    let first_endpoint = first_addr.to_string();
+    let second_endpoint = second_addr.to_string();
+    let options = |endpoint| {
+        [
+            "--kv",
+            endpoint,
+            "42",
+            "--kv-quorum-journal",
+            "--kv-snapshot-entries",
+            "8",
+        ]
+    };
+    drop(first);
+    cluster.nodes[0].start_with(Member::One, &options(&first_endpoint));
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let overwrite = |byte| kv::Txn {
+        success: (0..16)
+            .map(|slot| kv::Mutation::Put {
+                key: vec![b'k', slot],
+                value: vec![byte; 64 * 1024],
+            })
+            .collect(),
+        ..kv::Txn::default()
+    };
+    let last = runtime.block_on(async {
+        let owner = journal_ready(first_addr).await;
+        let mut last = None;
+        for step in 1..=8u8 {
+            last = Some(owner.txn(step.into(), overwrite(step)).await.unwrap());
+        }
+        last.unwrap()
+    });
+    attempts.recv_timeout(Duration::from_secs(10)).unwrap();
+    runtime.block_on(async {
+        let owner = journal_ready(first_addr).await;
+        assert!(matches!(
+            owner.repair_journal(42, 1, None, true).await,
+            Err(CallError::Kv(kv::Error::Unavailable))
+        ));
+    });
+
+    // The first owner completed its local install while the proxy rejected
+    // the second. Stop both processes before inspecting the durable state.
+    cluster.stop(Member::One);
+    cluster.stop(Member::Two);
+    type Payload = (u64, [u8; 32], u64, &'static [u8]);
+    let inspect = |cluster: &TcpCluster, member| {
+        let db = redb::Database::open(
+            cluster
+                .node(member)
+                .root
+                .join(format!("member-{}", id(member)))
+                .join("tablet-journal.redb"),
+        )
+        .unwrap();
+        let read = db.begin_read().unwrap();
+        let checkpoints = read
+            .open_table(redb::TableDefinition::<u64, (u64, Payload)>::new(
+                "checkpoint-v2",
+            ))
+            .unwrap();
+        let records = read
+            .open_table(redb::TableDefinition::<(u64, u64), (u64, u64, Payload)>::new("record-v3"))
+            .unwrap();
+        (
+            checkpoints.get(42).unwrap().map(|row| row.value().0),
+            records.get((42, 1)).unwrap().is_some(),
+        )
+    };
+    assert_eq!(inspect(&cluster, Member::One), (Some(8), true));
+    assert_eq!(inspect(&cluster, Member::Two), (None, true));
+
+    cluster.start(Member::One);
+    drop(second);
+    cluster.nodes[1].start_with(Member::Two, &options(&second_endpoint));
+    runtime.block_on(async {
+        let owner = journal_ready(second_addr).await;
+        assert_eq!(
+            owner.get(vec![b'k', 0]).await.unwrap().entry.unwrap().value,
+            vec![8; 64 * 1024]
+        );
+        assert_eq!(owner.txn(8, overwrite(8)).await.unwrap(), last);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match owner.repair_journal(42, 2, None, true).await {
+                    Ok(page) => {
+                        assert_eq!(
+                            (page.head, page.checkpoint, page.missing, page.next),
+                            (8, 8, 0, None)
+                        );
+                        break;
+                    }
+                    Err(CallError::Kv(kv::Error::Unavailable)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await
+                    }
+                    Err(error) => panic!("unexpected audit error: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    });
+    cluster.stop(Member::Two);
+    cluster.stop(Member::One);
+    assert_eq!(inspect(&cluster, Member::One), (Some(8), false));
+    assert_eq!(inspect(&cluster, Member::Two), (Some(8), false));
+}
+
+#[test]
+fn quorum_journal_collects_overwritten_records_and_repairs_live_history() {
+    use kv::grpc::CallError;
+    use redb::ReadableDatabase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = reserve("127.0.0.1");
+    let addr = listener.local_addr().unwrap();
+    let endpoint = addr.to_string();
+    let options = [
+        "--kv",
+        &endpoint,
+        "42",
+        "--kv-quorum-journal",
+        "--kv-snapshot-entries",
+        "4",
+    ];
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    drop(listener);
+    cluster.nodes[0].start_with(Member::One, &options);
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let value = |revision, slot| vec![revision ^ slot; 64 * 1024];
+    let key = |slot| vec![b'k', slot];
+    let overwrite = |revision| kv::Txn {
+        success: (0..16)
+            .map(|slot| kv::Mutation::Put {
+                key: key(slot),
+                value: value(revision, slot),
+            })
+            .collect(),
+        ..kv::Txn::default()
+    };
+
+    let tail = runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        owner.put(1, b"anchor".to_vec(), value(1, 0)).await.unwrap();
+        for revision in 2..=12 {
+            owner
+                .txn(revision.into(), overwrite(revision))
+                .await
+                .unwrap();
+            if revision % 4 == 0 {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match owner.repair_journal(42, 1, None, true).await {
+                            Ok(page) if page.checkpoint == u64::from(revision) => {
+                                assert_eq!((page.missing, page.copied, page.next), (0, 0, None));
+                                break;
+                            }
+                            Ok(_) | Err(CallError::Kv(kv::Error::Unavailable)) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            Err(error) => panic!("unexpected audit error: {error:?}"),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+        owner.txn(13, overwrite(13)).await.unwrap()
+    });
+
+    cluster.start(Member::Three);
+    runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match owner.repair_journal(42, 3, None, false).await {
+                    Ok(page) => {
+                        assert_eq!((page.head, page.checkpoint, page.next), (13, 12, None));
+                        assert_eq!(page.missing, page.copied);
+                        let audit = owner.repair_journal(42, 3, None, true).await.unwrap();
+                        assert_eq!((audit.missing, audit.copied), (0, 0));
+                        break;
+                    }
+                    Err(CallError::Kv(kv::Error::Unavailable)) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => panic!("unexpected repair error: {error:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+    });
+    for member in Member::ALL {
+        cluster.stop(member);
+        let disk = cluster
+            .node(member)
+            .root
+            .join(format!("member-{}", id(member)))
+            .join("tablet-journal.redb");
+        let db = redb::Database::open(disk).unwrap();
+        let read = db.begin_read().unwrap();
+        type Payload = (u64, [u8; 32], u64, &'static [u8]);
+        let records = read
+            .open_table(redb::TableDefinition::<(u64, u64), (u64, u64, Payload)>::new("record-v3"))
+            .unwrap();
+        let (_, _, (_, _, anchor, _)) = records.get((42, 1)).unwrap().unwrap().value();
+        let (_, _, (_, _, history, _)) = records.get((42, 11)).unwrap().unwrap().value();
+        assert!(records.get((42, 2)).unwrap().is_none());
+        let payloads = fusedb::VDisk::open(
+            cluster
+                .node(member)
+                .root
+                .join(format!("member-{}", id(member)))
+                .join("tablet-journal-segments"),
+        )
+        .unwrap();
+        for id in [anchor, history] {
+            assert_ne!(id, 0);
+            assert!(payloads.get(id).unwrap().is_some());
+        }
+    }
+
+    cluster.start(Member::Two);
+    cluster.nodes[2].start_with(Member::Three, &options);
+    runtime.block_on(async {
+        let owner = journal_ready(addr).await;
+        assert!(matches!(
+            owner.get_at(key(0), 2).await,
+            Err(CallError::Kv(kv::Error::RevisionCompacted { .. }))
+        ));
+        for slot in 0..16 {
+            assert_eq!(
+                owner.get(key(slot)).await.unwrap().entry.unwrap().value,
+                value(13, slot)
+            );
+            assert_eq!(
+                owner
+                    .get_at(key(slot), 11)
+                    .await
+                    .unwrap()
+                    .entry
+                    .unwrap()
+                    .value,
+                value(11, slot)
+            );
+        }
+        assert_eq!(
+            owner
+                .get(b"anchor".to_vec())
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            value(1, 0)
+        );
+        assert_eq!(owner.txn(13, overwrite(13)).await.unwrap(), tail);
+    });
+}
+
+#[test]
+fn quorum_journal_blocks_previous_owner_and_replays_after_restart() {
+    use fusedb::kv::grpc::{CallError, Client};
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = reserve("127.0.0.1");
+    let second = reserve("127.0.0.2");
+    let (first_addr, second_addr) = (first.local_addr().unwrap(), second.local_addr().unwrap());
+    let first_endpoint = first_addr.to_string();
+    let second_endpoint = second_addr.to_string();
+    let first_options = ["--kv", &first_endpoint, "42", "--kv-quorum-journal"];
+    let second_options = ["--kv", &second_endpoint, "42", "--kv-quorum-journal"];
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    drop(first);
+    cluster.nodes[0].start_with(Member::One, &first_options);
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let old = runtime.block_on(journal_ready(first_addr));
+    let key = b"key".to_vec();
+    let first_value = vec![7; 64 * 1024];
+    let first_result = runtime
+        .block_on(old.put(1, key.clone(), first_value.clone()))
+        .unwrap();
+
+    cluster.start(Member::Three);
+    cluster.stop(Member::Two);
+    drop(second);
+    cluster.nodes[1].start_with(Member::Two, &second_options);
+    let new = runtime.block_on(journal_ready(second_addr));
+    runtime.block_on(async {
+        assert!(matches!(
+            old.get(key.clone()).await,
+            Err(CallError::Kv(kv::Error::StaleEpoch { .. }))
+        ));
+        assert!(matches!(
+            old.put(2, key.clone(), vec![99]).await,
+            Err(CallError::Kv(kv::Error::StaleEpoch { .. }))
+        ));
+        assert_eq!(
+            new.put(1, key.clone(), first_value.clone()).await.unwrap(),
+            first_result
+        );
+        assert!(matches!(
+            new.put(1, key.clone(), vec![99]).await,
+            Err(CallError::Kv(kv::Error::RequestConflict))
+        ));
+        assert_eq!(
+            new.put(2, key.clone(), vec![11; 64 * 1024])
+                .await
+                .unwrap()
+                .revision,
+            2
+        );
+    });
+
+    for member in Member::ALL {
+        cluster.stop(member);
+    }
+    // The restart recovers from a quorum that excludes the most recent owner.
+    cluster.start(Member::Three);
+    cluster.nodes[0].start_with(Member::One, &first_options);
+    runtime.block_on(async {
+        let recovered = journal_ready(first_addr).await;
+        assert_eq!(
+            recovered
+                .get(key.clone())
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            vec![11; 64 * 1024]
+        );
+        assert_eq!(
+            recovered
+                .get_at(key.clone(), 1)
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            first_value
+        );
+        assert_eq!(
+            recovered.put(1, key.clone(), first_value).await.unwrap(),
+            first_result
+        );
+    });
+
+    // One disk may durably accept a record without a write quorum. It may
+    // neither acknowledge that write nor serve a linearizable read alone.
+    cluster.stop(Member::Three);
+    let pending_txn = kv::Txn {
+        compares: vec![kv::Compare {
+            key: key.clone(),
+            mod_revision: 2,
+        }],
+        success: vec![
+            kv::Mutation::Put {
+                key: key.clone(),
+                value: vec![13],
+            },
+            kv::Mutation::Put {
+                key: b"second".to_vec(),
+                value: vec![17],
+            },
+        ],
+        ..kv::Txn::default()
+    };
+    runtime.block_on(async {
+        let client = Client::connect_lazy(first_addr).unwrap();
+        assert!(matches!(
+            client.get(key.clone()).await,
+            Err(CallError::Kv(kv::Error::Unavailable))
+        ));
+        assert!(matches!(
+            client.txn(3, pending_txn.clone()).await,
+            Err(CallError::Kv(kv::Error::OutcomeUnknown))
+        ));
+    });
+    cluster.stop(Member::One);
+    cluster.start(Member::Three);
+    cluster.nodes[0].start_with(Member::One, &first_options);
+    runtime.block_on(async {
+        let recovered = journal_ready(first_addr).await;
+        assert_eq!(
+            recovered
+                .get(key.clone())
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            vec![13]
+        );
+        assert_eq!(
+            recovered
+                .get(b"second".to_vec())
+                .await
+                .unwrap()
+                .entry
+                .unwrap()
+                .value,
+            vec![17]
+        );
+        assert_eq!(
+            recovered.txn(3, pending_txn).await.unwrap(),
+            kv::TxnResult {
+                succeeded: true,
+                revision: 3,
+                changed: 2,
+            }
+        );
+    });
+}
+
+#[test]
+fn quorum_journal_replays_transaction_after_lost_client_reply() {
+    use kv::grpc::{CallError, wire as kv_wire};
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = reserve("127.0.0.1");
+    let third = reserve("127.0.0.3");
+    let (first_addr, third_addr) = (first.local_addr().unwrap(), third.local_addr().unwrap());
+    drop((first, third));
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    cluster.nodes[0].start_with(
+        Member::One,
+        &["--kv", &first_addr.to_string(), "42", "--kv-quorum-journal"],
+    );
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let txn = kv::Txn {
+        compares: vec![kv::Compare {
+            key: b"row/a".to_vec(),
+            mod_revision: 0,
+        }],
+        success: vec![
+            kv::Mutation::Put {
+                key: b"row/a".to_vec(),
+                value: vec![19; 64 * 1024],
+            },
+            kv::Mutation::Put {
+                key: b"row/b".to_vec(),
+                value: vec![23; 64 * 1024],
+            },
+        ],
+        failure: vec![kv::Mutation::Delete {
+            key: b"row/b".to_vec(),
+        }],
+    };
+    let (committed, observed) = mpsc::channel();
+    runtime.block_on(async {
+        journal_ready(first_addr).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxied = listener.local_addr().unwrap();
+        let target = Endpoint::from_shared(format!("http://{first_addr}"))
+            .unwrap()
+            .connect_lazy();
+        let proxy = tokio::spawn(async move {
+            Server::builder()
+                .add_service(kv_wire::key_value_server::KeyValueServer::new(
+                    DropTxnReply { target, committed },
+                ))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let client = kv::grpc::Client::connect_lazy(proxied).unwrap();
+        assert!(matches!(
+            client.txn(100, txn.clone()).await,
+            Err(CallError::Rpc(status)) if status.code() == tonic::Code::Unavailable
+        ));
+        proxy.abort();
+    });
+    let original = observed.try_recv().expect("the proxy did not see an ACK");
+    assert_eq!(
+        (original.succeeded, original.revision, original.changed),
+        (true, 1, 2)
+    );
+
+    // Power off both replicas that accepted the transaction. Recover from the
+    // restarted peer and a third member that never saw the write.
+    cluster.stop(Member::One);
+    cluster.stop(Member::Two);
+    cluster.start(Member::Two);
+    cluster.nodes[2].start_with(
+        Member::Three,
+        &["--kv", &third_addr.to_string(), "42", "--kv-quorum-journal"],
+    );
+    runtime.block_on(async {
+        let new = journal_ready(third_addr).await;
+        assert_eq!(
+            new.txn(100, txn).await.unwrap(),
+            kv::TxnResult {
+                succeeded: true,
+                revision: 1,
+                changed: 2,
+            }
+        );
+        let page = new.range(b"row/".to_vec(), None, 8).await.unwrap();
+        assert_eq!(page.revision, Some(1));
+        assert_eq!(page.entries.len(), 2);
+        for (entry, (key, byte)) in page
+            .entries
+            .into_iter()
+            .zip([(b"row/a", 19), (b"row/b", 23)])
+        {
+            assert_eq!(&entry.key, key);
+            assert_eq!(entry.value, vec![byte; 64 * 1024]);
+            assert_eq!(entry.mod_revision, 1);
+        }
+    });
+}
+
+#[test]
+fn quorum_journal_reads_disk_values_from_another_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = reserve("127.0.0.1");
+    let third = reserve("127.0.0.3");
+    let (first_addr, third_addr) = (first.local_addr().unwrap(), third.local_addr().unwrap());
+    drop((first, third));
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    cluster.nodes[0].start_with(
+        Member::One,
+        &["--kv", &first_addr.to_string(), "42", "--kv-quorum-journal"],
+    );
+    cluster.start(Member::Two);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let key = b"row/b".to_vec();
+    let prefix = b"row/".to_vec();
+    let from_failure = vec![42; 64 * 1024];
+    let leased = vec![79; 64 * 1024];
+    let txn = kv::Txn {
+        compares: vec![kv::Compare {
+            key: key.clone(),
+            mod_revision: 10,
+        }],
+        success: vec![kv::Mutation::Put {
+            key: key.clone(),
+            value: vec![1; 64 * 1024],
+        }],
+        failure: vec![kv::Mutation::Put {
+            key: key.clone(),
+            value: from_failure.clone(),
+        }],
+    };
+    let (original, put) = runtime.block_on(async {
+        let old = journal_ready(first_addr).await;
+        let original = old.txn(1, txn.clone()).await.unwrap();
+        assert_eq!((original.succeeded, original.revision), (false, 1));
+        let lease = old.grant_lease(2, key.clone(), 60_000).await.unwrap();
+        let put = old
+            .put_with_lease(3, key.clone(), leased.clone(), lease.lease_id)
+            .await
+            .unwrap();
+        // Move the head beyond both records so recovery does not re-accept
+        // either value on the replacement's local disk.
+        old.put(4, b"tail".to_vec(), vec![8]).await.unwrap();
+        (original, put)
+    });
+    cluster.stop(Member::One);
+    cluster.stop(Member::Two);
+    cluster.start(Member::Two);
+    cluster.nodes[2].start_with(
+        Member::Three,
+        &["--kv", &third_addr.to_string(), "42", "--kv-quorum-journal"],
+    );
+    runtime.block_on(async {
+        let new = journal_ready(third_addr).await;
+        assert_eq!(new.txn(1, txn).await.unwrap(), original);
+        assert_eq!(
+            new.put_with_lease(3, key.clone(), leased.clone(), put.lease_id)
+                .await
+                .unwrap(),
+            put
+        );
+        assert_eq!(
+            new.get(key.clone()).await.unwrap().entry.unwrap().value,
+            leased
+        );
+        let page = new.range_at(prefix.clone(), None, 8, 1).await.unwrap();
+        assert_eq!(page.revision, Some(1));
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].value, from_failure);
+
+        let mut watch = new.watch(prefix, Some(1)).await.unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(5), watch.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batch.events,
+            vec![kv::Event::Put(kv::Entry {
+                key,
+                value: leased,
+                mod_revision: put.revision,
+            })]
+        );
+    });
+}
+
+struct DropTxnReply {
+    target: Channel,
+    committed: mpsc::Sender<kv::grpc::wire::TxnReply>,
+}
+
+macro_rules! txn_reply_proxy {
+    ($($method:ident: $request:ident => $reply:ty),* $(,)?) => {
+        #[tonic::async_trait]
+        impl kv::grpc::wire::key_value_server::KeyValue for DropTxnReply {
+            type WatchStream = tokio_stream::Empty<Result<kv::grpc::wire::WatchReply, Status>>;
+
+            $(async fn $method(
+                &self,
+                _: RpcRequest<kv::grpc::wire::$request>,
+            ) -> Result<RpcResponse<$reply>, Status> {
+                Err(Status::unimplemented("test proxies only Txn"))
+            })*
+
+            async fn txn(
+                &self,
+                request: RpcRequest<kv::grpc::wire::TxnRequest>,
+            ) -> Result<RpcResponse<kv::grpc::wire::TxnReply>, Status> {
+                let reply = kv::grpc::wire::key_value_client::KeyValueClient::new(self.target.clone())
+                    .txn(request.into_inner())
+                    .await?;
+                self.committed.send(reply.into_inner()).unwrap();
+                Err(Status::unavailable("test dropped committed Txn reply"))
+            }
+        }
+    };
+}
+
+txn_reply_proxy!(
+    get: GetRequest => kv::grpc::wire::GetReply,
+    range: RangeRequest => kv::grpc::wire::RangeReply,
+    put: PutRequest => kv::grpc::wire::TxnReply,
+    delete: DeleteRequest => kv::grpc::wire::TxnReply,
+    watch: WatchRequest => Self::WatchStream,
+    lease: LeaseRequest => kv::grpc::wire::LeaseReply,
+    repair_journal: RepairJournalRequest => kv::grpc::wire::RepairJournalReply,
+);
 
 #[test]
 fn kv_grpc_migrates_legacy_snapshot_and_replays_disk_checkpoint_tail() {
@@ -586,6 +1820,8 @@ fn kv_grpc_routes_and_recovers_across_owner_transfer() {
             "101",
             "--kv-snapshot-entries",
             "2",
+            "--kv-cache-blocks",
+            "2",
             "--pg",
             &pg_addr.to_string(),
         ],
@@ -725,6 +1961,14 @@ fn kv_grpc_routes_and_recovers_across_owner_transfer() {
             },
             "KV owner did not publish its snapshot",
         );
+        // Read the checkpointed value twice to exercise the warm block path
+        // before the replacement owner fences this process.
+        for _ in 0..2 {
+            assert_eq!(
+                old.get(right.clone()).await.unwrap().entry.unwrap().value,
+                value
+            );
+        }
         cluster.stop(Member::Two);
         cluster.start_with(
             Member::Two,
@@ -738,7 +1982,7 @@ fn kv_grpc_routes_and_recovers_across_owner_transfer() {
             ],
         );
         let new = ready(new_addr).await;
-        let stale = old.get(left.clone()).await;
+        let stale = old.get(right.clone()).await;
         assert!(
             matches!(stale, Err(CallError::Kv(kv::Error::StaleEpoch { .. }))),
             "old owner: {stale:?}"
@@ -788,14 +2032,104 @@ mod wire {
     tonic::include_proto!("fusedb.storage.v1");
 }
 
+pub(super) fn block_journal(
+    root: &Path,
+    member: Member,
+    tablet: u64,
+    generation: (u64, u64),
+) -> Option<(u64, u64)> {
+    // PeerRequest::TabletJournal and journal::Request::Block.
+    let bytes = journal_rpc(root, member, (4_u8, 0_u8, tablet, generation))?;
+    postcard::from_bytes(bytes.strip_prefix(&[4, 0])?).ok()
+}
+
+pub(super) fn journal_entry(root: &Path, member: Member, tablet: u64, key: u64) -> Option<Vec<u8>> {
+    // ReadEntry permits an observer generation above the local promise.
+    let response = journal_rpc(root, member, (4_u8, 4_u8, tablet, (u64::MAX, 1_u64), key))?;
+    let (_, bytes): ((u64, u64), Vec<u8>) =
+        postcard::from_bytes(response.strip_prefix(&[4, 7, 1])?).ok()?;
+    Some(bytes)
+}
+
+pub(super) fn journal_head(
+    root: &Path,
+    member: Member,
+    tablet: u64,
+) -> Option<((u64, u64), u64, u64)> {
+    // ReadCheckpoint returns the persisted generation on any mismatch.
+    let response = journal_rpc(root, member, (4_u8, 5_u8, tablet, (u64::MAX, 1_u64), 1_u64))?;
+    let generation: (u64, u64) = postcard::from_bytes(response.strip_prefix(&[4, 4])?).ok()?;
+    if generation.0 == 0 {
+        return None;
+    }
+    let (head, through) = block_journal(root, member, tablet, generation)?;
+    Some((generation, head, through))
+}
+
+type JournalPins = Vec<(u64, fusedb::blobstorage::Content)>;
+
+pub(super) fn journal_checkpoint(
+    root: &Path,
+    member: Member,
+    tablet: u64,
+) -> Option<(u64, JournalPins)> {
+    let (generation, _, through) = journal_head(root, member, tablet)?;
+    if through == 0 {
+        return None;
+    }
+    let response = journal_rpc(root, member, (4_u8, 5_u8, tablet, generation, through))?;
+    let (_, pins): (Vec<u8>, Vec<_>) =
+        postcard::from_bytes(response.strip_prefix(&[4, 8])?).ok()?;
+    Some((through, pins))
+}
+
+fn journal_rpc(root: &Path, member: Member, request: impl serde::Serialize) -> Option<Vec<u8>> {
+    let address = local::endpoints(root, member).ok()?[2];
+    let payload = postcard::to_allocvec(&request).unwrap();
+    let frames = payload
+        .chunks(64 * 1024)
+        .map(|chunk| wire::Frame {
+            payload: chunk.to_vec(),
+        })
+        .collect::<Vec<_>>();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let channel = Endpoint::from_shared(format!("http://{address}"))
+                    .unwrap()
+                    .connect_lazy();
+                let mut response = wire::blob_storage_client::BlobStorageClient::new(channel)
+                    .max_decoding_message_size(64 * 1024 + 16)
+                    .peer(tokio_stream::iter(frames))
+                    .await
+                    .ok()?
+                    .into_inner();
+                let mut bytes = Vec::new();
+                while let Some(frame) = response.message().await.ok()? {
+                    bytes.extend(frame.payload);
+                }
+                Some(bytes)
+            })
+            .await
+            .ok()?
+        })
+}
+
 enum PublishFault {
-    BlockAppend {
-        blocked: Arc<AtomicBool>,
-        intercepted: mpsc::Sender<(u64, u64)>,
-    },
     DropCheckpointReply {
         committed: mpsc::Sender<fusedb::blobstorage::SstCheckpoint>,
         pause_stage: std::sync::Mutex<Option<StagePause>>,
+    },
+    RejectJournalCheckpoint {
+        attempted: mpsc::Sender<()>,
+    },
+    RejectJournalAccept {
+        key: BlobKey,
+        intercepted: mpsc::Sender<()>,
+        after_sync: bool,
     },
 }
 
@@ -810,32 +2144,9 @@ struct PublishProxy {
 impl wire::blob_storage_server::BlobStorage for PublishProxy {
     async fn raft(
         &self,
-        request: RpcRequest<wire::Frame>,
+        _: RpcRequest<wire::Frame>,
     ) -> Result<RpcResponse<wire::Accepted>, Status> {
-        let frame = request.into_inner();
-        let message = Message::parse_from_bytes(&frame.payload).unwrap();
-        if let PublishFault::BlockAppend {
-            blocked,
-            intercepted,
-        } = &self.fault
-            && blocked.load(Ordering::Relaxed)
-            && message.get_msg_type() == MessageType::MsgAppend
-            && message.get_entries().iter().any(|entry| {
-                // The first byte is FuseDB's Raft command format version.
-                entry.data.strip_prefix(&[1]).is_some_and(|data| {
-                    matches!(
-                        postcard::from_bytes(data),
-                        Ok(fusedb::blobstorage::Command::PublishAppends { .. })
-                    )
-                })
-            })
-        {
-            let _ = intercepted.send((message.from, message.term));
-            return Err(Status::unavailable("test dropped PublishAppends"));
-        }
-        wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
-            .raft(frame)
-            .await
+        Err(Status::unimplemented("test does not proxy the Raft lane"))
     }
 
     async fn snapshot(
@@ -845,13 +2156,63 @@ impl wire::blob_storage_server::BlobStorage for PublishProxy {
         Err(Status::unimplemented("test proxies only the Raft lane"))
     }
 
-    type PeerStream = tokio_stream::Empty<Result<wire::Frame, Status>>;
+    type PeerStream = Streaming<wire::Frame>;
 
     async fn peer(
         &self,
-        _: RpcRequest<Streaming<wire::Frame>>,
+        request: RpcRequest<Streaming<wire::Frame>>,
     ) -> Result<RpcResponse<Self::PeerStream>, Status> {
-        Err(Status::unimplemented("test proxies only the Raft lane"))
+        let mut request = request.into_inner();
+        let mut frames = Vec::new();
+        while let Some(frame) = request.message().await? {
+            frames.push(frame);
+        }
+        // Postcard enum tags for PeerRequest::TabletJournal (4) and
+        // journal::Request::InstallCheckpoint (6).
+        let mut prefix = frames
+            .iter()
+            .flat_map(|frame| frame.payload.iter().copied());
+        let tag = (prefix.next(), prefix.next());
+        if let PublishFault::RejectJournalCheckpoint { attempted } = &self.fault
+            && tag == (Some(4), Some(6))
+        {
+            let _ = attempted.send(());
+            return Err(Status::unavailable("test blocked checkpoint installation"));
+        }
+        let mut drop_reply = None;
+        if let PublishFault::RejectJournalAccept {
+            key,
+            intercepted,
+            after_sync,
+        } = &self.fault
+            && tag == (Some(4), Some(3))
+        {
+            // Accept carries tablet, generation round/issuer, step, then bytes.
+            let bytes: Vec<_> = prefix.collect();
+            if let Ok(((tablet, _, _, step), _)) =
+                postcard::take_from_bytes::<(u64, u64, u64, u64)>(&bytes)
+                && (tablet, step) == (key.tablet, key.key)
+            {
+                if !after_sync {
+                    let _ = intercepted.send(());
+                    return Err(Status::unavailable("test blocked journal append"));
+                }
+                drop_reply = Some(intercepted);
+            }
+        }
+        let mut response = wire::blob_storage_client::BlobStorageClient::new(self.target.clone())
+            .max_decoding_message_size(64 * 1024 + 16)
+            .peer(tokio_stream::iter(frames))
+            .await?;
+        if let Some(intercepted) = drop_reply {
+            let frame = response.get_mut().message().await?;
+            // PeerResponse::TabletJournal(4), journal::Response::Accepted(3).
+            if frame.is_some_and(|frame| frame.payload == [4, 3]) {
+                let _ = intercepted.send(());
+            }
+            return Err(Status::unavailable("test dropped journal receipt"));
+        }
+        Ok(response)
     }
 
     type ClientStream = Streaming<wire::Frame>;
@@ -860,13 +2221,6 @@ impl wire::blob_storage_server::BlobStorage for PublishProxy {
         &self,
         request: RpcRequest<Streaming<wire::Frame>>,
     ) -> Result<RpcResponse<Self::ClientStream>, Status> {
-        let PublishFault::DropCheckpointReply {
-            committed,
-            pause_stage,
-        } = &self.fault
-        else {
-            return Err(Status::unimplemented("test proxies only the Raft lane"));
-        };
         let mut request = request.into_inner();
         let mut frames = Vec::new();
         let mut bytes = Vec::new();
@@ -875,6 +2229,15 @@ impl wire::blob_storage_server::BlobStorage for PublishProxy {
             frames.push(frame);
         }
         let decoded = postcard::from_bytes(&bytes);
+        let PublishFault::DropCheckpointReply {
+            committed,
+            pause_stage,
+        } = &self.fault
+        else {
+            return Err(Status::unimplemented(
+                "test does not proxy this client lane",
+            ));
+        };
         if matches!(decoded, Ok(Request::StageSst { .. })) {
             let pause = pause_stage.lock().unwrap().take();
             if let Some((staging, resume)) = pause {
@@ -1029,7 +2392,7 @@ impl TcpCluster {
             Self::write_routes(&root, &routes);
             Cluster {
                 root,
-                children: [None, None, None],
+                children: [None, None, None, None],
                 auto_gc: true,
             }
         });
@@ -1037,7 +2400,7 @@ impl TcpCluster {
         Self { nodes, addresses }
     }
 
-    fn write_routes(root: &Path, addresses: &[[SocketAddr; 4]; 3]) {
+    fn write_routes(root: &Path, addresses: &[[SocketAddr; 4]]) {
         let mut routes = String::new();
         for (index, [raft, snapshot, peer, client]) in addresses.iter().enumerate() {
             use std::fmt::Write;
@@ -1074,6 +2437,74 @@ impl TcpCluster {
             "no gRPC leader elected",
         )
     }
+}
+
+#[test]
+fn grpc_replication_uses_recovered_peer_before_backoff_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    cluster.start(Member::Two);
+    cluster.start(Member::Three);
+    let (leader, _) = cluster.leader();
+    let preferred = if leader == Member::Two {
+        Member::Three
+    } else {
+        Member::Two
+    };
+    assert_eq!(cluster.node(leader).fence(leader, 0), Response::Fenced(1));
+
+    // Member 1 is first in the default order. The failed store puts it
+    // behind the other peer and the write commits using that second peer.
+    let started = Instant::now();
+    let first = stored(cluster.node(leader).put(leader, 1, 1, b"before restart"));
+    let Response::RaftCheckpoint { index } =
+        cluster.node(leader).call(leader, Request::CheckpointRaft)
+    else {
+        panic!("leader checkpoint failed")
+    };
+    cluster.start(Member::One);
+    eventually(
+        || match local::call(
+            &cluster.node(Member::One).root,
+            Member::One,
+            &Request::CheckpointRaft,
+        ) {
+            Ok(Response::RaftCheckpoint { index: applied }) if applied >= index => Some(()),
+            _ => None,
+        },
+        "restarted peer did not catch up",
+    );
+    let second = stored(cluster.node(leader).put(leader, 2, 1, b"preferred peer"));
+
+    // Lose the preferred replica while member 1 is still penalized.
+    // The quorum can publish only if the leader stores the second copy there.
+    cluster.stop(preferred);
+    let request = Request::Put {
+        key: blob_key(3),
+        epoch: 1,
+        bytes: b"recovered peer".to_vec(),
+    };
+    let third = eventually(
+        || match local::call(&cluster.node(leader).root, leader, &request) {
+            Ok(Response::Stored(blob)) => Some(blob),
+            Ok(Response::Unavailable | Response::OutcomeUnknown) => None,
+            reply => panic!("unexpected write reply during peer fallback: {reply:?}"),
+        },
+        "replication did not fall back to the recovered peer",
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "write only recovered after the peer penalty could have expired"
+    );
+
+    cluster.stop(Member::One);
+    let disk = fusedb::VDisk::open(cluster.node(Member::One).root.join("member-1")).unwrap();
+    assert_eq!(disk.get(first.physical_id).unwrap(), None);
+    assert_eq!(disk.get(second.physical_id).unwrap(), None);
+    assert_eq!(
+        disk.get(third.physical_id).unwrap(),
+        Some(b"recovered peer".to_vec())
+    );
 }
 
 #[test]
@@ -1244,26 +2675,29 @@ fn grpc_snapshot_interruption_repair_and_minority() {
     // Restore quorum and retry the unpublished logical write. It must use a
     // fresh physical ID, while the earlier acknowledged write keeps its ID.
     cluster.start(lagging);
-    let (current, _) = cluster.leader();
-    let node = cluster.node(current);
-    let retry = eventually(
-        || match local::call(
-            &node.root,
-            current,
-            &Request::Put {
-                key: blob_key(2),
-                epoch: 1,
-                bytes: orphan_bytes.clone(),
-            },
-        )
-        .ok()?
-        {
-            Response::Stored(blob) => Some(blob),
-            Response::Unavailable | Response::NotLeader { .. } | Response::OutcomeUnknown => None,
-            reply => panic!("unexpected response to orphan retry: {reply:?}"),
+    let request = Request::Put {
+        key: blob_key(2),
+        epoch: 1,
+        bytes: orphan_bytes.clone(),
+    };
+    let (current, retry) = eventually(
+        || {
+            // The first Status after restart can report a leader that has
+            // not yet heard the survivor's higher term. Follow the two live
+            // members until one can commit the same logical write.
+            [follower, lagging].into_iter().find_map(|member| {
+                match local::call(&cluster.node(member).root, member, &request).ok()? {
+                    Response::Stored(blob) => Some((member, blob)),
+                    Response::Unavailable
+                    | Response::NotLeader { .. }
+                    | Response::OutcomeUnknown => None,
+                    reply => panic!("unexpected response to orphan retry: {reply:?}"),
+                }
+            })
         },
         "logical write did not recover after the orphan was collected",
     );
+    let node = cluster.node(current);
     assert_ne!(retry.physical_id, orphan);
     assert_eq!(
         node.get(current, 2),
@@ -1378,7 +2812,161 @@ fn sst_gc_reclaims_copy_written_before_stage_commit_after_leader_crash() {
 }
 
 #[test]
-fn cross_shard_write_fences_uncommitted_publication_after_leader_loss() {
+fn sql_quorum_aborts_without_a_decision() {
+    sql_quorum_recovery(1 << 63, 3, false, false);
+}
+
+#[test]
+fn sql_quorum_finishes_after_partial_apply() {
+    sql_quorum_recovery((1 << 63) + 2, 3, false, true);
+}
+
+#[test]
+fn sql_quorum_recovers_lost_receipts() {
+    sql_quorum_recovery(1 << 63, 3, true, true);
+}
+
+#[test]
+fn sql_quorum_repairs_sole_checkpoint_and_recovers_with_a_different_quorum() {
+    use redb::ReadableDatabase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cluster = TcpCluster::new(dir.path(), None);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (attempted, attempts) = mpsc::channel();
+    let mut routes = cluster.addresses;
+    routes[slot(Member::Two)][2] = publish_proxy(
+        &runtime,
+        routes[slot(Member::Two)][2],
+        PublishFault::RejectJournalCheckpoint { attempted },
+    );
+    let options = ["--datashard-diagnostics", "--snapshot-entries", "0"];
+    let root = |cluster: &TcpCluster, member| cluster.node(member).root.clone();
+    let first = root(&cluster, Member::One);
+    TcpCluster::write_routes(&first, &routes);
+    cluster.start(Member::Two);
+    cluster.nodes[slot(Member::One)].start_with(Member::One, &options);
+    let table = || "checkpoint_rows".to_owned();
+    let result = eventually(
+        || {
+            ds::call(
+                &first,
+                &ds::Request::Create {
+                    request_id: 1,
+                    table: table(),
+                    definition: TableDef {
+                        columns: vec![
+                            ColumnDef {
+                                name: "id".into(),
+                                ty: Type::Uint64,
+                                nullable: false,
+                            },
+                            ColumnDef {
+                                name: "body".into(),
+                                ty: Type::Text,
+                                nullable: false,
+                            },
+                        ],
+                        primary_key: "id".into(),
+                        splits: vec![],
+                    },
+                },
+            )
+            .ok()?
+            .ok()
+        },
+        "SQL table did not open",
+    );
+    let ds::Reply::Table(created) = result else {
+        panic!("unexpected create reply: {result:?}")
+    };
+    let tablet = created.partitions[0].tablet;
+    let row = vec![Value::Uint64(1), Value::Text("x".repeat(32 * 1024))];
+    let write = ds::Request::Transact {
+        request_id: 2,
+        table: table(),
+        mutations: vec![RowMutation::Insert(row.clone())],
+    };
+    let saved = ds::call(&first, &write).unwrap().unwrap();
+    let snapshot = ds::Request::Snapshot {
+        table: table(),
+        key: 1,
+    };
+    assert_eq!(
+        ds::call(&first, &snapshot).unwrap(),
+        Err(ds::Error::Storage(kv::Error::Unavailable))
+    );
+    attempts.recv_timeout(Duration::from_secs(5)).unwrap();
+    cluster.stop(Member::One);
+    cluster.stop(Member::Two);
+
+    let inspect = |cluster: &TcpCluster, member| {
+        type Payload = (u64, [u8; 32], u64, &'static [u8]);
+        let db = redb::Database::open(
+            root(cluster, member)
+                .join(format!("member-{}", id(member)))
+                .join("tablet-journal.redb"),
+        )
+        .unwrap();
+        let read = db.begin_read().unwrap();
+        let checkpoints = read
+            .open_table(redb::TableDefinition::<u64, (u64, Payload)>::new(
+                "checkpoint-v2",
+            ))
+            .unwrap();
+        let records = read
+            .open_table(redb::TableDefinition::<(u64, u64), (u64, u64, Payload)>::new("record-v3"))
+            .unwrap();
+        (
+            checkpoints.get(tablet).unwrap().map(|row| row.value().0),
+            records.get((tablet, 1)).unwrap().is_some(),
+        )
+    };
+    // The sole receipt never authorizes prefix collection.
+    assert_eq!(inspect(&cluster, Member::One), (Some(2), true));
+    assert_eq!(inspect(&cluster, Member::Two), (None, true));
+
+    let verify = |root: &Path| {
+        let request = ds::Request::Range {
+            table: table(),
+            start: 0,
+            end: None,
+            limit: 16,
+        };
+        assert_eq!(
+            eventually(
+                || ds::call(root, &request).ok()?.ok(),
+                "checkpoint did not recover"
+            ),
+            ds::Reply::Range {
+                rows: vec![row.clone()],
+                next: None
+            }
+        );
+        assert_eq!(ds::call(root, &write).unwrap().unwrap(), saved);
+    };
+    // Only member one has the manifest. Member three has neither the
+    // checkpoint nor any of its staged blocks.
+    TcpCluster::write_routes(&first, &cluster.addresses);
+    cluster.start(Member::One);
+    cluster.nodes[slot(Member::Three)].start_with(Member::Three, &options);
+    verify(&root(&cluster, Member::Three));
+    cluster.stop(Member::Three);
+    cluster.stop(Member::One);
+    assert_eq!(inspect(&cluster, Member::Three), (Some(2), false));
+
+    // Lose the sole original receipt. The repaired keep set must serve both
+    // row reads and deduplication without it.
+    cluster.start(Member::Three);
+    cluster.nodes[slot(Member::Two)].start_with(Member::Two, &options);
+    verify(&root(&cluster, Member::Two));
+}
+
+fn sql_quorum_recovery(tablet: u64, step: u64, after_sync: bool, committed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut cluster = TcpCluster::new(dir.path(), None);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1386,134 +2974,163 @@ fn cross_shard_write_fences_uncommitted_publication_after_leader_loss() {
         .enable_all()
         .build()
         .unwrap();
-    let blocked = Arc::new(AtomicBool::new(true));
-    let (intercepted, proposals) = mpsc::channel();
-    let proxies = Member::ALL.map(|member| {
-        publish_proxy(
-            &runtime,
-            cluster.addresses[slot(member)][0],
-            PublishFault::BlockAppend {
-                blocked: blocked.clone(),
-                intercepted: intercepted.clone(),
-            },
-        )
-    });
-    for member in Member::ALL {
-        let mut routes = cluster.addresses;
-        for peer in Member::ALL.into_iter().filter(|&peer| peer != member) {
-            routes[slot(peer)][0] = proxies[slot(peer)];
-        }
-        TcpCluster::write_routes(&cluster.node(member).root, &routes);
-    }
-    cluster.start(Member::One);
-    cluster.start(Member::Two);
-    let (leader, term) = cluster.leader();
     let owner = Member::Three;
+    let mut routes = cluster.addresses;
+    let (intercepted, faults) = mpsc::channel();
+    for peer in [Member::One, Member::Two] {
+        routes[slot(peer)][2] = publish_proxy(
+            &runtime,
+            cluster.addresses[slot(peer)][2],
+            PublishFault::RejectJournalAccept {
+                key: BlobKey { tablet, key: step },
+                intercepted: intercepted.clone(),
+                after_sync,
+            },
+        );
+        cluster.start(peer);
+    }
+    let options = [
+        "--datashard-diagnostics",
+        "--cross-shard-writes",
+        "--snapshot-entries",
+        "0",
+    ];
     let root = cluster.node(owner).root.clone();
-    cluster.nodes[slot(owner)].start_with(
-        owner,
-        &[
-            "--datashard-diagnostics",
-            "--snapshot-entries",
-            "0",
-            "--cross-shard-writes",
-        ],
-    );
-    let execute = |request: &ds::Request| {
+    TcpCluster::write_routes(&root, &routes);
+    cluster.nodes[slot(owner)].start_with(owner, &options);
+    let execute = |root: &Path, request: &ds::Request| {
         eventually(
-            || match ds::call(&root, request).ok()? {
-                Err(ds::Error::Storage(kv::Error::Unavailable | kv::Error::OutcomeUnknown)) => None,
+            || match ds::call(root, request).ok()? {
+                Err(ds::Error::Storage(
+                    kv::Error::Unavailable | kv::Error::OutcomeUnknown | kv::Error::Overloaded,
+                )) => None,
                 reply => Some(reply),
             },
-            "DataShard request did not finish",
+            "direct SQL request did not finish",
         )
     };
-    let table = || "distributed_rows".to_owned();
-    let created = execute(&ds::Request::Create {
-        request_id: 1,
-        table: table(),
-        definition: TableDef {
-            columns: vec![ColumnDef {
-                name: "id".into(),
-                ty: Type::Uint64,
-                nullable: false,
-            }],
-            primary_key: "id".into(),
-            splits: vec![10],
-        },
-    });
-    assert!(matches!(created, Ok(ds::Reply::Table(_))), "{created:?}");
-    let catalog = 1_u64 << 63;
-    let head = |cluster: &TcpCluster, leader| match cluster
-        .node(leader)
-        .call(leader, Request::TabletHead { tablet: catalog })
-    {
-        Response::TabletHead {
-            epoch,
-            last_key: Some(key),
-        } => (epoch, key),
-        reply => panic!("expected catalog head, got {reply:?}"),
-    };
-    let before = head(&cluster, leader);
-    let insert = |keys: [u64; 2]| ds::Request::Transact {
-        request_id: 2,
+    let table = || "direct_rows".to_owned();
+    assert!(matches!(
+        execute(
+            &root,
+            &ds::Request::Create {
+                request_id: 1,
+                table: table(),
+                definition: TableDef {
+                    columns: vec![
+                        ColumnDef {
+                            name: "id".into(),
+                            ty: Type::Uint64,
+                            nullable: false
+                        },
+                        ColumnDef {
+                            name: "body".into(),
+                            ty: Type::Text,
+                            nullable: false
+                        }
+                    ],
+                    primary_key: "id".into(),
+                    splits: vec![10],
+                },
+            }
+        ),
+        Ok(ds::Reply::Table(_))
+    ));
+    let row = |key| vec![Value::Uint64(key), Value::Text("x".repeat(16 * 1024))];
+    let insert = |request_id, keys: [u64; 2]| ds::Request::Transact {
+        request_id,
         table: table(),
         mutations: keys
             .into_iter()
-            .map(|key| RowMutation::Insert(vec![Value::Uint64(key)]))
+            .map(|key| RowMutation::Insert(row(key)))
             .collect(),
     };
-    let request = insert([1, 11]);
-    thread::scope(|scope| {
-        let attempt = scope.spawn(|| ds::call(&root, &request).unwrap());
-        let (from, proposed_term) = proposals.recv_timeout(Duration::from_secs(8)).unwrap();
-        assert_eq!((from, proposed_term), (slot(leader) as u64 + 1, term));
-        cluster.stop(leader);
-        assert_eq!(
-            attempt.join().unwrap(),
-            Err(ds::Error::Storage(kv::Error::OutcomeUnknown))
-        );
-    });
-    let (new_leader, new_term) = cluster.leader();
-    assert!(new_term > term);
-    blocked.store(false, Ordering::Relaxed);
+    let write = insert(2, [1, 11]);
+    assert_eq!(
+        ds::call(&root, &write).unwrap(),
+        Err(ds::Error::Storage(kv::Error::OutcomeUnknown))
+    );
+    faults.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Exclude the old owner from recovery. A lone local Accept is discarded.
+    cluster.stop(owner);
+    let replacement = Member::One;
+    cluster.stop(replacement);
+    cluster.nodes[slot(replacement)].start_with(replacement, &options);
+    let new_root = cluster.node(replacement).root.clone();
     let read = ds::Request::Range {
         table: table(),
         start: 0,
         end: None,
         limit: 16,
     };
-    // Keep the owner running so its uncertainty is resolved by the next call,
-    // without relying on the epoch bump at owner startup.
     assert_eq!(
-        execute(&read),
+        execute(&new_root, &read),
         Ok(ds::Reply::Range {
-            rows: vec![],
+            rows: if committed {
+                vec![row(1), row(11)]
+            } else {
+                Vec::new()
+            },
+            next: None,
+        })
+    );
+    let saved = Ok(ds::Reply::Transaction(kv::TxnResult {
+        succeeded: true,
+        revision: 2,
+        changed: 2,
+    }));
+    assert_eq!(execute(&new_root, &write), saved);
+    assert_eq!(
+        execute(&new_root, &insert(2, [2, 12])),
+        Err(ds::Error::Storage(kv::Error::RequestConflict))
+    );
+    assert_eq!(
+        execute(&new_root, &insert(3, [1, 13])),
+        Err(ds::Error::DuplicateKey)
+    );
+    for key in [1, 11] {
+        assert!(matches!(
+            execute(
+                &new_root,
+                &ds::Request::Snapshot {
+                    table: table(),
+                    key
+                }
+            ),
+            Ok(ds::Reply::Snapshot { .. })
+        ));
+    }
+    let split = ds::Request::Split {
+        request_id: 4,
+        table: table(),
+        key: 12,
+    };
+    eventually(
+        || match execute(&new_root, &split) {
+            Ok(ds::Reply::Table(table)) if table.partitions.len() == 3 => Some(()),
+            Ok(ds::Reply::SplitPending { .. }) | Err(ds::Error::SplitInProgress) => None,
+            other => panic!("unexpected split result: {other:?}"),
+        },
+        "direct SQL split did not publish",
+    );
+    cluster.stop(replacement);
+    cluster.stop(Member::Two);
+    TcpCluster::write_routes(&root, &cluster.addresses);
+    // A full restart with a different quorum must find the checkpoint, blocks,
+    // participant state and catalog reply even with a lagging local disk.
+    cluster.start(Member::Two);
+    cluster.nodes[slot(owner)].start_with(owner, &options);
+    assert_eq!(
+        execute(&root, &read),
+        Ok(ds::Reply::Range {
+            rows: vec![row(1), row(11)],
             next: None
         })
     );
-    assert_eq!(head(&cluster, new_leader), (before.0 + 1, before.1));
-    let committed = execute(&request);
-    assert!(matches!(
-        committed,
-        Ok(ds::Reply::Transaction(TxnResult {
-            succeeded: true,
-            changed: 2,
-            ..
-        }))
-    ));
-    assert_eq!(execute(&request), committed);
+    assert_eq!(execute(&root, &write), saved);
     assert_eq!(
-        execute(&insert([2, 12])),
-        Err(ds::Error::Storage(kv::Error::RequestConflict))
-    );
-    assert_eq!(head(&cluster, new_leader), (before.0 + 1, before.1 + 1));
-    assert_eq!(
-        execute(&read),
-        Ok(ds::Reply::Range {
-            rows: vec![vec![Value::Uint64(1)], vec![Value::Uint64(11)]],
-            next: None,
-        })
+        execute(&root, &insert(3, [1, 13])),
+        Err(ds::Error::DuplicateKey)
     );
 }
 

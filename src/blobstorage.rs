@@ -2,13 +2,18 @@
 //! The caller supplies committed log entries and verifies replica receipts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod group;
+pub(crate) mod journal;
 pub mod local;
 mod raft_node;
+mod retired;
+
+use retired::Retired;
 
 // Prefix zero is reserved for the old Raft-index IDs. Prefixes 1..=3
 // identify the allocating group member, leaving 62 bits for its sequence.
@@ -18,7 +23,6 @@ const SEQUENCE_MAX: u64 = (1 << SEQUENCE_BITS) - 1;
 // ordinary journal keys in the first tablet of the reserved tablet space.
 pub(crate) const SST_BIT: u64 = 1 << 63;
 pub(crate) const MAX_SST_BLOCKS: usize = 100_000;
-pub(crate) const MAX_ATOMIC_APPENDS: usize = 33;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BlobKey {
@@ -52,9 +56,11 @@ pub enum Member {
     One,
     Two,
     Three,
+    Four,
 }
 
 impl Member {
+    /// The voters of the fixed BlobStorage Raft group.
     pub const ALL: [Self; 3] = [Self::One, Self::Two, Self::Three];
 
     fn raft_id(self) -> u64 {
@@ -62,6 +68,7 @@ impl Member {
             Self::One => 1,
             Self::Two => 2,
             Self::Three => 3,
+            Self::Four => 4,
         }
     }
 
@@ -70,6 +77,7 @@ impl Member {
             1 => Some(Self::One),
             2 => Some(Self::Two),
             3 => Some(Self::Three),
+            4 => Some(Self::Four),
             _ => None,
         }
     }
@@ -95,13 +103,6 @@ pub struct StagedPut {
 pub struct StageReceipt {
     pub member: Member,
     pub write: StagedPut,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JournalAppend {
-    pub key: BlobKey,
-    pub epoch: u64,
-    pub bytes: Vec<u8>,
 }
 
 // Postcard encodes variant positions. Append new commands without reordering.
@@ -163,9 +164,6 @@ pub enum Command {
     RetireUnpublished {
         ids: Vec<u64>,
     },
-    PublishAppends {
-        writes: Vec<(StagedPut, [StageReceipt; 2])>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,7 +183,6 @@ pub enum Reply {
     SstPublished(SstCheckpoint),
     TabletRetired,
     UnpublishedRetired,
-    AppendsPublished,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,7 +226,7 @@ pub struct Metadata {
     tablets: BTreeMap<u64, Tablet>,
     pending: BTreeMap<BlobKey, Reservation>,
     published: BTreeMap<BlobKey, Blob>,
-    retired: BTreeSet<u64>,
+    retired: Retired,
     sst: BTreeMap<u64, SstTablet>,
     sst_reservations: BTreeMap<u64, SstReservation>,
     retired_tablets: BTreeSet<u64>,
@@ -253,6 +250,7 @@ struct SstTablet {
 
 // The original Raft snapshot did not have an SST field.
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(super) struct MetadataV1 {
     last_applied: u64,
     tablets: BTreeMap<u64, Tablet>,
@@ -262,15 +260,33 @@ pub(super) struct MetadataV1 {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(super) struct MetadataV2 {
     common: MetadataV1,
     sst: BTreeMap<u64, SstTablet>,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(super) struct MetadataV3 {
     common: MetadataV2,
     sst_reservations: BTreeMap<u64, SstReservation>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub(super) struct MetadataV4 {
+    common: MetadataV3,
+    retired_tablets: BTreeSet<u64>,
+}
+
+impl From<MetadataV4> for Metadata {
+    fn from(old: MetadataV4) -> Self {
+        Self {
+            retired_tablets: old.retired_tablets,
+            ..old.common.into()
+        }
+    }
 }
 
 impl From<MetadataV3> for Metadata {
@@ -298,7 +314,7 @@ impl From<MetadataV1> for Metadata {
             tablets: old.tablets,
             pending: old.pending,
             published: old.published,
-            retired: old.retired,
+            retired: old.retired.into_iter().collect(),
             sst: BTreeMap::new(),
             sst_reservations: BTreeMap::new(),
             retired_tablets: BTreeSet::new(),
@@ -384,25 +400,136 @@ impl Metadata {
                 }
                 Reply::UnpublishedRetired
             }
-            Command::PublishAppends { writes } => match self.publish_appends(writes) {
-                Ok(()) => Reply::AppendsPublished,
-                Err(rejection) => Reply::Rejected(rejection),
-            },
         })
     }
 
-    fn rebuild_live_ids(&mut self) {
-        self.live_ids = self
-            .published
-            .values()
-            .map(|blob| blob.physical_id)
-            .collect();
+    fn validate_snapshot(&mut self) -> io::Result<()> {
+        use crate::invalid_data;
+
+        self.live_ids.clear();
+        for (&key, blob) in &self.published {
+            if self.is_retired(key.tablet)
+                || self.is_compacted(key)
+                || !self.valid_snapshot_id(blob.physical_id)
+                || !self
+                    .tablets
+                    .get(&key.tablet)
+                    .is_some_and(|state| state.epoch != 0)
+                || self.retired.contains(blob.physical_id)
+                || !self.live_ids.insert(blob.physical_id)
+            {
+                return Err(invalid_data("invalid publication in Raft snapshot"));
+            }
+            if key.key >= SST_BIT
+                && self.uses_sst_keys(key.tablet)
+                && !self.sst.get(&key.tablet).is_some_and(|state| {
+                    state.active.contains(&key.key) || state.staged.contains(&key.key)
+                })
+            {
+                return Err(invalid_data("untracked SST publication in Raft snapshot"));
+            }
+        }
+        for (&tablet, state) in &self.tablets {
+            if self.is_retired(tablet)
+                || state.snapshot_key.is_some_and(|key| {
+                    key == 0
+                        || key < state.compacted_before
+                        || self.get(BlobKey { tablet, key }).is_none()
+                })
+                || state.fences.values().any(|&(expected, reply)| match reply {
+                    Reply::Fenced(epoch) => {
+                        expected.checked_add(1) != Some(epoch) || epoch > state.epoch
+                    }
+                    Reply::Rejected(Rejection::StaleEpoch { current }) => {
+                        current == expected || current > state.epoch
+                    }
+                    Reply::Rejected(Rejection::EpochExhausted) => {
+                        expected != u64::MAX || state.epoch != u64::MAX
+                    }
+                    _ => true,
+                })
+            {
+                return Err(invalid_data("invalid tablet state in Raft snapshot"));
+            }
+        }
+        let mut reserved_ids = BTreeSet::new();
+        for (&key, entry) in &self.pending {
+            if self.is_retired(key.tablet)
+                || self.is_compacted(key)
+                || (key.key >= SST_BIT && self.uses_sst_keys(key.tablet))
+                || self.published.contains_key(&key)
+                || entry.blob.physical_id == 0
+                || entry.blob.physical_id > self.last_applied.min(SEQUENCE_MAX)
+                || !self
+                    .tablets
+                    .get(&key.tablet)
+                    .is_some_and(|state| (1..=state.epoch).contains(&entry.epoch))
+                || self.retired.contains(entry.blob.physical_id)
+                || self.live_ids.contains(&entry.blob.physical_id)
+                || !reserved_ids.insert(entry.blob.physical_id)
+            {
+                return Err(invalid_data("invalid legacy reservation in Raft snapshot"));
+            }
+        }
+        for (&tablet, state) in &self.sst {
+            let Some(owner) = self.tablets.get(&tablet) else {
+                return Err(invalid_data("missing SST tablet owner in Raft snapshot"));
+            };
+            if tablet == 0
+                || tablet == SST_BIT
+                || owner.epoch == 0
+                || !state.active.is_disjoint(&state.staged)
+                || state.active.len() > MAX_SST_BLOCKS
+                || state.active.iter().chain(&state.staged).any(|&key| {
+                    !(SST_BIT + 1..=SST_BIT | self.last_applied.min(SST_BIT - 1)).contains(&key)
+                        || self.get(BlobKey { tablet, key }).is_none()
+                })
+            {
+                return Err(invalid_data("invalid SST blocks in Raft snapshot"));
+            }
+            match state.checkpoint {
+                Some(checkpoint)
+                    if !state.active.contains(&checkpoint.manifest)
+                        || !(1..SST_BIT).contains(&checkpoint.through)
+                        || owner.compacted_before != checkpoint.through + 1
+                        || owner.snapshot_key.is_some() =>
+                {
+                    return Err(invalid_data("invalid SST checkpoint in Raft snapshot"));
+                }
+                None if !state.active.is_empty() => {
+                    return Err(invalid_data("active SST blocks without a checkpoint"));
+                }
+                _ => (),
+            }
+        }
+        for (&tablet, reservation) in &self.sst_reservations {
+            let id = reservation.write.blob.physical_id;
+            if reservation.write.key.tablet != tablet
+                || self
+                    .check_sst_write(reservation.base, reservation.write)
+                    .is_err()
+                || self.live_ids.contains(&id)
+                || !reserved_ids.insert(id)
+            {
+                return Err(invalid_data("invalid SST reservation in Raft snapshot"));
+            }
+        }
+        if self.retired_tablets.iter().any(|&tablet| tablet <= SST_BIT)
+            || !self.retired.valid(self.last_applied)
+        {
+            return Err(invalid_data("invalid retirement in Raft snapshot"));
+        }
+        Ok(())
+    }
+
+    fn valid_snapshot_id(&self, id: u64) -> bool {
+        id & SEQUENCE_MAX != 0 && (id > SEQUENCE_MAX || id <= self.last_applied)
     }
 
     fn is_unpublished_candidate(&self, id: u64) -> bool {
         Self::check_staged_id(id).is_ok()
             && !self.live_ids.contains(&id)
-            && !self.retired.contains(&id)
+            && !self.retired.contains(id)
             && !self
                 .sst_reservations
                 .values()
@@ -477,13 +604,10 @@ impl Metadata {
     }
 
     fn retired_after(&self, after: Option<u64>) -> impl Iterator<Item = u64> + '_ {
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.retired
-            .range((after.map_or(Unbounded, Excluded), Unbounded))
-            .copied()
+        self.retired.after(after)
     }
 
-    fn retired_count(&self) -> usize {
+    fn retired_count(&self) -> u64 {
         self.retired.len()
     }
 
@@ -807,9 +931,9 @@ impl Metadata {
             return Reply::Rejected(Rejection::UnknownReservation);
         };
         if receipts[0].member == receipts[1].member
-            || receipts
-                .iter()
-                .any(|receipt| receipt.physical_id != physical_id)
+            || receipts.iter().any(|receipt| {
+                receipt.physical_id != physical_id || !Member::ALL.contains(&receipt.member)
+            })
         {
             return Reply::Rejected(Rejection::InvalidReceipts);
         }
@@ -845,41 +969,6 @@ impl Metadata {
             return Reply::Rejected(rejection);
         }
         self.store_publication(key, blob)
-    }
-
-    fn publish_appends(
-        &mut self,
-        writes: Vec<(StagedPut, [StageReceipt; 2])>,
-    ) -> Result<(), Rejection> {
-        if !(2..=MAX_ATOMIC_APPENDS).contains(&writes.len()) {
-            return Err(Rejection::Conflict);
-        }
-        let mut tablets = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        for (write, receipts) in &writes {
-            let key = write.key;
-            if key.tablet < SST_BIT || key.key >= SST_BIT || !tablets.insert(key.tablet) {
-                return Err(Rejection::Conflict);
-            }
-            if self.is_retired(key.tablet) {
-                return Err(Rejection::TabletRetired);
-            }
-            self.check_epoch(key.tablet, write.epoch)?;
-            let (_, head) = self.tablet_head(key.tablet);
-            if head.unwrap_or(0).checked_add(1) != Some(key.key) || self.is_compacted(key) {
-                return Err(Rejection::Conflict);
-            }
-            Self::check_staged(*write, *receipts)?;
-            let id = write.blob.physical_id;
-            self.check_live_id(id)?;
-            if !ids.insert(id) || self.live_ids.contains(&id) {
-                return Err(Rejection::InvalidPhysicalId);
-            }
-        }
-        for (write, _) in writes {
-            self.store_publication(write.key, write.blob);
-        }
-        Ok(())
     }
 
     fn publish_snapshot(&mut self, write: StagedPut, receipts: [StageReceipt; 2]) -> Reply {
@@ -936,7 +1025,9 @@ impl Metadata {
     fn check_staged(write: StagedPut, receipts: [StageReceipt; 2]) -> Result<(), Rejection> {
         Self::check_staged_id(write.blob.physical_id)?;
         if receipts[0].member == receipts[1].member
-            || receipts.iter().any(|receipt| receipt.write != write)
+            || receipts
+                .iter()
+                .any(|receipt| receipt.write != write || !Member::ALL.contains(&receipt.member))
         {
             return Err(Rejection::InvalidReceipts);
         }
@@ -952,7 +1043,7 @@ impl Metadata {
 
     fn check_live_id(&self, id: u64) -> Result<(), Rejection> {
         Self::check_staged_id(id)?;
-        if self.retired.contains(&id) {
+        if self.retired.contains(id) {
             return Err(Rejection::PhysicalIdRetired);
         }
         Ok(())
@@ -980,102 +1071,6 @@ impl Metadata {
 #[cfg(test)]
 mod retirement_tests {
     use super::*;
-
-    #[test]
-    fn atomic_appends_publish_every_participant_or_none() {
-        let mut metadata = Metadata::default();
-        let tablets = [SST_BIT + 1, SST_BIT + 2, SST_BIT];
-        let writes: Vec<_> = tablets
-            .into_iter()
-            .enumerate()
-            .map(|(i, tablet)| {
-                assert_eq!(
-                    metadata.apply(
-                        i as u64 + 1,
-                        Command::Fence {
-                            tablet,
-                            expected_epoch: 0,
-                            request_id: 1,
-                        }
-                    ),
-                    Ok(Reply::Fenced(1))
-                );
-                let write = StagedPut {
-                    key: BlobKey { tablet, key: 1 },
-                    epoch: 1,
-                    blob: Blob {
-                        physical_id: (1 << SEQUENCE_BITS) | (i as u64 + 1),
-                        content: Content::of(b"journal"),
-                    },
-                };
-                (
-                    write,
-                    [Member::One, Member::Two].map(|member| StageReceipt { member, write }),
-                )
-            })
-            .collect();
-        let command = |writes| Command::PublishAppends { writes };
-        assert_eq!(
-            metadata.apply(
-                4,
-                Command::Fence {
-                    tablet: SST_BIT,
-                    expected_epoch: 1,
-                    request_id: 2,
-                }
-            ),
-            Ok(Reply::Fenced(2))
-        );
-        assert_eq!(
-            metadata.apply(5, command(writes.clone())),
-            Ok(Reply::Rejected(Rejection::StaleEpoch { current: 2 }))
-        );
-        for (write, _) in &writes {
-            assert_eq!(metadata.get(write.key), None);
-        }
-
-        let mut writes = writes;
-        let (catalog, receipts) = writes.last_mut().unwrap();
-        catalog.epoch = 2;
-        for receipt in receipts {
-            receipt.write = *catalog;
-        }
-        assert_eq!(
-            metadata.apply(6, command(writes.clone())),
-            Ok(Reply::AppendsPublished)
-        );
-        assert_eq!(
-            metadata.apply(7, command(writes.clone())),
-            Ok(Reply::Rejected(Rejection::Conflict))
-        );
-        assert_eq!(
-            metadata.apply(
-                8,
-                Command::Fence {
-                    tablet: SST_BIT,
-                    expected_epoch: 2,
-                    request_id: 3,
-                }
-            ),
-            Ok(Reply::Fenced(3))
-        );
-        assert_eq!(
-            metadata.apply(
-                9,
-                Command::RetireUnpublished {
-                    ids: writes
-                        .iter()
-                        .map(|(write, _)| write.blob.physical_id)
-                        .collect(),
-                }
-            ),
-            Ok(Reply::UnpublishedRetired)
-        );
-        for (write, _) in writes {
-            assert_eq!(metadata.get(write.key), Some(write.blob));
-        }
-        assert_eq!(metadata.retired_count(), 0);
-    }
 
     #[test]
     fn unpublished_retirement_and_publication_take_effect_in_log_order() {
@@ -1117,7 +1112,7 @@ mod retirement_tests {
                     // Snapshot catch-up rebuilds the reverse index before the sweep.
                     let mut restored: Metadata =
                         postcard::from_bytes(&postcard::to_allocvec(&metadata).unwrap()).unwrap();
-                    restored.rebuild_live_ids();
+                    restored.validate_snapshot().unwrap();
                     metadata = restored;
                     assert_eq!(metadata.apply(3, retire), Ok(Reply::UnpublishedRetired));
                     assert_eq!(metadata.get(write.key), Some(write.blob));

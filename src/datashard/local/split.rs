@@ -2,7 +2,7 @@ use super::*;
 use crate::datashard::Partition;
 
 const PENDING: &[u8] = b"split/pending";
-// Existing completed records are durable cleanup work, including on upgrade.
+// A published split is also durable cleanup work until all replicas retire.
 const RETIRING: &[u8] = b"split/done/";
 const RETIRED: &[u8] = b"split/retired/";
 
@@ -205,7 +205,7 @@ impl Catalog {
 impl Service {
     pub(super) fn coordinate(
         &self,
-        storage: kv::local::Storage,
+        storage: rpc::Client,
         wake: mpsc::Receiver<()>,
         running: mpsc::Receiver<()>,
         auto_split_bytes: u64,
@@ -230,7 +230,7 @@ impl Service {
                         false
                     }
                 }
-                Err(Error::Storage(kv::Error::Overloaded)) => true,
+                Err(Error::Storage(kv::Error::Overloaded | kv::Error::Unavailable)) => true,
                 Err(error) => {
                     eprintln!("DataShard split coordinator: {error:?}");
                     true
@@ -279,7 +279,7 @@ impl Service {
         Ok(())
     }
 
-    fn coordinate_once(&self, storage: &kv::local::Storage, refresh: bool) -> Result<bool, Error> {
+    fn coordinate_once(&self, storage: &rpc::Client, refresh: bool) -> Result<bool, Error> {
         let mut catalog = self.lock_catalog()?;
         if refresh {
             catalog.catalog.read_barrier()?;
@@ -287,10 +287,10 @@ impl Service {
         let Some(intent) = catalog.pending()? else {
             if let Some(entry) = catalog.catalog.first_current(RETIRING)? {
                 let completed: Completed = decode(&entry.value)?;
-                // A committed map update created the entry. The Raft command
-                // is idempotent if we crash before acknowledging it here.
+                // A committed map update created the entry. The source
+                // tombstone can be installed again after a crash.
                 drop(catalog);
-                storage.retire_tablet(completed.retired_source)?;
+                SstTablet::retire(storage.clone(), completed.retired_source)?;
                 return self
                     .lock_catalog()?
                     .finish_retirement(entry)

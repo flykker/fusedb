@@ -1,6 +1,7 @@
 //! KV value blocks published with the existing BlobStorage SST protocol.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,8 @@ use super::{BlobRequest, Response, Storage, Tablet};
 use crate::blobstorage::local::metrics::Timer;
 use crate::blobstorage::{BlobKey, MAX_SST_BLOCKS, SST_BIT, SstCheckpoint};
 use crate::kv::{
-    BaseState, Error, Journal, LeaseCommand, Mutation, Payload, Reply, State, history, lease,
+    BaseState, Error, Journal, LeaseCommand, Mutation, Payload, Reply, State, ValueStorage,
+    history, lease,
 };
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE};
 
@@ -19,6 +21,45 @@ const BLOCK_BYTES: usize = 1024 * 1024;
 #[derive(Default)]
 pub(super) struct Disk {
     pub(super) checkpoint: Option<SstCheckpoint>,
+}
+
+pub(super) struct BlockCache {
+    limit: usize,
+    scope: Option<(u64, SstCheckpoint)>,
+    blocks: VecDeque<(u64, Arc<Vec<u8>>)>,
+}
+
+impl BlockCache {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            scope: None,
+            blocks: VecDeque::new(),
+        }
+    }
+
+    pub(super) fn set_scope(&mut self, scope: Option<(u64, SstCheckpoint)>) {
+        if self.scope != scope {
+            self.blocks.clear();
+            self.scope = scope;
+        }
+    }
+
+    fn get(&mut self, id: u64) -> Option<Arc<Vec<u8>>> {
+        let position = self.blocks.iter().position(|(key, _)| *key == id)?;
+        let entry = self.blocks.remove(position).unwrap();
+        let bytes = Arc::clone(&entry.1);
+        self.blocks.push_front(entry);
+        Some(bytes)
+    }
+
+    fn insert(&mut self, id: u64, bytes: &Arc<Vec<u8>>) {
+        debug_assert!(self.limit > 0);
+        if self.blocks.len() == self.limit {
+            self.blocks.pop_back();
+        }
+        self.blocks.push_front((id, Arc::clone(bytes)));
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -36,12 +77,25 @@ pub(super) struct Reader<'a> {
     tablet: u64,
     epoch: u64,
     journal: Option<(u64, Journal)>,
-    block: Option<(u64, Vec<u8>)>,
+    block: Option<(u64, Arc<Vec<u8>>)>,
+    cache: Option<&'a mut BlockCache>,
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(owner: &'a Tablet) -> Self {
-        Self::for_shard(&owner.storage, owner.tablet, owner.epoch)
+    pub(super) fn after_refresh(
+        owner: &'a mut Tablet,
+        checkpoint: Option<SstCheckpoint>,
+    ) -> (Self, &'a State) {
+        let mut reader = Self::for_shard(&owner.storage, owner.tablet, owner.epoch);
+        if let Some(cache) = &mut owner.block_cache {
+            // The cache belongs to this tablet. Only a successful recovery
+            // barrier and state refresh can select a published manifest.
+            cache.set_scope(checkpoint.map(|c| (owner.epoch, c)));
+            if checkpoint.is_some() {
+                reader.cache = Some(cache);
+            }
+        }
+        (reader, &owner.state)
     }
 
     fn for_shard(storage: &'a Storage, tablet: u64, epoch: u64) -> Self {
@@ -51,6 +105,7 @@ impl<'a> Reader<'a> {
             epoch,
             journal: None,
             block: None,
+            cache: None,
         }
     }
 
@@ -71,13 +126,17 @@ impl<'a> Reader<'a> {
     pub(super) fn read(&mut self, payload: &Payload) -> Result<Vec<u8>, Error> {
         match *payload {
             Payload::Inline(ref bytes) => Ok(bytes.clone()),
+            Payload::DirectJournal { .. } => Err(Error::CorruptJournal),
             Payload::Journal {
                 sequence,
                 slot,
                 len,
             } => {
                 if self.journal.as_ref().is_none_or(|(id, _)| *id != sequence) {
-                    let bytes = self.fetch(sequence)?;
+                    let started = Instant::now();
+                    let result = self.fetch(sequence);
+                    Timer::KvJournalFetch.record(started);
+                    let bytes = result?;
                     let (journal, []) = postcard::take_from_bytes::<Journal>(&bytes)
                         .map_err(|_| Error::CorruptJournal)?
                     else {
@@ -105,10 +164,24 @@ impl<'a> Reader<'a> {
             }
             Payload::Block { id, offset, len } => {
                 if self.block.as_ref().is_none_or(|(key, _)| *key != id) {
-                    let bytes = self.fetch(id)?;
-                    if bytes.len() > BLOCK_BYTES {
-                        return Err(Error::CorruptJournal);
-                    }
+                    let bytes = match self.cache.as_mut().and_then(|cache| cache.get(id)) {
+                        Some(bytes) => bytes,
+                        None => {
+                            let started = Instant::now();
+                            let result = self.fetch(id);
+                            Timer::KvBlockFetch.record(started);
+                            let bytes = result?;
+                            if bytes.len() > BLOCK_BYTES {
+                                return Err(Error::CorruptJournal);
+                            }
+                            Timer::KvBlockFetchBytes.record_value(bytes.len() as u64);
+                            let bytes = Arc::new(bytes);
+                            if let Some(cache) = &mut self.cache {
+                                cache.insert(id, &bytes);
+                            }
+                            bytes
+                        }
+                    };
                     self.block = Some((id, bytes));
                 }
                 let start = offset as usize;
@@ -145,7 +218,7 @@ pub(super) fn restore(owner: &Tablet, checkpoint: SstCheckpoint) -> Result<(Stat
         base,
         history: Some(history),
         leases,
-        journal_values: true,
+        values: ValueStorage::RaftJournal,
     };
     state.validate_checkpoint()?;
     let mut blocks = BTreeSet::new();
@@ -357,6 +430,9 @@ pub(super) fn publish(owner: &mut Tablet, prepared: PreparedCheckpoint) -> Resul
             // every matching location, leaving newer journal entries and revisions intact.
             replace_locations(&mut owner.state, &locations);
             owner.disk.as_mut().unwrap().checkpoint = Some(checkpoint);
+            if let Some(cache) = &mut owner.block_cache {
+                cache.set_scope(None);
+            }
             owner.snapshot_key = None;
             owner.reconcile = false;
             Ok(Reply::Snapshot {
@@ -365,5 +441,37 @@ pub(super) fn publish(owner: &mut Tablet, prepared: PreparedCheckpoint) -> Resul
             })
         }
         _ => Err(Error::OutcomeUnknown),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sst_block_cache_evicts_lru_and_clears_on_scope_changes() {
+        let mut cache = BlockCache::new(2);
+        let first = SstCheckpoint {
+            through: 3,
+            manifest: SST_BIT + 4,
+        };
+        let next = SstCheckpoint {
+            through: 5,
+            manifest: SST_BIT + 6,
+        };
+        let bytes = Arc::new(vec![7]);
+        cache.set_scope(Some((1, first)));
+        cache.insert(1, &bytes);
+        cache.insert(2, &bytes);
+        assert!(Arc::ptr_eq(&cache.get(1).unwrap(), &bytes));
+        cache.insert(3, &bytes);
+        assert!(cache.get(2).is_none());
+        cache.set_scope(Some((1, first)));
+        assert!(cache.get(3).is_some());
+        cache.set_scope(Some((1, next)));
+        assert!(cache.get(3).is_none());
+        cache.insert(3, &bytes);
+        cache.set_scope(Some((2, next)));
+        assert!(cache.get(3).is_none());
     }
 }

@@ -46,6 +46,15 @@ pub fn serve_until(
     shutdown: &AtomicBool,
 ) -> io::Result<()> {
     let root = local::private_root(root.as_ref())?;
+    if member == Member::Four
+        && (options.postgres.is_some()
+            || options.datashard_diagnostics
+            || options.kv.as_ref().is_some_and(|kv| !kv.quorum_journal))
+    {
+        return Err(crate::invalid_input(
+            "member 4 serves direct KV journals only",
+        ));
+    }
     let pg = options.postgres.map(datashard::pg::bind).transpose()?;
     let kv = options.kv.map(grpc::Bound::bind).transpose()?;
     let sql = pg.is_some() || options.datashard_diagnostics;

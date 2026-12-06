@@ -88,10 +88,15 @@ impl Group {
     }
 
     pub fn stop(&mut self, member: Member) {
-        self.nodes[slot(member)] = None;
+        if let Some(node) = self.nodes.get_mut(slot(member)) {
+            *node = None;
+        }
     }
 
     pub fn restart(&mut self, member: Member) -> io::Result<()> {
+        if !Member::ALL.contains(&member) {
+            return Err(invalid_input("not a Raft member"));
+        }
         if self.nodes[slot(member)].is_none() {
             self.nodes[slot(member)] = Some(Node::open(&self.member_path(member), member, false)?);
         }
@@ -99,6 +104,9 @@ impl Group {
     }
 
     pub fn set_link(&mut self, first: Member, second: Member, connected: bool) {
+        if !Member::ALL.contains(&first) || !Member::ALL.contains(&second) {
+            return;
+        }
         self.links[slot(first)][slot(second)] = connected;
         self.links[slot(second)][slot(first)] = connected;
     }
@@ -541,18 +549,23 @@ impl Group {
     }
 
     fn connected(&self, from: Member, to: Member) -> bool {
-        from == to || self.links[slot(from)][slot(to)]
+        self.links
+            .get(slot(from))
+            .and_then(|links| links.get(slot(to)))
+            .is_some_and(|&link| from == to || link)
     }
 
     fn node(&self, member: Member) -> Result<&Node, GroupError> {
-        self.nodes[slot(member)]
-            .as_ref()
+        self.nodes
+            .get(slot(member))
+            .and_then(Option::as_ref)
             .ok_or(GroupError::Unavailable)
     }
 
     fn node_mut(&mut self, member: Member) -> Result<&mut Node, GroupError> {
-        self.nodes[slot(member)]
-            .as_mut()
+        self.nodes
+            .get_mut(slot(member))
+            .and_then(Option::as_mut)
             .ok_or(GroupError::Unavailable)
     }
 }

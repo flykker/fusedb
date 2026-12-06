@@ -14,10 +14,11 @@ mod kv;
 
 const USAGE: &str = "usage: fusedb COMMAND ROOT ...\n\
     init ROOT [MEMBER]\n\
+    migrate-kv-journal TARGET SOURCE_1 SOURCE_2 SOURCE_3\n\
     serve ROOT MEMBER [--pg ADDR:PORT] [--datashard-diagnostics] [--no-auto-gc] [--rpc-workers N]\n\
         [--snapshot-entries N] [--cache-mib N] [--compaction-mib-per-sec N]\n\
         [--no-replica-batch] [--no-read-batch] [--auto-split-mib N] [--cross-shard-writes]\n\
-        [--kv ADDR:PORT FIRST_TABLET [--kv-split KEY TABLET]... [--kv-snapshot-entries N]]\n\
+        [--kv ADDR:PORT FIRST_TABLET [--kv-split KEY TABLET]... [--kv-snapshot-entries N] [--kv-cache-blocks N] [--kv-quorum-journal [--kv-standby-tablet TABLET]...]]\n\
     datashard split ROOT REQUEST_ID TABLE KEY\n\
     kv COMMAND ROOT INSTANCE ...\n\
     status|metrics|raft-checkpoint ROOT MEMBER\n\
@@ -60,6 +61,12 @@ fn run() -> io::Result<()> {
             _ => Err(input(USAGE)),
         };
     }
+    if command == "migrate-kv-journal" {
+        let [one, two, three] = rest else {
+            return Err(input(USAGE));
+        };
+        return local::migrate_kv_journal(root, [Path::new(one), Path::new(two), Path::new(three)]);
+    }
     let [id, args @ ..] = rest else {
         return Err(input(USAGE));
     };
@@ -69,6 +76,9 @@ fn run() -> io::Result<()> {
             let mut config = node::Options::default();
             let mut kv_splits = Vec::new();
             let mut kv_snapshot_entries = None;
+            let mut kv_cache_blocks = None;
+            let mut kv_quorum_journal = false;
+            let mut kv_standby_tablets = Vec::new();
             while !options.is_empty() {
                 options = match options {
                     [flag, rest @ ..] if flag == "--no-auto-gc" => {
@@ -103,6 +113,18 @@ fn run() -> io::Result<()> {
                     }
                     [flag, count, rest @ ..] if flag == "--kv-snapshot-entries" => {
                         kv_snapshot_entries = Some(number(count)?);
+                        rest
+                    }
+                    [flag, count, rest @ ..] if flag == "--kv-cache-blocks" => {
+                        kv_cache_blocks = Some(count.parse().map_err(|_| input(USAGE))?);
+                        rest
+                    }
+                    [flag, rest @ ..] if flag == "--kv-quorum-journal" => {
+                        kv_quorum_journal = true;
+                        rest
+                    }
+                    [flag, tablet, rest @ ..] if flag == "--kv-standby-tablet" => {
+                        kv_standby_tablets.push(number(tablet)?);
                         rest
                     }
                     [flag, rest @ ..] if flag == "--datashard-diagnostics" => {
@@ -142,7 +164,20 @@ fn run() -> io::Result<()> {
                 if let Some(entries) = kv_snapshot_entries {
                     kv.snapshot_entries = entries;
                 }
-            } else if !kv_splits.is_empty() || kv_snapshot_entries.is_some() {
+                if let Some(blocks) = kv_cache_blocks {
+                    kv.cache_blocks = blocks;
+                }
+                kv.quorum_journal = kv_quorum_journal;
+                kv.standby_tablets = kv_standby_tablets;
+                if kv_quorum_journal && kv_snapshot_entries.is_none() {
+                    kv.snapshot_entries = 0;
+                }
+            } else if !kv_splits.is_empty()
+                || kv_snapshot_entries.is_some()
+                || kv_cache_blocks.is_some()
+                || kv_quorum_journal
+                || !kv_standby_tablets.is_empty()
+            {
                 return Err(input(USAGE));
             }
             install_shutdown_handlers()?;
@@ -247,7 +282,7 @@ fn mib(value: &str) -> io::Result<u64> {
 }
 
 fn parse_member(value: &str) -> io::Result<Member> {
-    Member::from_id(number(value)?).ok_or_else(|| input("member must be 1, 2, or 3"))
+    Member::from_id(number(value)?).ok_or_else(|| input("member must be between 1 and 4"))
 }
 
 fn input(message: impl Into<String>) -> io::Error {

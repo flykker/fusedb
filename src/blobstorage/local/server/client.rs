@@ -1,8 +1,9 @@
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,30 +12,37 @@ use super::super::network::Addresses;
 use super::super::network::{self, Lane};
 use super::super::{Request, Response};
 use super::replica::Writer;
-use super::{Answer, Event, Operation, Query, WRITE_LOCKS, WriteLocks};
+use super::{Answer, ClientEvent, OP_TIMEOUT, Operation, Query, WRITE_LOCKS, WriteLocks};
+use crate::blobstorage::journal;
 use crate::blobstorage::{
-    Blob, BlobKey, Command, Content, JournalAppend, MAX_ATOMIC_APPENDS, MAX_SST_BLOCKS, Member,
-    Rejection, Reply, SST_BIT, StageReceipt, StagedPut,
+    Blob, BlobKey, Command, Content, MAX_SST_BLOCKS, Member, Rejection, Reply, SST_BIT,
+    StageReceipt, StagedPut,
 };
 use crate::{DEFAULT_SEGMENT_BYTES, HEADER_SIZE, VDisk};
 
 pub(super) const REPAIR_PAGE: usize = 4;
 pub(super) const GC_PAGE: usize = 64;
+// Prefer the responding peer long enough to avoid repeated reconnect waits
+// during an outage. The second peer remains available for immediate fallback.
+const PEER_FAILURE_BACKOFF: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, Deserialize)]
-enum PeerRequest {
+pub(in crate::blobstorage::local) enum PeerRequest {
     Store { blob: Blob, bytes: Vec<u8> },
     Fetch(Blob),
     Has(Blob),
     CollectGarbage(Vec<u64>),
+    TabletJournal(journal::Request),
+    PlacedTabletJournal([Member; 3], journal::Request),
 }
 
 #[derive(Serialize, Deserialize)]
-enum PeerResponse {
+pub(in crate::blobstorage::local) enum PeerResponse {
     Present,
     Missing,
     Data(Vec<u8>),
     Unavailable,
+    TabletJournal(journal::Response),
 }
 
 #[derive(Clone)]
@@ -43,19 +51,78 @@ pub(in crate::blobstorage::local) struct Client {
     pub member: Member,
     pub(super) disk: Arc<Mutex<VDisk>>,
     pub(super) writer: Writer,
-    pub(super) events: SyncSender<Event>,
+    pub(super) events: SyncSender<ClientEvent>,
+    pub(super) raft_thread: thread::Thread,
     pub(super) write_locks: Arc<WriteLocks>,
     pub(super) slots: Arc<tokio::sync::Semaphore>,
+    pub(super) peers: Arc<PeerOrder>,
+}
+
+#[derive(Default)]
+pub(super) struct PeerOrder(Mutex<[Option<Instant>; 3]>);
+
+impl PeerOrder {
+    fn candidates(&self, local: Member) -> [Member; 2] {
+        self.candidates_at(local, Instant::now())
+    }
+
+    fn candidates_at(&self, local: Member, now: Instant) -> [Member; 2] {
+        let mut remote = Member::ALL.into_iter().filter(|peer| *peer != local);
+        let mut candidates = [remote.next().unwrap(), remote.next().unwrap()];
+        let failures = self.0.lock().unwrap();
+        candidates.sort_by_key(|peer| {
+            failures[peer.raft_id() as usize - 1].filter(|&at| now < at + PEER_FAILURE_BACKOFF)
+        });
+        candidates
+    }
+
+    fn record(&self, member: Member, started: Instant, transport_failed: bool) {
+        let mut failures = self.0.lock().unwrap();
+        let failure = &mut failures[member.raft_id() as usize - 1];
+        if transport_failed {
+            *failure = Some(Instant::now());
+        } else if failure.is_some_and(|at| at <= started) {
+            // A reply to an older request can arrive after a newer failure.
+            *failure = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_backoff_changes_order_and_expires() {
+        let peers = PeerOrder::default();
+        let started = Instant::now();
+        assert_eq!(peers.candidates(Member::Three), [Member::One, Member::Two]);
+        peers.record(Member::One, started, true);
+        peers.record(Member::One, started - Duration::from_secs(1), false);
+        assert_eq!(peers.candidates(Member::Three), [Member::Two, Member::One]);
+        assert_eq!(
+            peers.candidates_at(Member::Three, Instant::now() + PEER_FAILURE_BACKOFF),
+            [Member::One, Member::Two]
+        );
+        peers.record(Member::One, Instant::now(), false);
+        assert_eq!(peers.candidates(Member::Three), [Member::One, Member::Two]);
+    }
 }
 
 pub(super) fn peer_handler(
     disk: Arc<Mutex<VDisk>>,
     writer: Writer,
+    journal: Arc<journal::Replica>,
 ) -> impl Fn(Vec<u8>) -> io::Result<Vec<u8>> {
-    network::handler(move |request| handle_peer(&disk, &writer, request))
+    network::handler(move |request| handle_peer(&disk, &writer, &journal, request))
 }
 
-fn handle_peer(disk: &Mutex<VDisk>, writer: &Writer, request: PeerRequest) -> PeerResponse {
+fn handle_peer(
+    disk: &Mutex<VDisk>,
+    writer: &Writer,
+    journal: &journal::Replica,
+    request: PeerRequest,
+) -> PeerResponse {
     match request {
         PeerRequest::Store { blob, bytes } => {
             if writer.store(blob, Arc::new(bytes)) {
@@ -70,6 +137,12 @@ fn handle_peer(disk: &Mutex<VDisk>, writer: &Writer, request: PeerRequest) -> Pe
             reply => reply,
         },
         PeerRequest::CollectGarbage(ids) => collect(disk, &ids),
+        PeerRequest::TabletJournal(request) => {
+            PeerResponse::TabletJournal(journal.respond_remote(None, request))
+        }
+        PeerRequest::PlacedTabletJournal(group, request) => {
+            PeerResponse::TabletJournal(journal.respond_remote(Some(group), request))
+        }
     }
 }
 
@@ -127,7 +200,6 @@ impl Client {
             }),
             Request::Put { key, epoch, bytes } => self.put(key, epoch, bytes, false),
             Request::PutSnapshot { key, epoch, bytes } => self.put(key, epoch, bytes, true),
-            Request::PublishAppends(appends) => self.publish_appends(appends),
             Request::StageSst {
                 tablet,
                 epoch,
@@ -264,15 +336,32 @@ impl Client {
             Response::Unavailable
         };
         let started = Instant::now();
+        // Either Raft takes ownership or a caller whose deadline elapsed
+        // cancels the queued work. Only the former can yield an unknown write.
+        let claimed = Arc::new(AtomicBool::new(false));
         self.events
-            .try_send(Event::Client(operation, reply, started))
+            .try_send(ClientEvent {
+                operation,
+                response: reply,
+                enqueued: started,
+                claimed: claimed.clone(),
+            })
             .map_err(|error| {
                 if matches!(error, mpsc::TrySendError::Full(_)) {
                     Failure::RaftQueueFull.increment();
                 }
                 Response::Unavailable
             })?;
-        let result = receive.recv().unwrap_or(Err(lost));
+        self.raft_thread.unpark();
+        let result = receive
+            .recv_timeout(OP_TIMEOUT.saturating_sub(started.elapsed()))
+            .unwrap_or_else(|_| {
+                Err(if claimed.swap(true, Ordering::Relaxed) {
+                    lost
+                } else {
+                    Response::Unavailable
+                })
+            });
         if proposal {
             Timer::Publish.record(started);
             if matches!(result, Err(Response::OutcomeUnknown)) {
@@ -299,7 +388,6 @@ impl Client {
                 Ok(Response::SstPublished(checkpoint))
             }
             Answer::Applied(Reply::TabletRetired) => Ok(Response::TabletRetired),
-            Answer::Applied(Reply::AppendsPublished) => Ok(Response::AppendsPublished),
             Answer::Applied(Reply::Rejected(rejection)) => Err(Response::Rejected(rejection)),
             _ => unreachable!(),
         }
@@ -357,31 +445,6 @@ impl Client {
         &self.write_locks[hash as usize % WRITE_LOCKS]
     }
 
-    fn publish_appends(&self, appends: Vec<JournalAppend>) -> Result<Response, Response> {
-        if !(2..=MAX_ATOMIC_APPENDS).contains(&appends.len())
-            || appends.iter().any(|append| {
-                append.key.tablet < SST_BIT
-                    || append.key.key == 0
-                    || append.key.key >= SST_BIT
-                    || append.bytes.len() as u64 > DEFAULT_SEGMENT_BYTES - HEADER_SIZE as u64
-            })
-        {
-            return Err(Response::InvalidInput);
-        }
-        let mut writes = Vec::with_capacity(appends.len());
-        for JournalAppend { key, epoch, bytes } in appends {
-            let Answer::Id(physical_id) = self.ask(Operation::AllocateId)? else {
-                unreachable!();
-            };
-            let blob = Blob {
-                physical_id,
-                content: Content::of(&bytes),
-            };
-            writes.push(self.replicate(key, epoch, bytes, blob)?);
-        }
-        self.propose(Command::PublishAppends { writes })
-    }
-
     fn replicate(
         &self,
         key: BlobKey,
@@ -389,9 +452,7 @@ impl Client {
         bytes: Vec<u8>,
         blob: Blob,
     ) -> Result<(StagedPut, [StageReceipt; 2]), Response> {
-        let mut peers = Member::ALL.into_iter().filter(|&peer| peer != self.member);
-        let first = peers.next().unwrap();
-        let second = peers.next().unwrap();
+        let [first, second] = self.peers.candidates(self.member);
         let bytes = Arc::new(bytes);
         let (local, remote) = thread::scope(|scope| {
             let remote = scope.spawn(|| self.store_on(first, blob, &bytes));
@@ -413,6 +474,9 @@ impl Client {
     }
 
     fn repair(&self, target: Member, after: Option<BlobKey>) -> Result<Response, Response> {
+        if !Member::ALL.contains(&target) {
+            return Err(Response::InvalidInput);
+        }
         let Answer::Page(mut page) = self.ask(Operation::Read(Query::Repair(after)))? else {
             unreachable!()
         };
@@ -432,7 +496,9 @@ impl Client {
             match existing {
                 PeerResponse::Present | PeerResponse::Data(_) => continue,
                 PeerResponse::Missing => (),
-                PeerResponse::Unavailable => return Err(Response::Unavailable),
+                PeerResponse::Unavailable | PeerResponse::TabletJournal(_) => {
+                    return Err(Response::Unavailable);
+                }
             }
             let bytes = self.fetch_any(blob)?;
             if !self.store_on(target, blob, &Arc::new(bytes)) {
@@ -444,6 +510,9 @@ impl Client {
     }
 
     fn collect_garbage(&self, target: Member, after: Option<u64>) -> Result<Response, Response> {
+        if !Member::ALL.contains(&target) {
+            return Err(Response::InvalidInput);
+        }
         let Answer::Garbage(mut ids) = self.ask(Operation::Read(Query::Garbage(after)))? else {
             unreachable!()
         };
@@ -471,7 +540,7 @@ impl Client {
         if let PeerResponse::Data(bytes) = fetch(&self.disk, blob) {
             return Ok(bytes);
         }
-        for peer in Member::ALL.into_iter().filter(|&peer| peer != self.member) {
+        for peer in self.peers.candidates(self.member) {
             if let PeerResponse::Data(bytes) = self.peer(peer, &PeerRequest::Fetch(blob))
                 && Content::of(&bytes) == blob.content
             {
@@ -497,6 +566,7 @@ impl Client {
                 network::BULK_TIMEOUT,
             );
             Timer::PeerStore.record(started);
+            self.observe_peer(member, started, &result);
             result.unwrap_or_else(|error| {
                 let status = error
                     .get_ref()
@@ -518,13 +588,30 @@ impl Client {
     }
 
     fn peer(&self, member: Member, request: &PeerRequest) -> PeerResponse {
-        network::exchange(
+        let started = Instant::now();
+        let result = network::exchange(
             &self.addresses,
             member,
             Lane::Peer,
             request,
             network::BULK_TIMEOUT,
-        )
-        .unwrap_or(PeerResponse::Unavailable)
+        );
+        self.observe_peer(member, started, &result);
+        result.unwrap_or(PeerResponse::Unavailable)
+    }
+
+    fn observe_peer(&self, member: Member, started: Instant, result: &io::Result<PeerResponse>) {
+        match result {
+            Ok(_) => self.peers.record(member, started, false),
+            Err(error)
+                if error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<tonic::Status>())
+                    .is_some_and(|status| status.code() == tonic::Code::ResourceExhausted) =>
+            {
+                ()
+            }
+            Err(_) => self.peers.record(member, started, true),
+        }
     }
 }

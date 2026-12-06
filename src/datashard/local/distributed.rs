@@ -1,16 +1,28 @@
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use super::*;
 use crate::blobstorage::Content;
 use crate::datashard::Maintenance;
+use crate::kv::local::PreparedResult;
+
+const ACTIVE: &[u8] = b"cross-shard/active";
 
 #[derive(Serialize, Deserialize)]
-enum Record {
-    V1 {
-        content: Content,
-        result: kv::TxnResult,
-    },
+struct Intent {
+    attempt: u64,
+    request_id: u64,
+    fingerprint: Content,
+    name: String,
+    table: u64,
+    partition_version: u64,
+    participants: Vec<u64>,
+    decision: Option<Decision>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Decision {
+    result: kv::TxnResult,
+    prepared: Vec<PreparedResult>,
 }
 
 pub(super) struct Write {
@@ -29,15 +41,101 @@ impl Catalog {
         let Some(entry) = self.catalog.get_current(&record_key(table, id))? else {
             return Ok(None);
         };
-        let Record::V1 { content, result } = decode(&entry.value)?;
-        if Content::of(&encode(txn)?) != content {
+        let intent: Intent = decode(&entry.value)?;
+        if intent.table != table || intent.request_id != id {
+            return Err(Error::CorruptMetadata);
+        }
+        if Content::of(&encode(txn)?) != intent.fingerprint {
             return Err(kv::Error::RequestConflict.into());
         }
-        Ok(Some(result))
+        Ok(Some(intent.decision.ok_or(Error::CorruptMetadata)?.result))
+    }
+
+    fn coordinate_write(&mut self, txn: kv::Txn) -> Result<(), Error> {
+        self.batch.invalidate();
+        self.uncertain_coordination = true;
+        if !write(self.catalog.internal_txn(txn))?.succeeded {
+            return Err(Error::CorruptMetadata);
+        }
+        self.uncertain_coordination = false;
+        Ok(())
     }
 }
 
 impl Service {
+    pub(super) fn recover_distributed(&self, catalog: &mut Catalog) -> Result<(), Error> {
+        if catalog.uncertain_coordination {
+            catalog.catalog.read_barrier()?;
+            catalog.uncertain_coordination = false;
+        }
+        let Some(entry) = catalog.catalog.get_current(ACTIVE)? else {
+            return Ok(());
+        };
+        catalog.catalog.read_barrier()?;
+        let intent = decode(&entry.value)?;
+        self.finish_distributed(catalog, &intent, entry.mod_revision)
+    }
+
+    fn finish_distributed(
+        &self,
+        catalog: &mut Catalog,
+        intent: &Intent,
+        revision: u64,
+    ) -> Result<(), Error> {
+        let table = catalog.table(&intent.name)?;
+        if table.id != intent.table
+            || table.partition_version != intent.partition_version
+            || !(2..=MAX_MUTATIONS).contains(&intent.participants.len())
+            || intent
+                .decision
+                .as_ref()
+                .is_some_and(|d| d.prepared.len() != intent.participants.len())
+        {
+            return Err(Error::CorruptMetadata);
+        }
+        let pending = catalog.pending()?;
+        let mut replies = Vec::with_capacity(intent.participants.len());
+        for (slot, &tablet) in intent.participants.iter().enumerate() {
+            let index = table
+                .partitions
+                .iter()
+                .position(|p| p.tablet == tablet)
+                .ok_or(Error::CorruptMetadata)?;
+            let decision = intent
+                .decision
+                .as_ref()
+                .filter(|d| d.result.succeeded)
+                .map(|d| d.prepared[slot]);
+            replies.push(self.route(
+                &Target::named(&intent.name, &table, index),
+                pending.as_ref(),
+                worker::Operation::Finish {
+                    attempt: intent.attempt,
+                    request_id: intent.request_id,
+                    decision,
+                },
+                RoutingTiming::default(),
+            )?);
+        }
+        for reply in replies {
+            reply.recv().map_err(|_| UNAVAILABLE)??;
+        }
+        let mut success = vec![kv::Mutation::Delete {
+            key: ACTIVE.to_vec(),
+        }];
+        if intent.decision.is_some() {
+            success.push(store(
+                record_key(intent.table, intent.request_id),
+                encode(intent)?,
+            ));
+        }
+        catalog.coordinate_write(kv::Txn {
+            compares: vec![compare(ACTIVE.to_vec(), revision)],
+            success,
+            ..kv::Txn::default()
+        })
+    }
+
     pub(super) fn distributed_write(
         &self,
         catalog: &mut Catalog,
@@ -71,6 +169,41 @@ impl Service {
                 .push(mutation);
         }
         let pending = catalog.pending()?;
+        let participants: Vec<_> = plans
+            .keys()
+            .map(|&index| table.partitions[index].tablet)
+            .collect();
+        if pending
+            .as_ref()
+            .is_some_and(|intent| participants.contains(&intent.source))
+        {
+            return Err(Error::SplitInProgress);
+        }
+        // Install the recovery entry before asking any participant to prepare.
+        let attempt = loop {
+            let id = kv::local::Storage::fence_id()?;
+            if id != 0 {
+                break id;
+            }
+        };
+        let mut intent = Intent {
+            attempt,
+            request_id,
+            fingerprint: content,
+            name: name.to_owned(),
+            table: table.id,
+            partition_version: table.partition_version,
+            participants,
+            decision: None,
+        };
+        catalog.coordinate_write(kv::Txn {
+            compares: vec![
+                compare(ACTIVE.to_vec(), 0),
+                compare(record_key(table.id, request_id), 0),
+            ],
+            success: vec![store(ACTIVE.to_vec(), encode(&intent)?)],
+            ..kv::Txn::default()
+        })?;
         let mut prepared = Vec::with_capacity(plans.len());
         for (index, txn) in plans {
             let (send, receive) = mpsc::sync_channel(1);
@@ -78,7 +211,8 @@ impl Service {
             let reply = self.route(
                 &target,
                 pending.as_ref(),
-                worker::Operation::PrepareAppend {
+                worker::Operation::Prepare {
+                    attempt,
                     request_id,
                     txn,
                     reply: send,
@@ -87,7 +221,7 @@ impl Service {
             )?;
             prepared.push((reply, receive));
         }
-        let mut appends = Vec::with_capacity(prepared.len());
+        let mut results = Vec::with_capacity(prepared.len());
         let mut result = kv::TxnResult {
             succeeded: true,
             revision: 0,
@@ -96,42 +230,49 @@ impl Service {
         let mut maintenance = Maintenance::Idle;
         for (reply, append) in prepared {
             reply.recv().map_err(|_| UNAVAILABLE)??;
-            let (append, local, phase, queue_micros) = append.recv().map_err(|_| UNAVAILABLE)?;
+            let (prepared, phase, queue_micros) = append.recv().map_err(|_| UNAVAILABLE)?;
+            let local = prepared.result;
             result.succeeded &= local.succeeded;
             result.revision = result.revision.max(local.revision);
             result.changed += local.changed;
             maintenance = maintenance.max(phase);
             timing.shard_queue_micros = timing.shard_queue_micros.max(queue_micros);
-            appends.push(append);
+            results.push(prepared);
         }
         if !result.succeeded {
             result.changed = 0;
         }
-        let mut fence_id = [0; 8];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut file| file.read_exact(&mut fence_id))
-            .map_err(|_| UNAVAILABLE)?;
-        let record = Record::V1 { content, result };
-        let update = kv::Txn {
-            success: vec![store(record_key(table.id, request_id), encode(&record)?)],
+        let active = catalog
+            .catalog
+            .get_current(ACTIVE)?
+            .ok_or(Error::CorruptMetadata)?;
+        intent.decision = Some(Decision {
+            result,
+            prepared: results,
+        });
+        catalog.coordinate_write(kv::Txn {
+            compares: vec![compare(ACTIVE.to_vec(), active.mod_revision)],
+            success: vec![store(ACTIVE.to_vec(), encode(&intent)?)],
             ..kv::Txn::default()
-        };
-        // The catalog epoch fences the entire group append. A lost reply must
-        // be resolved before allowing the next read or split to route.
-        catalog.batch.invalidate();
-        catalog.uncertain_append = Some((catalog.catalog.epoch(), u64::from_le_bytes(fence_id)));
-        if result.succeeded {
-            catalog.catalog.commit_appends(update, appends)?;
-        } else {
-            write(catalog.catalog.internal_txn(update))?;
-        }
-        catalog.uncertain_append = None;
+        })?;
+        self.recover_distributed(catalog)
+            .map_err(|error| match error {
+                Error::Storage(kv::Error::Unavailable | kv::Error::Overloaded) => {
+                    kv::Error::OutcomeUnknown.into()
+                }
+                error => error,
+            })?;
         reply(result, profiled, timing, maintenance)
     }
 }
 
 fn record_key(table: u64, id: u64) -> Vec<u8> {
-    [b"txn/".as_slice(), &table.to_be_bytes(), &id.to_be_bytes()].concat()
+    [
+        b"cross-shard/result/".as_slice(),
+        &table.to_be_bytes(),
+        &id.to_be_bytes(),
+    ]
+    .concat()
 }
 
 fn partition(table: &Table, key: &[u8]) -> Result<usize, Error> {

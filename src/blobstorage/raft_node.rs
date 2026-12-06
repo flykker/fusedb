@@ -1,5 +1,6 @@
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 use protobuf::Message as _;
 use raft::prelude::{ConfState, Entry, EntryType, HardState, Message, Snapshot};
@@ -10,7 +11,7 @@ use raft::{
 };
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use super::{Command, Member, Metadata, Reply, SEQUENCE_BITS, SEQUENCE_MAX};
+use super::{Command, Member, Metadata, Reply, SEQUENCE_BITS, SEQUENCE_MAX, local::metrics::Timer};
 use crate::{VDisk, invalid_data};
 
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("raft_log_v1");
@@ -21,6 +22,7 @@ const ALLOCATED_THROUGH: u64 = 2;
 const SNAPSHOT: u64 = 3;
 const ID_BATCH_SIZE: u64 = 1024;
 const SNAPSHOT_INTERVAL: u64 = 1024;
+const SNAPSHOT_VERSION: u8 = 5;
 // Leave room for the protobuf and local RPC envelopes in one frame.
 const MAX_SNAPSHOT_DATA: usize = crate::DEFAULT_SEGMENT_BYTES as usize;
 
@@ -94,6 +96,7 @@ pub(super) struct Node<D = VDisk> {
     pub disk: D,
     applied: u64,
     last_checkpoint_attempt: u64,
+    incoming_snapshot: Option<(Snapshot, Metadata)>,
     journal: Database,
     next_sequence: u64,
     allocated_through: u64,
@@ -224,6 +227,7 @@ impl<D> Node<D> {
             disk,
             applied,
             last_checkpoint_attempt,
+            incoming_snapshot: None,
             journal,
             // A crash can leave unpublished data at any ID in the last batch.
             next_sequence: allocated_through + 1,
@@ -250,10 +254,24 @@ impl<D> Node<D> {
         Ok(id)
     }
 
+    pub fn step_snapshot(&mut self, message: Message, metadata: Metadata) {
+        let snapshot = message.get_snapshot().clone();
+        if self.raft.step(message).is_ok()
+            && self.raft.raft.raft_log.unstable_snapshot().as_ref() == Some(&snapshot)
+        {
+            self.incoming_snapshot = Some((snapshot, metadata));
+        }
+    }
+
     pub fn ready(&mut self) -> io::Result<Output> {
         let mut ready = self.raft.ready();
         let snapshot = (!ready.snapshot().is_empty()).then(|| ready.snapshot().clone());
-        let installed = snapshot.as_ref().map(decode_snapshot).transpose()?;
+        let installed = match (snapshot.as_ref(), self.incoming_snapshot.take()) {
+            (Some(snapshot), Some((validated, metadata))) if snapshot == &validated => {
+                Some(metadata)
+            }
+            (snapshot, _) => snapshot.map(decode_snapshot).transpose()?,
+        };
         self.persist(snapshot, ready.entries(), ready.hs())?;
         if let Some(metadata) = installed {
             self.applied = self.checkpoint_index();
@@ -319,10 +337,13 @@ impl<D> Node<D> {
         if index == self.checkpoint_index() {
             return Ok(Some(index));
         }
+        let started = Instant::now();
         self.last_checkpoint_attempt = index;
-        let mut data = vec![4];
+        let mut data = vec![SNAPSHOT_VERSION];
         data.extend(postcard::to_allocvec(&self.metadata).map_err(other)?);
+        Timer::RaftCheckpointEncode.record(started);
         if data.len() > MAX_SNAPSHOT_DATA {
+            Timer::RaftCheckpoint.record(started);
             return Ok(None);
         }
         let store = self.raft.store();
@@ -342,6 +363,7 @@ impl<D> Node<D> {
         } else {
             Vec::new()
         };
+        let persist = Instant::now();
         let tx = self.journal.begin_write().map_err(other)?;
         write_snapshot(&tx, &snapshot)?;
         tx.open_table(LOG)
@@ -349,12 +371,16 @@ impl<D> Node<D> {
             .retain_in(..=index, |_, _| false)
             .map_err(other)?;
         tx.commit().map_err(other)?;
+        Timer::RaftCheckpointPersist.record(persist);
 
+        let install = Instant::now();
         let store = self.raft.mut_store();
         store.install(snapshot).map_err(other)?;
         let mut memory = store.log.wl();
         memory.append(&suffix).map_err(other)?;
         memory.set_hardstate(hard_state);
+        Timer::RaftCheckpointInstall.record(install);
+        Timer::RaftCheckpoint.record(started);
         Ok(Some(index))
     }
 
@@ -425,7 +451,7 @@ impl<D> Node<D> {
     }
 }
 
-pub(super) fn validate_snapshot_header(snapshot: &Snapshot) -> io::Result<()> {
+fn validate_snapshot_header(snapshot: &Snapshot) -> io::Result<()> {
     let boundary = snapshot.get_metadata();
     if boundary.index == 0
         || boundary.index == u64::MAX
@@ -438,7 +464,7 @@ pub(super) fn validate_snapshot_header(snapshot: &Snapshot) -> io::Result<()> {
     Ok(())
 }
 
-fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
+pub(super) fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
     validate_snapshot_header(snapshot)?;
     let Some((&version, data)) = snapshot.data.split_first() else {
         return Err(invalid_data("unknown Raft snapshot version"));
@@ -459,14 +485,186 @@ fn decode_snapshot(snapshot: &Snapshot) -> io::Result<Metadata> {
                 postcard::take_from_bytes(data).map_err(other)?;
             (old.into(), trailing)
         }
-        4 => postcard::take_from_bytes(data).map_err(other)?,
+        4 => {
+            let (old, trailing): (super::MetadataV4, _) =
+                postcard::take_from_bytes(data).map_err(other)?;
+            (old.into(), trailing)
+        }
+        SNAPSHOT_VERSION => postcard::take_from_bytes(data).map_err(other)?,
         _ => return Err(invalid_data("unknown Raft snapshot version")),
     };
     if !trailing.is_empty() || metadata.last_applied > snapshot.get_metadata().index {
         return Err(invalid_data("invalid Raft snapshot metadata"));
     }
-    metadata.rebuild_live_ids();
+    metadata.validate_snapshot()?;
     Ok(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blobstorage::{
+        Blob, BlobKey, Content, MetadataV1, MetadataV2, MetadataV3, MetadataV4, Receipt, SST_BIT,
+        SstCheckpoint, StageReceipt, StagedPut,
+    };
+
+    fn snapshot(version: u8, metadata: &impl serde::Serialize, index: u64) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        let mut bytes = vec![version];
+        bytes.extend(postcard::to_allocvec(metadata).unwrap());
+        snapshot.set_data(bytes.into());
+        let boundary = snapshot.mut_metadata();
+        boundary.index = index;
+        boundary.term = 1;
+        boundary.set_conf_state(fixed_conf());
+        snapshot
+    }
+
+    #[test]
+    fn validates_migrated_snapshots_and_allows_a_raft_noop_after_metadata() {
+        let mut metadata = Metadata::default();
+        let key = BlobKey {
+            tablet: SST_BIT + 1,
+            key: 1,
+        };
+        let content = Content::of(b"journal");
+        let members = [Member::One, Member::Two];
+        let legacy_receipts = members.map(|member| Receipt {
+            member,
+            physical_id: 2,
+        });
+        assert_eq!(
+            metadata.apply(
+                1,
+                Command::Fence {
+                    tablet: key.tablet,
+                    expected_epoch: 0,
+                    request_id: 1
+                }
+            ),
+            Ok(Reply::Fenced(1))
+        );
+        assert!(matches!(
+            metadata.apply(
+                2,
+                Command::Reserve {
+                    key,
+                    epoch: 1,
+                    content
+                }
+            ),
+            Ok(Reply::Reserved(_))
+        ));
+        let legacy_blob = Blob {
+            physical_id: 2,
+            content,
+        };
+        assert_eq!(
+            metadata.apply(
+                3,
+                Command::Publish {
+                    key,
+                    epoch: 1,
+                    physical_id: 2,
+                    receipts: legacy_receipts
+                }
+            ),
+            Ok(Reply::Stored(legacy_blob))
+        );
+        let v1 = MetadataV1 {
+            last_applied: metadata.last_applied,
+            tablets: std::mem::take(&mut metadata.tablets),
+            pending: std::mem::take(&mut metadata.pending),
+            published: std::mem::take(&mut metadata.published),
+            retired: metadata.retired_after(None).collect(),
+        };
+        let mut metadata = decode_snapshot(&snapshot(1, &v1, 4)).unwrap();
+        assert_eq!(metadata.get(key), Some(legacy_blob));
+        assert!(metadata.live_ids.contains(&2));
+        let write = StagedPut {
+            key: BlobKey {
+                tablet: key.tablet,
+                key: 0,
+            },
+            epoch: 1,
+            blob: Blob {
+                physical_id: (1 << SEQUENCE_BITS) | 1,
+                content: Content::of(b"manifest"),
+            },
+        };
+        let receipts = members.map(|member| StageReceipt { member, write });
+        assert_eq!(
+            metadata.apply(
+                5,
+                Command::StageSst {
+                    base: None,
+                    write,
+                    receipts
+                }
+            ),
+            Ok(Reply::SstStaged(SST_BIT | 5))
+        );
+        let checkpoint = SstCheckpoint {
+            manifest: SST_BIT | 5,
+            through: 1,
+        };
+        assert_eq!(
+            metadata.apply(
+                6,
+                Command::PublishSst {
+                    tablet: key.tablet,
+                    epoch: 1,
+                    base: None,
+                    checkpoint,
+                    blocks: vec![]
+                }
+            ),
+            Ok(Reply::SstPublished(checkpoint))
+        );
+        let v2 = MetadataV2 {
+            common: MetadataV1 {
+                last_applied: metadata.last_applied,
+                tablets: std::mem::take(&mut metadata.tablets),
+                pending: std::mem::take(&mut metadata.pending),
+                published: std::mem::take(&mut metadata.published),
+                retired: metadata.retired.after(None).collect(),
+            },
+            sst: std::mem::take(&mut metadata.sst),
+        };
+        let v3 = MetadataV3 {
+            common: v2,
+            sst_reservations: Default::default(),
+        };
+        let v4 = MetadataV4 {
+            common: v3,
+            retired_tablets: [SST_BIT + 2].into(),
+        };
+        for (version, bytes) in [
+            (2, snapshot(2, &v4.common.common, 6)),
+            (3, snapshot(3, &v4.common, 6)),
+            (4, snapshot(4, &v4, 6)),
+        ] {
+            let mut restored = decode_snapshot(&bytes).unwrap();
+            assert_eq!(
+                restored.sst_checkpoint(key.tablet),
+                Some(checkpoint),
+                "V{version}"
+            );
+            assert!(restored.retired.contains(2));
+            assert_eq!(restored.is_retired(SST_BIT + 2), version == 4);
+            assert_eq!(
+                decode_snapshot(&snapshot(SNAPSHOT_VERSION, &restored, 7))
+                    .unwrap()
+                    .sst_checkpoint(key.tablet),
+                Some(checkpoint)
+            );
+            restored.retired.insert(write.blob.physical_id);
+            assert!(decode_snapshot(&snapshot(SNAPSHOT_VERSION, &restored, 7)).is_err());
+            let mut restored = decode_snapshot(&bytes).unwrap();
+            restored.published.clear();
+            assert!(decode_snapshot(&snapshot(SNAPSHOT_VERSION, &restored, 7)).is_err());
+        }
+    }
 }
 
 fn write_snapshot(tx: &redb::WriteTransaction, snapshot: &Snapshot) -> io::Result<()> {
