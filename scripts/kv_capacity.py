@@ -61,16 +61,20 @@ def churn(binary, driver, directory, mib, rounds):
 
     def collect_retired():
         leader = cluster.leader()
+        count = 0
         for member in cluster.members:
             cursor = []
             while True:
                 reply = cluster.run("gc", leader, member, *cursor).stdout.strip()
-                page = re.fullmatch(r"GarbageCollected \{ processed: \d+, next: (None|Some\((\d+)\)) \}", reply)
+                page = re.fullmatch(r"GarbageCollected \{ processed: (\d+), next: (None|Some\((\d+)\)) \}", reply)
                 if page is None:
                     raise RuntimeError(f"unexpected GC response for member {member}: {reply}")
-                if page[2] is None:
+                if member == leader:
+                    count += int(page[1])
+                if page[3] is None:
                     break
-                cursor = [page[2]]
+                cursor = [page[3]]
+        return count
 
     try:
         cluster.start(2, automatic_gc=False)
@@ -81,9 +85,9 @@ def churn(binary, driver, directory, mib, rounds):
             head = (round_number + 1) * mib
             state = wait_for(lambda: settled(head), f"checkpoint lag at round {round_number}", 120)
             before_gc = allocated_bytes(cluster.root)
-            collect_retired()
+            retired_ids = collect_retired()
             print(f"round={round_number} head={head} checkpoint={state['snapshot']} "
-                  f"tail={head - int(state['snapshot'])} before_gc_bytes={before_gc} "
+                  f"tail={head - int(state['snapshot'])} retired_ids={retired_ids} before_gc_bytes={before_gc} "
                   f"after_gc_bytes={allocated_bytes(cluster.root)}",
                   flush=True)
         cluster.stop(1)
@@ -94,8 +98,8 @@ def churn(binary, driver, directory, mib, rounds):
         load("churn-verify", new, rounds)
         state = inspect(driver, cluster, TABLET)
         before_gc = allocated_bytes(cluster.root)
-        collect_retired()
-        print(f"after_transfer={state} before_gc_bytes={before_gc} "
+        retired_ids = collect_retired()
+        print(f"after_transfer={state} retired_ids={retired_ids} before_gc_bytes={before_gc} "
               f"after_gc_bytes={allocated_bytes(cluster.root)}", flush=True)
     finally:
         cluster.close()

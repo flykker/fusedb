@@ -4,6 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,17 @@ fn main() -> io::Result<()> {
         .map_or(Ok(1), |arg| arg.parse::<u64>())
         .map_err(io::Error::other)?;
     let batching = args.next();
+    let publication = args.next();
+    let cross_shard = match args.next().as_deref() {
+        None => false,
+        Some("cross-shard") if shards > 1 => true,
+        _ => return Err(io::Error::other("cross-shard requires at least two shards")),
+    };
+    let transfer_during_mix = match args.next().as_deref() {
+        None => false,
+        Some("transfer-during-mix") if cross_shard => true,
+        _ => return Err(io::Error::other("transfer-during-mix requires cross-shard")),
+    };
     let bin = std::env::current_exe()?
         .parent()
         .and_then(Path::parent)
@@ -60,10 +73,14 @@ fn main() -> io::Result<()> {
         .is_some_and(|mode| !configs.iter().any(|(name, ..)| name == mode))
         || !(1..=4).contains(&shards)
         || !matches!(batching.as_deref(), None | Some("on" | "off" | "ab" | "ba"))
+        || !matches!(
+            publication.as_deref(),
+            None | Some("raft" | "direct" | "ab" | "ba")
+        )
         || args.next().is_some()
     {
         return Err(io::Error::other(
-            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced [SHARDS [on|off|ab|ba]]]]]",
+            "usage: datashard_sst_bench [BATCHES [CLIENTS [serial|pool|cache|paced [SHARDS [on|off|ab|ba [raft|direct|ab|ba [cross-shard [transfer-during-mix]]]]]]]]",
         ));
     }
     let order: &[bool] = match batching.as_deref() {
@@ -72,22 +89,44 @@ fn main() -> io::Result<()> {
         Some("ba") => &[false, true],
         _ => &[true],
     };
+    let publications: &[bool] = match publication.as_deref() {
+        Some("direct") => &[true],
+        Some("ab") => &[false, true],
+        Some("ba") => &[true, false],
+        Some("raft") => &[false],
+        _ => &[true],
+    };
+    let raft_bin = std::env::var_os("FUSEDB_SQL_RAFT_BIN").map(PathBuf::from);
     for (name, workers, cache, rate) in configs {
         if mode.as_deref().is_none_or(|mode| mode == name) {
             for &read_batch in order {
-                run(
-                    &bin,
-                    batches,
-                    clients,
-                    shards,
-                    Config {
-                        name,
-                        workers,
-                        cache,
-                        rate,
-                        read_batch,
-                    },
-                )?;
+                for &direct in publications {
+                    let executable = if direct {
+                        bin.join("fusedb")
+                    } else {
+                        raft_bin.clone().ok_or_else(|| {
+                            io::Error::other(
+                                "set FUSEDB_SQL_RAFT_BIN to the archived Raft SQL executable",
+                            )
+                        })?
+                    };
+                    run(
+                        &executable,
+                        batches,
+                        clients,
+                        shards,
+                        Config {
+                            name,
+                            workers,
+                            cache,
+                            rate,
+                            read_batch,
+                            direct,
+                            cross_shard,
+                            transfer_during_mix,
+                        },
+                    )?;
+                }
             }
         }
     }
@@ -100,6 +139,9 @@ struct Config {
     cache: usize,
     rate: u64,
     read_batch: bool,
+    direct: bool,
+    cross_shard: bool,
+    transfer_during_mix: bool,
 }
 
 fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) -> io::Result<()> {
@@ -109,7 +151,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     let mut members = Vec::new();
     for member in ["2", "3"] {
         members.push(Process(
-            Command::new(bin.join("fusedb"))
+            Command::new(bin)
                 .arg("serve")
                 .arg(&root)
                 .arg(member)
@@ -117,10 +159,10 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                 .spawn()?,
         ));
     }
-    let start = |entries: &str| {
-        let mut command = Command::new(bin.join("fusedb"));
+    let start = |member: &str, entries: &str| {
+        let mut command = Command::new(bin);
         command.arg("serve").arg(&root).args([
-            "1",
+            member,
             "--datashard-diagnostics",
             "--rpc-workers",
             &config.workers.to_string(),
@@ -134,9 +176,12 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         if !config.read_batch {
             command.arg("--no-read-batch");
         }
+        if config.cross_shard {
+            command.arg("--cross-shard-writes");
+        }
         command.spawn().map(Process)
     };
-    let owner = start("0")?;
+    let owner = start("1", "0")?;
     let stride = batches
         .checked_add(145)
         .and_then(|count| count.checked_mul(8))
@@ -151,17 +196,40 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         )
         .then_some(())
     })?;
-    let overloads = std::sync::atomic::AtomicUsize::new(0);
-    let unavailable = std::sync::atomic::AtomicUsize::new(0);
-    let unknown = std::sync::atomic::AtomicUsize::new(0);
+    let overloads = AtomicUsize::new(0);
+    let unavailable = AtomicUsize::new(0);
+    let unknown = AtomicUsize::new(0);
+    let transport = AtomicUsize::new(0);
     let call = |request| {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match ds::call(&root, &request)? {
+            let reply = match ds::call(&root, &request) {
+                Err(error)
+                    if config.transfer_during_mix
+                        && Instant::now() < deadline
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    // A disconnected write keeps its ID and payload on retry.
+                    transport.fetch_add(1, Relaxed);
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                reply => reply?,
+            };
+            match reply {
                 Err(ds::Error::Storage(fusedb::kv::Error::Overloaded))
                     if Instant::now() < deadline =>
                 {
-                    overloads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    overloads.fetch_add(1, Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(ds::Error::Storage(fusedb::kv::Error::Unavailable))
@@ -170,17 +238,19 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                         Request::ProfiledGet { .. } | Request::StorageStats { .. }
                     ) && Instant::now() < deadline =>
                 {
-                    unavailable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    unavailable.fetch_add(1, Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(ds::Error::Storage(
                     error @ (fusedb::kv::Error::OutcomeUnknown | fusedb::kv::Error::Unavailable),
-                )) if matches!(
+                )) if (matches!(
                     request,
                     Request::Create { .. }
                         | Request::ProfiledTransact { .. }
                         | Request::Snapshot { .. }
-                ) && Instant::now() < deadline =>
+                ) || (config.transfer_during_mix
+                    && matches!(request, Request::ProfiledGet { .. })))
+                    && Instant::now() < deadline =>
                 {
                     // The same transaction keeps its request ID and payload.
                     // SST snapshots reconcile the current checkpoint before retrying.
@@ -189,7 +259,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
                     } else {
                         &unavailable
                     };
-                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    counter.fetch_add(1, Relaxed);
                     thread::sleep(Duration::from_millis(5));
                 }
                 result => return result.map_err(|error| io::Error::other(format!("{error:?}"))),
@@ -237,8 +307,15 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
         Request::ProfiledTransact {
             request_id: batch + 1,
             table: table(),
-            mutations: (key..key + 4)
-                .map(|id| Mutation::Upsert(vec![Value::Uint64(id), Value::Text(payload.clone())]))
+            mutations: (0..4)
+                .map(|slot| {
+                    let id = if config.cross_shard && slot >= 2 {
+                        ((batch % shards + 1) % shards) * stride + batch / shards * 8 + 1 + slot
+                    } else {
+                        key + slot
+                    };
+                    Mutation::Upsert(vec![Value::Uint64(id), Value::Text(payload.clone())])
+                })
                 .collect(),
         }
     };
@@ -308,7 +385,7 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     }
     drop(owner);
     let before = Instant::now();
-    let owner = start("1")?;
+    let owner = start("1", "1")?;
     let first_read_timing = wait(|| match ds::call(&root, &read(1)) {
         Ok(Ok(Reply::ProfiledRow {
             row: Some(row),
@@ -344,7 +421,53 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     };
     let cold = measure(clients, batches, idle)?;
     let warm = measure(clients, batches, idle)?;
-    let mixed = measure(clients, batches, mixed)?;
+    let (mixed, owner) = if config.transfer_during_mix {
+        let replay = transaction(SEED_BATCHES - 1);
+        let Reply::ProfiledTransaction { result: saved, .. } = call(transaction(SEED_BATCHES - 1))?
+        else {
+            return Err(io::Error::other("expected seeded transaction result"));
+        };
+        let before_transfer_leader = leader(&root);
+        let (trigger, transfer) = mpsc::channel();
+        let destination = members.remove(0);
+        let (samples, moved) = thread::scope(|scope| {
+            let controller = scope.spawn(move || -> io::Result<_> {
+                transfer.recv().map_err(io::Error::other)?;
+                drop(destination);
+                drop(owner);
+                let stopped = Instant::now();
+                let replacement = start("2", "1")?;
+                let (read, replay) = thread::scope(|scope| {
+                    let read = scope.spawn(|| {
+                        read_one(1, true)?;
+                        Ok::<_, io::Error>(millis(stopped.elapsed()))
+                    });
+                    let replay = match call(replay)? {
+                        Reply::ProfiledTransaction { result, .. } if result == saved => {
+                            Ok(millis(stopped.elapsed()))
+                        }
+                        reply => Err(io::Error::other(format!("unexpected replay: {reply:?}"))),
+                    };
+                    Ok::<_, io::Error>((read.join().unwrap()?, replay?))
+                })?;
+                Ok((replacement, read, replay))
+            });
+            let samples = measure(clients, batches, move |i, samples| {
+                if i == batches / 2 {
+                    trigger.send(()).map_err(io::Error::other)?;
+                }
+                mixed(i, samples)
+            });
+            (samples, controller.join().unwrap())
+        });
+        let (replacement, read, replay) = moved?;
+        println!(
+            "  mixed owner transfer 1→2: first probe read={read:.2}ms replay={replay:.2}ms raft_leader_before_mix={before_transfer_leader:?}"
+        );
+        (samples?, replacement)
+    } else {
+        (measure(clients, batches, mixed)?, owner)
+    };
     let final_metrics = metrics(&root);
     let final_leader = leader(&root);
     let storage = stats()?;
@@ -357,17 +480,19 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
             .unwrap_or("n/a")
     };
     println!(
-        "{} read_batch={} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} unavailable_retries={} outcome_unknown_retries={} {storage:?}",
+        "{} publication={} read_batch={} workers={} cache={}MiB rate={}MiB/s clients={clients} shards={shards} batches={batches} rss={} peak_rss={} restart_first_read={recovery_ms:.2}ms overloads={} unavailable_retries={} outcome_unknown_retries={} transport_retries={} {storage:?}",
         config.name,
+        if config.direct { "direct" } else { "raft" },
         config.read_batch,
         config.workers,
         config.cache,
         config.rate,
         memory("VmRSS:"),
         memory("VmHWM:"),
-        overloads.load(std::sync::atomic::Ordering::Relaxed),
-        unavailable.load(std::sync::atomic::Ordering::Relaxed),
-        unknown.load(std::sync::atomic::Ordering::Relaxed),
+        overloads.load(Relaxed),
+        unavailable.load(Relaxed),
+        unknown.load(Relaxed),
+        transport.load(Relaxed),
     );
     println!(
         "  first read after restart: catalog lock={:.2}ms catalog ReadIndex RPC={:?}ms",
@@ -381,6 +506,38 @@ fn run(bin: &Path, batches: u64, clients: usize, shards: u64, config: Config) ->
     warm.print("warm idle reads");
     mixed.print("mixed reads/writes");
     print_metrics(initial_metrics, final_metrics);
+    if config.cross_shard && !config.transfer_during_mix {
+        let request = transaction(SEED_BATCHES + batches);
+        let saved = match call(request)? {
+            Reply::ProfiledTransaction { result, .. } => result,
+            reply => return Err(io::Error::other(format!("unexpected write: {reply:?}"))),
+        };
+        let old_leader = leader(&root);
+        // Keep member 3 running and start SQL on member 2 after member 1 dies.
+        drop(members.remove(0));
+        drop(owner);
+        let stopped = Instant::now();
+        let _replacement = start("2", "1")?;
+        wait(|| {
+            matches!(
+                ds::call(&root, &read(1)),
+                Ok(Ok(Reply::ProfiledRow { row: Some(_), .. }))
+            )
+            .then_some(())
+        })?;
+        let first_read = millis(stopped.elapsed());
+        wait(
+            || match ds::call(&root, &transaction(SEED_BATCHES + batches)) {
+                Ok(Ok(Reply::ProfiledTransaction { result, .. })) if result == saved => Some(()),
+                _ => None,
+            },
+        )?;
+        println!(
+            "  owner transfer 1→2: first read={first_read:.2}ms replay={:.2}ms raft_leader_before={:?}",
+            millis(stopped.elapsed()),
+            old_leader
+        );
+    }
     Ok(())
 }
 

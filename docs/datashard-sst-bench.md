@@ -1,5 +1,95 @@
 # Local DataShard SST measurements
 
+## Direct quorum publication
+
+The benchmark calls DataShard via its diagnostic RPC. The mixed phase alternates
+a four-row single-shard upsert with a point read per client, using 16 KiB per
+row. Three storage processes share one host and use tmpfs. Each run seeds a
+fresh cluster with 144 batches and takes three checkpoints per shard. It then
+kills and restarts the SQL owner with the two peers running and measures the
+time to the first successful point read. Two read-only phases precede the
+mixed phase.
+
+The SQL A/B compares the current direct-quorum FuseDB binary with an
+archived FuseDB binary that publishes SQL through Raft. The two binaries
+must support compatible diagnostic RPCs. Set `FUSEDB_SQL_RAFT_BIN` to the
+archive's absolute path. To benchmark the current binary alone, use `direct`
+in place of `ab` or `ba`.
+
+```sh
+cargo build --locked --release --bin fusedb --example datashard_sst_bench
+mkdir -p /dev/shm/fusedb-sql-ab
+export FUSEDB_SQL_RAFT_BIN=/path/to/archived/fusedb
+TMPDIR=/dev/shm/fusedb-sql-ab target/release/examples/datashard_sst_bench 1024 4 cache 3 on ab
+TMPDIR=/dev/shm/fusedb-sql-ab target/release/examples/datashard_sst_bench 1024 4 cache 3 on ba
+```
+
+| Run order | Publication | Mixed goodput (op/s) | Read p99 (ms) | Write p99 (ms) | Restart to first read (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A/B | Raft | 272.6 | 25.34 | 30.27 | 1,307.82 |
+| A/B | Direct | 605.8 | 10.36 | 11.88 | 42.10 |
+| B/A | Direct | 577.2 | 11.02 | 12.51 | 41.17 |
+| B/A | Raft | 226.5 | 33.38 | 34.22 | 63.67 |
+
+Each mixed phase completed 1,024 writes and 1,024 reads. The Raft runs
+reported 46 and 44 unavailable retries and one and three unknown-outcome
+retries across all phases. Both direct runs reported zero retries. The
+restart time includes election when the SQL owner was also the Raft leader.
+The process fault suite also exercises cross-shard abort, partial apply,
+lost receipts, owner replacement, split and full restart.
+
+### Two-shard writes and owner transfer
+
+Append `cross-shard` and use 512 batches to repeat the comparison with two
+rows in each of two shards per write. After the mixed phase, the benchmark
+commits a write, stops members 2 and 1, and starts member 2 as the SQL owner
+while member 3 stays up. Transfer times include starting member 2 and are
+measured from the confirmed stop of member 1. Replay is timed from that same
+point and must return the original transaction result.
+
+| Run order | Publication | Mixed goodput (op/s) | Read p99 (ms) | Write p99 (ms) | Restart to first read (ms) | Transfer to first read (ms) | Transfer to replay (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A/B | Raft | 51.6 | 119.10 | 143.19 | 795.58 | 178.10 | 182.52 |
+| A/B | Direct | 206.4 | 32.37 | 39.27 | 39.60 | 214.91 | 217.70 |
+| B/A | Direct | 208.8 | 30.90 | 38.26 | 42.71 | 227.30 | 229.09 |
+| B/A | Raft | 50.4 | 123.65 | 147.61 | 1,936.56 | 2,143.82 | 2,148.74 |
+
+Raft leadership stayed on member 3 during the first Raft transfer. In the
+second Raft run, the leader was member 2 before the stop. Both direct runs
+also stopped member 2 while it was the Raft leader.
+
+#### Transfer during mixed load
+
+Run both orders with the same tmpfs and archived binary as above.
+
+```sh
+TMPDIR=/dev/shm/fusedb-sql-ab target/release/examples/datashard_sst_bench 512 4 cache 3 on ab cross-shard transfer-during-mix
+TMPDIR=/dev/shm/fusedb-sql-ab target/release/examples/datashard_sst_bench 512 4 cache 3 on ba cross-shard transfer-during-mix
+```
+
+At batch 256, the controller stops member 2 and then the SQL owner on member
+1. The clients keep running and retry disconnected writes with the original
+request ID and bytes. Independent probes time a read and exact replay of a
+previously committed transaction from the confirmed stop of member 1. The
+mixed goodput and p99 include the outage and client retries.
+
+| Run order | Publication | Mixed goodput (op/s) | Read p99 (ms) | Write p99 (ms) | Transfer read (ms) | Transfer replay (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| A/B | Raft | 32.5 | 350.58 | 376.45 | 2,273.78 | 2,110.80 |
+| A/B | Direct | 116.9 | 53.69 | 69.43 | 242.53 | 291.37 |
+| B/A | Direct | 118.4 | 64.13 | 75.68 | 241.75 | 418.51 |
+| B/A | Raft | 32.4 | 253.19 | 286.31 | 321.97 | 451.33 |
+
+All four runs completed 512 reads and 512 writes. Across all phases, the
+direct runs reported 60 and 66 transport retries. The Raft runs reported
+1,734 and 150 transport retries and one and three `Unavailable` retries.
+Member 2 was the Raft leader in the first Raft run before the mixed phase.
+The other three had member 3 as leader before the mixed phase. A separate
+VM workload shared the host. Raw output is in
+`/tmp/opencode/fusedb-sql-mixed-transfer-{ab,ba}.log`.
+
+## SST maintenance and read batching
+
 ```sh
 cargo build --locked --release --bin fusedb --example datashard_sst_bench
 target/release/examples/datashard_sst_bench 128 4

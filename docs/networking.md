@@ -98,6 +98,12 @@ and peer RPCs have 10-second deadlines and client RPCs have 15-second deadlines.
 Snapshot installation still runs on the Raft thread after admission and
 includes writing the checkpoint to disk.
 
+For up to 15 seconds after a peer transport failure, replica stores and
+remote reads try that peer second. A normal response from that peer clears
+the penalty if its request started at or after the latest failure. Both peers
+remain eligible for fallback, and publication still requires two durable
+copies.
+
 ### Run the local network tests
 
 ```sh
@@ -118,12 +124,15 @@ kills the leader during a concurrent reader and writer run. It verifies all
 24 values after election and retries each write with its original key, epoch
 and payload to verify that its physical ID did not change.
 
-The cross-shard failover test drops Raft appends carrying `PublishAppends` and
-stops the leader after observing the proposal. With the DataShard owner still
-running, the test checks that recovery advances the catalog epoch and that
+The cross-shard failover test blocks publication of the catalog decision
+after the participants durably prepare, then stops the Raft leader. With
+the DataShard owner still running, recovery advances the catalog epoch and
 the first range read after election sees neither row. Retrying the original
 request ID and payload commits both rows. A further retry returns the stored
-result.
+result. A separate test blocks one participant's finish after the catalog
+decision commits and the other participant applies it. It restarts the
+DataShard owner, verifies that range and split requests cannot bypass recovery,
+then unblocks the finish and checks both rows and the original request result.
 
 ### Run on an isolated three-host test group
 

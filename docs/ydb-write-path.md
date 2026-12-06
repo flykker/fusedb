@@ -41,7 +41,7 @@ limit is 128 for NVMe, 4 for SSD, and 4 for HDD (32 with the high-in-flight HDD
 flag). The limit covers reads and writes. [Huge blob writer][huge-write] ·
 [Recovery record][huge-log] · [I/O submission][io-submit] · [Device defaults][io-depth]
 
-## FuseDB decision
+## Baseline FuseDB write path
 
 Keep Raft for tablet fencing and authoritative publication. Send immutable blob
 bytes directly to the replica writers and wait for two durable copies before
@@ -61,6 +61,80 @@ Measure throughput and tail latency on separate hosts before deciding
 whether to shard metadata across more Raft groups. Multiple groups can
 distribute leader work only if placement also balances the underlying disks
 and network links.
+
+## Direct quorum journal for KV tablets
+
+The experimental `--kv-quorum-journal` mode uses a fresh replica database per
+member. Each tablet owner allocates an ordered `(round, member)` generation and
+durably blocks previous generations on two members. A recovery read uses those
+same two members and returns the highest accepted generation for each step.
+Recovery reads bounded pages and re-accepts the last step before serving. An
+earlier step already has a quorum because its owner issued a successor only
+after receiving two durable replies.
+
+On a write, the owner submits the record to its local replica and a remote
+replica concurrently. The replica commits the generation promise, record and
+head together in redb. The owner applies the record and replies after two
+different members confirm durable acceptance. An ambiguous write keeps its
+slot and encoded record until the owner resolves it. Recovery can adopt that
+record with its original request ID. A read checks for a newer generation on
+two members and resolves keys and revisions from the owner's local state.
+Values up to 1 KiB stay inline in that state. Larger values are references to
+a step and mutation slot, with a byte count and content digest. The owner
+reads the record from its local disk if present and falls back to peers if
+needed. The digest prevents serving bytes from a replica with a losing
+proposal in that slot. The reader can reuse a record for multiple values in
+one request. The replica's redb cache is bounded at 64 MiB.
+
+Owner placement is configured at startup. A populated journal can move to
+the four-member map through an offline copy. With checkpointing enabled,
+recovery loads the checkpoint and replays its tail. SQL uses the same direct
+replica protocol for its catalog and SST journals, with a keep set for
+immutable SST blocks.
+[Offline KV migration](kv-grpc-load.md#offline-migration-to-four-members) ·
+[Direct SQL publication](datashard.md#direct-sql-publication) ·
+[Native gRPC comparison](kv-grpc-load.md#direct-quorum-tablet-journal)
+
+### Checkpoint and repair invariants for the direct journal
+
+- A checkpoint captures request IDs and fingerprints, versions and history,
+  leases, and references through a specific committed step. A replica compares
+  the full keep set against hashes persisted with its records before issuing
+  a receipt. If records are missing, the owner copies them from another disk
+  and retries the same checkpoint.
+- A replica installs the checkpoint and its local retirement boundary in the
+  same durable transaction. The owner does not request physical collection
+  until two distinct replicas acknowledge installation with their keep sets.
+  Any blocked quorum then intersects the installation quorum. A lone, fully
+  valid checkpoint can be used for recovery, but must be installed on a second
+  replica before collection. The accepted head and generation survive deletion.
+- Repair is tied to the owner's generation and committed journal steps. The
+  target checks generation, boundary and keep set in the same write
+  transaction that would insert a record. A newer checkpoint cannot pin a
+  step previously retired on the same replica. The audit reads and hashes
+  each target's local bytes instead of using a routed KV read.
+- Records and checkpoint states up to 8 KiB are inline in replica redb.
+  Larger payloads are synced in a separate VDisk before the transaction
+  publishes their references. This experimental format requires fresh disks.
+- Collection removes obsolete record references and queues their physical IDs
+  in the same durable transaction. A background worker uses the VDisk
+  tombstone log to fence each ID before punching its payload. It clears the
+  queue only after the punch is synced. Restart also queues orphan appends
+  left above the last committed allocator frontier.
+
+The overwrite test checks that collection removes an expired record
+while preserving a record pinned by an unchanged key. It repairs
+a member that missed the writes, then recovers with that member as owner.
+It checks the current values, a retained historical revision, and replay of
+the last transaction with its original request ID. A separate restart test
+reopens after an orphan append, after logical retirement, and after a punch
+whose queue entry was still present. It checks that allocated filesystem
+blocks are freed and that the pinned record and checkpoint survive.
+The single-receipt process test rejects a peer's checkpoint install, stops
+the owner, and checks that the expired record is still present on both disks.
+The replacement owner restores from the one installed checkpoint, replays
+the acknowledged transaction by its original request ID, and collects the
+expired record after installation on the second member.
 
 [YDB's distributed storage guide][guide] describes the group layouts and
 [the architecture guide][schema] explains tablet channels and their history.

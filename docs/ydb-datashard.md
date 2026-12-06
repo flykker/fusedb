@@ -89,7 +89,7 @@ multiple lookups wait for the same refreshed state. [Queueing lookups][cache-que
 FuseDB copies the source into independently owned child SSTs. The catalog can
 therefore record cleanup work with the map update, then let BlobStorage
 permanently fence the source and collect its physical IDs. For routing, FuseDB
-can share a fresh Raft read barrier among requests already waiting when it
+can share a fresh quorum read barrier among requests already waiting when it
 starts. It still resolves and enqueues each command under the catalog lock and
 invalidates the shared result around catalog writes, including split intent
 and map publication.
@@ -100,11 +100,20 @@ The YDB coordinator records a plan step and the set of affected tablets. This
 separates the durable decision from execution at the participants.
 [Coordinator state][tx-coordinator]
 
-FuseDB stages each participant's next journal record and publishes their
-references alongside the durable result in one Raft entry. All participating
-tablets share that Raft group. The catalog owner's lock freezes routing for
-the statement, and its fenced epoch prevents publication by a previous owner.
+FuseDB records an intent with the request ID, statement fingerprint,
+partition-map version, and participants in the catalog. Each participant
+durably prepares its transaction in its SST journal. The catalog publishes
+the decision after all prepares acknowledge and then resolves participants
+idempotently before admitting reads, writes, or splits. The catalog owner
+holds the routing lock throughout and fences the prior catalog epoch on
+recovery.
 [FuseDB isolation and recovery](datashard.md#cross-shard-writes)
+
+The direct publication mode uses YDB's ordering of `Block` before recovery
+and durable dependencies before acknowledgment. FuseDB's catalog decision
+depends on every participant's durable prepare. An SST checkpoint receipt
+depends on the entire keep set on that replica. FuseDB allows one journal
+step in flight per tablet. [Direct SQL publication](datashard.md#direct-sql-publication)
 
 [create]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/core/tx/schemeshard/schemeshard__operation_create_table.cpp#L77-L169
 [partitions]: https://github.com/ydb-platform/ydb/blob/bc7bc2943d8fd853a94684e01e334e94daf5aabc/ydb/docs/ru/core/concepts/datamodel/_includes/table.md#L39-L58

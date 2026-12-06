@@ -76,11 +76,11 @@ or checks its persisted schema and partition assignment. Rows carry a schema
 version and use big-endian key bytes so the underlying ordered index scans in
 numeric `u64` order. A restart fences and loads the catalog before it accepts
 requests, then opens row shards on demand. The catalog retains the
-[KV checkpoint format](kv-tablet.md#snapshots).
+catalog checkpoint with inline values and no KV watch history.
 
 ## Shard queues and manual split
 
-The catalog resolves requests at a Raft read barrier and admits them to a queue
+The catalog resolves requests at a quorum read barrier and admits them to a queue
 of up to three waiting commands per shard. Each opened shard has one worker. It executes
 commands in order and performs its own maintenance. Ordinary point requests
 release the catalog lock after enqueueing. Shards share the point cache and the same
@@ -117,15 +117,13 @@ existing IDs can be retried after the split. A batch that now spans both
 children can return its original result or error via an exact retry. The inherited IDs are reserved in
 both children. The old source worker exits after the copy. The completion
 record also queues source cleanup. Once the new map is committed, the
-coordinator asks BlobStorage to retire the source. A restart resumes this
-work even for splits completed before this feature was added. BlobStorage
-permanently marks the source tablet as retired, removes its journal,
-checkpoint, and SST references from the repair inventory, and queues their
-physical IDs for VDisk collection. Each VDisk continues collection after a
-restart. Transfer temporarily requires space for the children alongside the
-source. [Physical collection](blobstorage-local.md#collect-retired-blobs)
+coordinator retires the source with an empty checkpoint on a quorum. The
+catalog keeps the retirement task until the source is fenced and its blocks
+are queued for collection on all three replicas. A restart resumes both the
+catalog task and each replica's durable punch queue. Split temporarily
+requires space for the children alongside the source.
 
-Catalog reads share a Raft `ReadIndex` RPC with other requests already waiting
+Catalog reads share a quorum barrier with other requests already waiting
 when the barrier starts. Every request uses the catalog lock until it has
 resolved its current route and enqueued the shard command. Before a catalog
 write the owner invalidates the shared result, including when it freezes the
@@ -149,12 +147,13 @@ retirement as a manual split. Children become candidates once opened.
 
 `--cross-shard-writes` enables atomic single-table statements across shards in
 the same BlobStorage group. This covers SQL autocommit and Rust `Transact`
-batches of up to 32 mutations. Each participant evaluates its journal entry
-behind its existing queue. The catalog lock prevents new admissions and keeps
-the partition map stable during the statement. BlobStorage syncs each entry to
-two replicas and commits them and the catalog result together in one Raft
-command, checking participant epochs and journal heads before publishing any
-entry. A duplicate key prevents all row mutations and leaves a retry record.
+batches of up to 32 mutations. The catalog records an intent containing the
+request ID, fingerprint, partition-map version, and participating tablets.
+Each participant evaluates its transaction behind its existing queue and
+durably journals the prepared transaction without changing its rows. The
+catalog records the decision after all participants acknowledge prepare.
+Each participant then journals the decision and applies its committed rows.
+A duplicate key aborts the statement and leaves a durable retry result.
 
 Successful cross-shard writes are visible atomically to point reads and
 individual range pages. A range page can still observe independently admitted
@@ -165,18 +164,47 @@ changed rows and reports the maximum participant revision. A statement that
 touches the source of a pending split receives `SplitInProgress` and can retry
 against the new partition map.
 
-After an ambiguous result the owner fences the catalog epoch before routing
-more work. A replacement owner also fences the epoch and replays the catalog.
-If the batch committed, its catalog record returns the original result on an
-exact Rust retry with the same nonzero request ID and payload. If the fence
-wins, no participant append from the old epoch can publish. The SQL endpoint
-reports an ambiguous result as `40003`. Transaction IDs should be unique per
-table when issuing Rust requests across shards.
+After an ambiguous catalog write the owner resolves that journal step before
+routing more work. A replacement owner fences the previous generation and
+replays the journal on startup. Recovery aborts an intent without a decision and fences
+any prepare that could still be in flight. It completes durable decisions
+idempotently before admitting reads, writes, or split publication. The
+catalog retains the result after the last participant finishes, so an exact
+Rust retry with the same nonzero request ID and payload returns the original
+result. The SQL endpoint reports an ambiguous result as `40003`. Transaction
+IDs should be unique per table when issuing Rust requests across shards.
 
 FuseDB borrows the separation between deciding the outcome and applying the
-participant journals from YDB. Its single Raft group can commit every
-participant and the retry record in one command.
-[Coordinator comparison](ydb-datashard.md#transactions-across-shards)
+participant journals from YDB. The catalog and SST journals use direct
+tablet quorums. [Coordinator comparison](ydb-datashard.md#transactions-across-shards)
+
+### Direct SQL publication
+
+Use fresh disks or disks already initialized by direct SQL. To move data from
+a Raft-backed SQL cluster, export it with the previous build and import it into
+a fresh cluster. Use one active SQL frontend per cluster and stop it before
+starting a replacement. SQL tablets use members `1,2,3`, including when the
+KV journal has a placement file for four nodes.
+
+The owner persists `Block` on two replicas, reads the checkpoint and tail from
+the blocked quorum, and reconfirms the last journal record before serving. Its
+read barrier checks the generation on two replicas. Single-shard writes,
+participant prepares and finishes, and the catalog decision each require two
+durable receipts. The owner retains the exact bytes of an ambiguous proposal
+and resolves it before advancing the journal. The catalog checkpoint retains
+the active intent, decisions and replay records.
+
+SST blocks are immutable and their IDs encode generation, member and a local
+counter within each tablet. Each checkpoint receipt covers the manifest and
+all referenced blocks, checked by ID, size and SHA-256. After two such receipts,
+collection can retire the journal prefix and unpinned SST blocks up to the
+manifest ID. The persisted checkpoint rejects late repair of discarded blocks.
+Collection queues physical IDs durably before the worker punches their data.
+A split publishes its new partition map after both child manifests are durable.
+Retirement fences the source and installs a durable checkpoint with an empty
+keep set before collection.
+
+Local A/B results and the test method are in [the SST benchmark report](datashard-sst-bench.md#direct-quorum-publication).
 
 ## SST storage and recovery
 
@@ -185,8 +213,8 @@ first and last key in each block. Point reads look up at most one candidate
 block per run; range scans merge intersecting blocks with the memory tables,
 with newer entries and deletions taking precedence. Blocks target 512 KiB and
 hold at most 512 entries. Point lookups share an owner-wide LRU of decoded
-blocks (4 MiB by default). Each request still checks the tablet epoch and
-journal at a Raft `ReadIndex` before using cached bytes. Range scans and
+blocks (4 MiB by default). Each request still checks the tablet generation
+with a quorum read barrier before using cached bytes. Range scans and
 compaction do not populate the cache.
 
 Each successful journal append updates the active memory table. The worker
@@ -200,13 +228,10 @@ block read and write bytes at 16 MiB/s by default, excluding replica and
 filesystem overhead. `0` disables the corresponding feature or limit. Manual
 maintenance still works and new manual jobs are unpaced.
 
-BlobStorage records a reservation before synchronizing a staged block to two
-VDisks. A single Raft commit
-publishes the new manifest and journal position `through`, retains the tail
-after `through`, and retires replaced blocks and the covered journal prefix.
-The next owner fences off unfinished staged blocks and restores the committed
-manifest, deduplication blocks, and journal tail. A legacy KV `Snapshot::V1`
-on a row shard is still readable and is converted at the first SST flush.
+The shard stages each new block on a quorum. It then publishes the manifest
+and journal position `through` with the complete keep set. The next owner
+recovers the manifest, deduplication blocks and journal tail from replicas
+after persisting its generation fence.
 See [YDB's flat executor and its influence on the design](ydb-sst.md).
 
 The sparsely indexed row data is loaded on demand. Request IDs and results
@@ -216,8 +241,8 @@ active and frozen buffers of one shard, new row mutations are rejected before
 journaling (`Overloaded`, SQLSTATE `53300`). Already committed request IDs
 can still be retried. The watermark applies with automatic maintenance on;
 one batch can cross it, and it does not bound the full process RSS or the
-deduplication index. VDisk GC covers SST copies that reached disk before the
-stage commit whenever their reservation is retired.
+deduplication index. A later checkpoint can retire unused staged copies whose
+IDs are below its manifest ID.
 
 ## Rust RPC
 
@@ -233,7 +258,7 @@ merge is in flight. `ProfiledGet` reports the row and the lookup path
 (memtable, cache, storage, or index-only); `ProfiledTransact` reports the
 transaction result and maintenance state at dispatch.
 Profiled replies report total catalog time, catalog lock wait, the duration
-of the catalog `ReadIndex` RPC if the request performed it, and time waiting
+of the catalog quorum barrier if the request performed it, and time waiting
 for the shard worker. A cross-shard write reports the largest participant
 queue wait and reports a merge ahead of a flush or idle participant. Returning
 a stored cross-shard result does not enqueue a shard command. All timings are

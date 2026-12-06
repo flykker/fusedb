@@ -114,12 +114,6 @@ Raft. Publication protects a live ID, and retirement prevents later
 publication of the same ID. Legacy Raft-index IDs are excluded from the
 sweep. See [automatic collection](blobstorage-local.md#collect-retired-blobs).
 
-`PublishAppends` extends the same publication rule to a group of journal
-entries. Each entry needs two matching receipts. Raft checks that every tablet
-is distinct and that its epoch and next journal position still match. It
-publishes all entries together only if every check passes. Unpublished copies
-from a rejected batch are eligible for the same inventory sweep.
-
 ## Journal compaction and garbage collection
 
 `CompactTablet(tablet, epoch, snapshot_key)` requires the current epoch and a
@@ -160,8 +154,13 @@ configuration, tablet epochs and fence results, live publications, pending
 reservations, KV snapshot pointers, compaction cutoffs, and retired IDs.
 Version 2 also stores DataShard checkpoints and active and staged block IDs.
 Version 3 adds outstanding SST reservations. Version 4 also stores the set
-of permanently retired DataShard tablet IDs. The reader accepts versions
-1–3 for upgrades. Upgrade all local members before enabling the new writer.
+of permanently retired DataShard tablet IDs. Version 5 encodes consecutive
+retired physical IDs as inclusive ranges. The ranges preserve exact membership
+and GC still pages through individual IDs in ascending order. The reader
+accepts versions 1–5. The first checkpoint after upgrade uses version 5.
+Stop the group, replace the binary on all members, then restart the group.
+An older release cannot read a version 5 snapshot from disk or install one
+from a peer.
 One `raft.redb` transaction saves the snapshot and deletes entries at or below
 its index. The local checkpoint keeps the entire suffix, including any
 uncommitted entries. On restart the member loads the snapshot and replays the
@@ -169,14 +168,17 @@ committed suffix. A journal created before snapshots still opens and replays
 from index 1.
 
 A leader whose log prefix is unavailable to a lagging follower sends its saved
-snapshot. The follower replaces its old log, persists the snapshot and Raft
-hard state in one transaction, and then replies to Raft. Transport delivery
-only resumes replication probing. The receiver keeps its own member ID and
-physical ID allocation watermark. Blob payload repair and VDisk tombstones
-remain separate from snapshot installation.
+snapshot. The local transport decodes and validates the snapshot before passing
+it to Raft. It checks tablet epochs and fence results, SST references, and
+disjoint live, reserved, and retired physical IDs. On restart the same checks
+apply to the saved snapshot. The follower replaces its old log, persists the
+snapshot and Raft hard state in one transaction, and then replies to Raft.
+Transport delivery only resumes replication probing. The receiver keeps its
+own member ID and physical ID allocation watermark. Blob payload repair and
+VDisk tombstones remain separate from snapshot installation.
 
 Snapshot creation runs synchronously in the Raft loop. The local transport
-sends the whole snapshot in one frame and caps the serialized metadata at
+streams the snapshot in gRPC chunks and caps the serialized metadata at
 128 MiB. If metadata exceeds that limit, the attempt keeps the current
 checkpoint and log, so the log can grow. Deleting entries makes redb pages
 available for reuse. The on-disk file can retain its previous size. Once a

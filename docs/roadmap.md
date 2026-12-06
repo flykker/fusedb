@@ -73,10 +73,18 @@ reports successful syncs without making them durable.
   truncate covered log entries, and let lagging members install the snapshot.
 - [x] Run local VDisk GC automatically, including after Raft catch-up.
 - [x] Run concurrent client RPCs with a bounded local worker pool.
+- [x] Reserve a separate Raft control queue and apply operation deadlines from
+  client enqueue time.
+- [x] Validate Raft snapshot metadata on restart and before passing incoming
+  snapshots to Raft.
+- [x] Bound dead-connection detection with HTTP/2 keepalive and prefer
+  responding peers during an outage. [Three-guest failover measurements](kv-grpc-load.md#raft-failover-on-three-firecracker-microvms).
 - [x] Reclaim SST copies that reached disk before the stage commit once the
   reservation is retired.
 - [x] Sweep unpublished physical IDs, including interrupted `Put` and
   `PutSnapshot`, through Raft before reclaiming their payloads.
+- [x] Store consecutive retired physical IDs as exact ranges in Raft metadata
+  and snapshots.
 - [ ] Reclaim segment metadata and retired IDs.
 
 ## 2. Tablets and OLTP
@@ -106,6 +114,19 @@ reports successful syncs without making them durable.
 - [x] Store KV checkpoint values in replicated disk blocks and prepare
   checkpoints in the background. Verify journal-tail recovery, physical GC
   under overwrites and deletes, and owner transfer. [Local measurements](kv-grpc-load.md#disk-checkpoint-staging-and-mixed-load-latency).
+- [x] Prototype a [direct per-tablet quorum journal](ydb-write-path.md#direct-quorum-journal-for-kv-tablets)
+  for native KV. Verify generations, request replay and disk-backed large reads
+  after owner transfer, and compare with the Raft baseline and etcd.
+- [x] Add checkpoint recovery, durable GC barriers and epoch-aware repair to
+  the direct journal. [Verify three local copies and byte-for-byte restart](kv-grpc-load.md#capacity-and-restart).
+- [x] Return freed direct-journal payload blocks to the filesystem after a
+  durable tombstone and resume interrupted punches on restart.
+- [x] [Migrate a populated KV journal to a four-member placement](kv-grpc-load.md#offline-migration-to-four-members)
+  and verify all copies after restart.
+- [x] Exercise cross-tablet SQL publication on [direct tablet quorums](datashard.md#direct-sql-publication)
+  with process faults, SST recovery and a local Raft A/B.
+- [x] Use direct tablet quorums for SQL and remove the Raft-backed SQL path.
+- [x] Measure SQL owner transfer during the mixed load phase.
 - [ ] Evaluate etcd wire compatibility for the KV API.
 - [x] Add [DataShard](datashard.md) with typed rows, point reads, range scans,
   and single-shard transactions that survive owner replacement.
@@ -123,9 +144,9 @@ reports successful syncs without making them durable.
   with durable child checkpoints and an atomic catalog switch. Verify
   recovery before and after that switch.
 - [x] Collect storage from retired source tablets after split. Verify
-  collection after a VDisk process restart and after Raft snapshot catch-up.
+  collection when a replica returns and after restart before physical punch.
 - [x] Share the catalog read barrier among queued requests and measure catalog
-  lock wait and `ReadIndex` RPC time separately. [Local measurements](datashard-sst-bench.md#catalog-barrier-batching-before-the-single-process-node)
+  lock wait and read barrier time separately. [Local measurements](datashard-sst-bench.md#catalog-barrier-batching-before-the-single-process-node)
 - Compare Blocked Bloom and Binary Fuse on the target workload.
 - [x] Add opt-in size-based automatic splits using the durable split workflow.
 - [x] Add opt-in [cross-shard writes](datashard.md#cross-shard-writes) in one

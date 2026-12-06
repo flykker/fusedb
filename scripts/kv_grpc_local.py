@@ -41,14 +41,14 @@ class Cluster:
             check=check,
         )
 
-    def start(self, member, endpoint=None, snapshots=0, automatic_gc=True):
+    def start(self, member, endpoint=None, snapshots=0, automatic_gc=True, journal=False):
         assert member not in self.members
         args = [self.binary, "serve", self.root, str(member)]
         if not automatic_gc:
             args.append("--no-auto-gc")
         if endpoint:
-            args += ["--kv", endpoint, "100", "--kv-split", "kvbench/m", "101",
-                     "--kv-snapshot-entries", str(snapshots)]
+            args += ["--kv", endpoint, "100", "--kv-split", "kvbench/m", "101"]
+            args += ["--kv-quorum-journal"] if journal else ["--kv-snapshot-entries", str(snapshots)]
         with (self.directory / f"member-{member}.log").open("ab") as log:
             self.members[member] = subprocess.Popen(args, stdout=log, stderr=log)
 
@@ -154,7 +154,8 @@ def compacted(cluster, leader):
 
 def report_metrics(cluster, acknowledged):
     names = ("vdisk_sync_data", "kv_checkpoint_capture", "kv_checkpoint_pack",
-             "kv_checkpoint_stage", "kv_checkpoint_publish", "kv_shard_queue")
+             "kv_checkpoint_stage", "kv_checkpoint_publish", "kv_shard_queue",
+             "raft_queue", "raft_checkpoint", "raft_read_index", "peer_store_rpc")
     histograms = {name: [0] * 32 for name in names}
     for member in cluster.members:
         def read(phase):
@@ -204,18 +205,18 @@ def maintenance(cluster, driver, clients, seconds, name, snapshots):
 
 
 def check_recovery(text, phase):
-    for operation in ("get", "txn"):
+    for operation in ("get", "range", "txn"):
         pattern = rf"^op phase={phase} op={operation} .*first_ok_ms=([\d.]+) "
         if not re.search(pattern, text, re.M):
             raise RuntimeError(f"no successful {operation} observed in {phase}")
 
 
-def faults(cluster, driver, clients, seconds):
+def faults(cluster, driver, clients, seconds, journal=False):
     initial = start_all(cluster)
     owner = next(member for member in cluster.members if member != initial)
     old, new = endpoints()
     cluster.stop(owner)
-    cluster.start(owner, old, 32)
+    cluster.start(owner, old, 32, journal=journal)
     path = cluster.measure(driver, 1, clients, "baseline", old)
     time.sleep(seconds)
     cluster.metrics("before-leader-loss")
@@ -243,7 +244,7 @@ def faults(cluster, driver, clients, seconds):
     # client reconnection within the same phase.
     time.sleep(0.75)
     cluster.stop(replacement)
-    cluster.start(replacement, new, 32)
+    cluster.start(replacement, new, 32, journal=journal)
     cluster.start(owner)
     print(f"owner stopped={owner} replacement={replacement} endpoint={new}", flush=True)
     time.sleep(seconds)
@@ -261,15 +262,20 @@ def main():
     parser.add_argument("--seconds", type=int, default=12, help="duration per healthy phase")
     parser.add_argument("--order", choices=("off-first", "on-first"), default="off-first")
     parser.add_argument("--server", type=Path, help="override the fusedb server binary")
-    parser.add_argument("--maintenance-only", action="store_true", help="skip the separate failover run")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--maintenance-only", action="store_true", help="skip the separate failover run")
+    mode.add_argument("--faults-only", action="store_true", help="skip the checkpoint comparison")
+    parser.add_argument("--kv-quorum-journal", action="store_true", help="use the direct journal in the failover run")
     args = parser.parse_args()
     if not 1 <= args.clients <= 256 or not 4 <= args.seconds <= 30:
         parser.error("clients must be 1..256 and seconds 4..30")
+    if args.kv_quorum_journal and not args.faults_only:
+        parser.error("--kv-quorum-journal requires --faults-only (no checkpoint support)")
     binary = args.server.resolve() if args.server else args.bin_dir.resolve() / "fusedb"
     driver = args.bin_dir.resolve() / "examples" / "kv_grpc_load"
     if not binary.is_file() or not driver.is_file():
         parser.error("build fusedb and the kv_grpc_load example first")
-    scenarios = [("maintenance-off", 0), ("maintenance-on", 16)]
+    scenarios = [] if args.faults_only else [("maintenance-off", 0), ("maintenance-on", 16)]
     if args.order == "on-first":
         scenarios.reverse()
     args.directory.mkdir()
@@ -281,7 +287,7 @@ def main():
         cluster = Cluster(binary, directory)
         try:
             if snapshots is None:
-                faults(cluster, driver, args.clients, args.seconds)
+                faults(cluster, driver, args.clients, args.seconds, journal=args.kv_quorum_journal)
             else:
                 maintenance(cluster, driver, args.clients, args.seconds, name, snapshots)
         finally:
